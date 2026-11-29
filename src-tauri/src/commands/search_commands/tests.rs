@@ -600,6 +600,141 @@ fn search_cursor(key: &str, skip: u32, retry: bool) -> super::SearchSourceCursor
     }
 }
 
+fn search_catalog_addon(url: &str) -> super::AddonConfig {
+    super::AddonConfig {
+        capabilities: Some(
+            parse_addon_manifest(
+                br#"{
+                    "name":"Catalog",
+                    "resources":["catalog"],
+                    "types":["movie"],
+                    "catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"},{"name":"skip"}]}]
+                }"#,
+            )
+            .unwrap(),
+        ),
+        ..addon_at(url, "catalog", "Catalog")
+    }
+}
+
+#[tokio::test]
+async fn text_search_does_not_relax_when_the_first_page_has_a_match() {
+    let server = TestHttpServer::new(vec![(
+        200,
+        r#"{"metas":[{"id":"tt1","name":"Napolean","type":"movie"}]}"#,
+        None,
+    )]);
+    let snapshot = [search_catalog_addon(&server.url)];
+    let criteria = search_criteria(serde_json::json!({
+        "query": "napolean", "mediaType": "movie"
+    }));
+
+    let page = super::fetch_query_results_from_snapshot(
+        &snapshot,
+        &super::AddonResourceClient::new(),
+        criteria,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(ids(&page.items), ["tt1"]);
+    assert_eq!(page.continuation.sent_query, None);
+    assert_eq!(server.finish(), ["/catalog/movie/top/search=napolean.json"]);
+}
+
+#[tokio::test]
+async fn text_search_relaxes_once_and_pins_the_recovered_query_across_pages() {
+    let server = TestHttpServer::new(vec![
+        (200, r#"{"metas":[]}"#, None),
+        (
+            200,
+            r#"{"metas":[{"id":"nap","name":"Napoleon","type":"movie","poster":"https://example.com/nap.jpg"}]}"#,
+            None,
+        ),
+        (
+            200,
+            r#"{"metas":[{"id":"nap2","name":"Napoleon II","type":"movie","poster":"https://example.com/nap2.jpg"}]}"#,
+            None,
+        ),
+    ]);
+    let snapshot = [search_catalog_addon(&server.url)];
+    let client = super::AddonResourceClient::new();
+    let criteria = search_criteria(serde_json::json!({
+        "query": "napolean", "mediaType": "movie"
+    }));
+
+    let first = super::fetch_query_results_from_snapshot(&snapshot, &client, criteria)
+        .await
+        .unwrap();
+    assert_eq!(ids(&first.items), ["nap"]);
+    assert_eq!(first.continuation.sent_query.as_deref(), Some("napo"));
+    assert_eq!(
+        serde_json::to_value(&first.continuation).unwrap()["sentQuery"],
+        "napo"
+    );
+
+    let continuation = serde_json::to_value(&first.continuation).unwrap();
+    let criteria = search_criteria(serde_json::json!({
+        "query": "napolean", "mediaType": "movie", "continuation": continuation
+    }));
+    let second = super::fetch_query_results_from_snapshot(&snapshot, &client, criteria)
+        .await
+        .unwrap();
+    assert_eq!(ids(&second.items), ["nap2"]);
+    assert_eq!(second.continuation.sent_query.as_deref(), Some("napo"));
+    assert_eq!(
+        server.finish(),
+        [
+            "/catalog/movie/top/search=napolean.json",
+            "/catalog/movie/top/search=napo.json",
+            "/catalog/movie/top/search=napo&skip=1.json",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn text_search_unusable_relaxed_retry_keeps_the_first_page() {
+    for (status, body) in [
+        (400, "{}"),
+        (200, r#"{"metas":[]}"#),
+        (
+            200,
+            r#"{"metas":[{"id":"older","name":"Napoleon","type":"movie","releaseInfo":"1927","poster":"https://example.com/older.jpg"}]}"#,
+        ),
+    ] {
+        let server = TestHttpServer::new(vec![
+            (
+                200,
+                r#"{"metas":[{"id":"alias","name":"A Different Title","type":"movie","releaseInfo":"2023","poster":"https://example.com/alias.jpg"}]}"#,
+                None,
+            ),
+            (status, body, None),
+        ]);
+        let snapshot = [search_catalog_addon(&server.url)];
+        let criteria = search_criteria(serde_json::json!({
+                "query": "napolean", "mediaType": "movie", "yearFrom": 2023, "yearTo": 2023
+        }));
+
+        let page = super::fetch_query_results_from_snapshot(
+            &snapshot,
+            &super::AddonResourceClient::new(),
+            criteria,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids(&page.items), ["alias"]);
+        assert_eq!(page.continuation.sent_query, None);
+        assert_eq!(
+            server.finish(),
+            [
+                "/catalog/movie/top/search=napolean.json",
+                "/catalog/movie/top/search=napo.json",
+            ]
+        );
+    }
+}
+
 #[test]
 fn text_search_allows_a_later_verified_title_and_stops_replayed_pages() {
     let cursor = super::SearchSourceCursor {
@@ -743,6 +878,60 @@ fn text_search_cursor_validation_bounds_keys_count_and_request_mode() {
     }
 }
 
+#[test]
+fn text_search_sent_query_validation_is_scoped_bounded_and_wire_normalized() {
+    let cursor = serde_json::json!({"key":"0123456789abcdef", "skip":1});
+    let request = |sent_query: serde_json::Value, cursors: Option<serde_json::Value>| {
+        let mut continuation = serde_json::json!({"sentQuery": sent_query, "seenKeys": []});
+        if let Some(cursors) = cursors {
+            continuation["searchCursors"] = cursors;
+        }
+        serde_json::json!({"query":"napolean", "continuation": continuation})
+    };
+    let build = |value| super::build_search_criteria(serde_json::from_value(value).unwrap());
+
+    let valid = build(request(
+        serde_json::json!("  Napoleon  "),
+        Some(serde_json::json!([cursor])),
+    ))
+    .unwrap();
+    assert_eq!(valid.continuation.sent_query.as_deref(), Some("Napoleon"));
+    assert_eq!(
+        serde_json::to_value(&valid.continuation).unwrap()["sentQuery"],
+        "Napoleon"
+    );
+    let longest = "x".repeat(super::super::MAX_SEARCH_QUERY_CHARS);
+    assert!(build(request(
+        serde_json::json!(longest),
+        Some(serde_json::json!([cursor])),
+    ))
+    .is_ok());
+
+    assert!(build(request(serde_json::json!("napo"), None)).is_err());
+    for sent_query in [
+        String::new(),
+        "   ".into(),
+        "x".repeat(super::super::MAX_SEARCH_QUERY_CHARS + 1),
+    ] {
+        assert!(build(request(
+            serde_json::json!(sent_query),
+            Some(serde_json::json!([cursor])),
+        ))
+        .is_err());
+    }
+    for sent_query in [
+        "stremiro://details/movie/tt1",
+        "  STREMIRO://details/movie/tt1 ",
+        "\u{feff}STREMIRO://details/movie/tt1",
+    ] {
+        assert!(build(request(
+            serde_json::json!(sent_query),
+            Some(serde_json::json!([cursor])),
+        ))
+        .is_err());
+    }
+}
+
 // Mirrors production: year filters and ordering read `primary_year`,
 // which normalization computes from the raw year string.
 fn build_item(id: &str, title: &str, year: Option<&str>) -> MediaItem {
@@ -763,6 +952,57 @@ const NO_RANGE: SearchYearRange = SearchYearRange {
 
 fn ids(items: &[MediaItem]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
+}
+
+#[test]
+fn relaxed_search_query_normalizes_then_widens_only_the_trailing_word() {
+    for (query, expected) in [
+        ("Amélie!", Some("amelie")),
+        ("napolean", Some("napo")),
+        ("nolan", Some("nol")),
+        ("the napolean", Some("the napo")),
+        ("dune part", Some("dune")),
+        ("star wars", Some("star")),
+        ("ab", None),
+        ("!!!", None),
+    ] {
+        assert_eq!(
+            super::relaxed_search_query(query).as_deref(),
+            expected,
+            "{query}"
+        );
+    }
+    let expanded =
+        super::relaxed_search_query(&"ß".repeat(super::super::MAX_SEARCH_QUERY_CHARS)).unwrap();
+    assert_eq!(
+        expanded.chars().count(),
+        super::super::MAX_SEARCH_QUERY_CHARS
+    );
+}
+
+#[test]
+fn search_page_match_uses_normalized_title_year_and_credit_tiers() {
+    assert!(super::search_page_has_match(
+        "amelie",
+        &[build_item("match", "Amélie", None)]
+    ));
+    assert!(!super::search_page_has_match(
+        "napolean",
+        &[build_item("near", "Napoleon", None)]
+    ));
+    assert!(super::search_page_has_match(
+        "dune 2021",
+        &[build_item("dated", "Dune", Some("2021"))]
+    ));
+    assert!(!super::search_page_has_match(
+        "dune 2021",
+        &[build_item("dated", "Dune", Some("1984"))]
+    ));
+    let credit = MediaItem {
+        matches_search_credit: true,
+        ..build_item("credit", "Unrelated", None)
+    };
+    assert!(super::search_page_has_match("missing title", &[credit]));
 }
 
 #[test]

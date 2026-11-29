@@ -70,7 +70,9 @@ export function useSelectorPreferencesState({
   const showBatchFilter = isSeriesLike && season !== undefined && episode !== undefined;
   const streamSelectorPreferencesQuery = useQuery({
     queryKey: STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
-    queryFn: api.getStreamSelectorPreferences,
+    queryFn: async () =>
+      (await api.pendingBootstrapSnapshot())?.streamSelectorPreferences ??
+      api.getStreamSelectorPreferences(),
     enabled: open,
     staleTime: Infinity,
     gcTime: Infinity,

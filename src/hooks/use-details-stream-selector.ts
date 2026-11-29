@@ -160,7 +160,7 @@ export function useDetailsStreamSelector({
 
     reopenSelectorConsumedRef.current = true;
     // Clean POP exits also carry the season; only reopening is conditional.
-    const from = handoff.from ?? navState?.from;
+    const from = navState?.from ?? handoff.from;
     navigateApp(currentPathWithSearch(), {
       replace: true,
       state: {

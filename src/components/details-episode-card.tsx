@@ -8,6 +8,7 @@ import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useInlineMenu } from '@/hooks/use-inline-menu';
 import { useLocalDay } from '@/hooks/use-local-day';
 import { copyText } from '@/lib/notify';
+import { warmPlayerChunk } from '@/lib/route-chunks';
 import { formatAirDate, parseLocalScheduleDate, SHORT_DATE_FORMATTER } from '@/lib/schedule-dates';
 import { cn, formatSeasonEpisode, getEpisodeTitle } from '@/lib/utils';
 
@@ -82,6 +83,8 @@ export function EpisodeCard({
         ref={resumeRef}
         data-episode-season={episode.season}
         data-episode-number={episode.episode}
+        onPointerEnter={warmPlayerChunk}
+        onFocus={warmPlayerChunk}
         onClick={() => onPlay(episode)}
         aria-label={watchButtonLabel}
         aria-describedby={description ? descriptionId : undefined}
@@ -92,7 +95,7 @@ export function EpisodeCard({
           menu.presence.mounted && 'pointer-events-none',
         )}
       >
-        <span className='relative block aspect-video w-full overflow-hidden rounded-lg bg-zinc-900'>
+        <span className='relative block aspect-video w-full overflow-hidden rounded-md bg-zinc-900'>
           {thumbnail ? (
             <RemoteImage
               src={thumbnail}
@@ -114,26 +117,22 @@ export function EpisodeCard({
 
           <span
             aria-hidden='true'
-            className='pointer-events-none absolute inset-0 z-10 rounded-lg bg-black/0 ring-1 ring-inset ring-white/[0.07] transition-[background-color,box-shadow] duration-200 ease-out group-hover/card:bg-black/25 group-hover/card:ring-white/15 group-has-[:focus-visible]/card:bg-black/25 motion-reduce:transition-none'
+            className='pointer-events-none absolute inset-0 z-10 rounded-md bg-black/0 ring-1 ring-inset ring-white/[0.08] shadow-[inset_0_1px_0_rgb(255_255_255/0.1)] transition-[background-color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/card:bg-black/22 group-hover/card:ring-white/[0.2] group-has-[:focus-visible]/card:bg-black/22 group-has-[:focus-visible]/card:ring-white/[0.2] motion-reduce:transition-none'
           />
-          {/* One hover treatment: a compact play badge with a synopsis capped at 4 lines.
-              The badge and text fade through color/background-color only. Opacity, translate or
-              backdrop-blur on them would promote a compositing layer mid-fade: text loses subpixel
-              antialiasing (soft, then snaps sharp) and the blur samples a dark stand-in backdrop
-              (badge flashes dark, then snaps). The text-free gradient is safe to fade by opacity. */}
+          {/* Sleek hover reveal: bare play glyph + synopsis glide cleanly into place on a smooth curve. */}
           <span
             aria-hidden='true'
             className={cn(
-              'pointer-events-none absolute inset-x-0 bottom-0 z-[15] flex items-center gap-2.5 px-3 pb-2.5 pt-10',
+              'pointer-events-none absolute inset-x-0 bottom-0 z-[15] flex items-center gap-2.5 px-3 pb-2.5 pt-12',
               remainingText && !isWatched && 'pr-20',
             )}
           >
-            <span className='absolute inset-0 bg-linear-to-t from-black/90 via-black/60 to-transparent opacity-0 transition-opacity duration-200 ease-out group-hover/card:opacity-100 group-has-[:focus-visible]/card:opacity-100 motion-reduce:transition-none' />
-            <span className='relative flex size-8 shrink-0 items-center justify-center rounded-full bg-white/0 text-transparent ring-1 ring-inset ring-white/0 transition-[color,background-color,box-shadow] duration-200 ease-out group-hover/card:bg-white/20 group-hover/card:text-white group-hover/card:ring-white/25 group-has-[:focus-visible]/card:bg-white/20 group-has-[:focus-visible]/card:text-white group-has-[:focus-visible]/card:ring-white/25 motion-reduce:transition-none'>
-              <Play className='ml-px size-3.5 fill-current' />
+            <span className='absolute inset-0 bg-linear-to-t from-black/92 via-black/62 to-transparent opacity-0 transition-opacity duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/card:opacity-100 group-has-[:focus-visible]/card:opacity-100 motion-reduce:transition-none' />
+            <span className='relative flex size-6 shrink-0 -translate-x-1 items-center justify-center text-transparent transition-[color,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/card:translate-x-0 group-hover/card:text-white group-has-[:focus-visible]/card:translate-x-0 group-has-[:focus-visible]/card:text-white motion-reduce:translate-x-0 motion-reduce:transition-none'>
+              <Play className='size-4 fill-current drop-shadow-[0_1px_4px_rgb(0_0_0/0.85)]' />
             </span>
             {description && (
-              <span className='relative line-clamp-4 min-w-0 text-[12.5px] leading-[18px] text-transparent transition-colors duration-200 ease-out group-hover/card:text-zinc-100 group-has-[:focus-visible]/card:text-zinc-100 motion-reduce:transition-none'>
+              <span className='relative line-clamp-4 min-w-0 translate-y-1 text-[12.5px] leading-[18px] text-transparent transition-[color,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/card:translate-y-0 group-hover/card:text-zinc-100 group-has-[:focus-visible]/card:translate-y-0 group-has-[:focus-visible]/card:text-zinc-100 motion-reduce:translate-y-0 motion-reduce:transition-none'>
                 {description}
               </span>
             )}

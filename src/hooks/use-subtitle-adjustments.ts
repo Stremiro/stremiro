@@ -3,6 +3,7 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import { useDebouncedPrefsPersist } from '@/hooks/use-debounced-prefs-persist';
 import type { MpvSetScheduler } from '@/hooks/use-mpv-set-scheduler';
 import type { AppUiPreferences, AppUiPreferencesPatch } from '@/lib/api';
+import { clamp } from '@/lib/utils';
 
 type SubtitlePreferenceValues = Pick<
   AppUiPreferences,
@@ -22,6 +23,8 @@ interface UseSubtitleAdjustmentsArgs {
   scheduleMpvSet: MpvSetScheduler;
 }
 
+const SUBTITLE_DELAY_MAX_ABS = 5;
+
 const SUBTITLE_FIELDS = {
   delay: { property: 'sub-delay', preference: 'subtitleDelay' },
   pos: { property: 'sub-pos', preference: 'subtitlePos' },
@@ -29,6 +32,11 @@ const SUBTITLE_FIELDS = {
 } as const;
 
 type SubtitleSetting = keyof SubtitleAdjustmentSettings;
+
+function stepSubtitleDelayValue(current: number, direction: 1 | -1): number {
+  const stepped = clamp(current + direction * 0.1, -SUBTITLE_DELAY_MAX_ABS, SUBTITLE_DELAY_MAX_ABS);
+  return Math.round(stepped * 10) / 10;
+}
 
 export function useSubtitleAdjustments({
   preferences,
@@ -41,8 +49,6 @@ export function useSubtitleAdjustments({
     scale: preferences.subtitleScale,
   });
   const settingsRef: RefObject<SubtitleAdjustmentSettings> = useRef(settings);
-  const delayNudgeGenerationRef = useRef(0);
-  const delayNudgeChainRef = useRef<Promise<number | undefined>>(Promise.resolve(undefined));
   const sequenceRef = useRef({ delay: 0, pos: 0, scale: 0 });
   const pendingRef = useRef(new Set<SubtitleSetting>());
   const preferencesRef = useRef(preferences);
@@ -76,12 +82,7 @@ export function useSubtitleAdjustments({
   );
 
   const applySubtitleDelay = useCallback(
-    (value: number, persist = true) => {
-      delayNudgeGenerationRef.current += 1;
-      const pending = applySubtitleSetting('delay', value, persist);
-      delayNudgeChainRef.current = pending.catch(() => undefined);
-      return pending;
-    },
+    (value: number, persist = true) => applySubtitleSetting('delay', value, persist),
     [applySubtitleSetting],
   );
 
@@ -104,7 +105,6 @@ export function useSubtitleAdjustments({
 
   useEffect(
     () => () => {
-      delayNudgeGenerationRef.current += 1;
       for (const key of Object.keys(SUBTITLE_FIELDS) as SubtitleSetting[]) {
         sequenceRef.current[key] += 1;
       }
@@ -117,19 +117,10 @@ export function useSubtitleAdjustments({
 
   const applySubtitleScale = (value: number) => applySubtitleSetting('scale', value);
 
-  const stepSubtitleDelay = (direction: 1 | -1) => {
-    const generation = delayNudgeGenerationRef.current;
-    delayNudgeChainRef.current = delayNudgeChainRef.current
-      .then(() => {
-        if (delayNudgeGenerationRef.current !== generation) return undefined;
-        return applySubtitleSetting('delay', settingsRef.current.delay + direction * 0.1);
-      })
-      .catch(() => undefined);
-    return delayNudgeChainRef.current;
-  };
+  const stepSubtitleDelay = (direction: 1 | -1) =>
+    applySubtitleSetting('delay', stepSubtitleDelayValue(settingsRef.current.delay, direction));
 
   const resetSubtitleSettings = () => {
-    delayNudgeGenerationRef.current += 1;
     if (settingsRef.current.delay !== 0 || pendingRef.current.has('delay')) {
       void applySubtitleDelay(0);
     }

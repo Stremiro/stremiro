@@ -5,7 +5,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router';
 import { StartupAsciiReveal } from '@/components/startup-ascii-reveal';
-import { api } from '@/lib/api';
+import { api, type BootstrapSnapshot } from '@/lib/api';
 import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { registerMemoryTrimListener } from '@/lib/memory-trim';
 import { enqueuePlayerLifecycle } from '@/lib/player-lifecycle';
@@ -18,16 +18,26 @@ import {
   STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
 } from '@/lib/query-invalidation';
 import { applyProfileAccentTheme, withTimeout } from '@/lib/utils';
-import { prefetchSearchCatalog } from '@/lib/search-catalog';
+import { warmRouteChunk } from '@/lib/route-chunks';
+import { homeTrendingQueryOptions, prefetchSearchCatalog } from '@/lib/search-catalog';
 import { readSearchFacets } from '@/lib/search-page-state';
-import { homeTrendingQueryOptions } from '@/pages/home';
 import App from './App';
 import './index.css';
 
-let resolveFirstFrameReveal: () => void = () => undefined;
-const firstFrameRevealPromise = new Promise<void>((resolve) => {
-  resolveFirstFrameReveal = resolve;
-});
+const { promise: firstFrameRevealPromise, resolve: resolveFirstFrameReveal } =
+  Promise.withResolvers<void>();
+
+function signalFirstFrameReady() {
+  if (isTauriDesktopRuntime()) {
+    void withTimeout(
+      invoke('frontend_first_frame_ready').catch(() => undefined),
+      2_000,
+      () => undefined,
+    ).finally(resolveFirstFrameReveal);
+  } else {
+    resolveFirstFrameReveal();
+  }
+}
 
 // Packaged builds have no devtools: an uncaught render error would unmount the
 // whole tree and leave a permanent black window. Boundary + reload is the
@@ -47,14 +57,11 @@ class RootErrorBoundary extends React.Component<
   }
 
   componentDidMount() {
-    if (isTauriDesktopRuntime()) {
-      void withTimeout(
-        invoke('frontend_first_frame_ready').catch(() => undefined),
-        2_000,
-        () => undefined,
-      ).finally(resolveFirstFrameReveal);
+    // Let WebView2 commit the first dark frame before revealing the native window.
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(signalFirstFrameReady);
     } else {
-      resolveFirstFrameReveal();
+      signalFirstFrameReady();
     }
   }
 
@@ -98,79 +105,80 @@ if (isTauriDesktopRuntime()) {
   });
 }
 
-// Prime the always-mounted preference reads so the first frame paints the
-// stored accent/profile instead of flipping from defaults; the cap keeps a
-// slow store from holding launch.
-const BOOTSTRAP_PAINT_TIMEOUT_MS = 300;
-const STARTUP_ROUTE_TIMEOUT_MS = 2_000;
-const bootstrapStartedAt = performance.now();
-const applyStartupRoute = isTauriDesktopRuntime() && window.location.pathname === '/';
-let rendered = false;
-
-const seedQuery = (queryKey: readonly unknown[], data: unknown): boolean => {
+function seedQuery(queryKey: readonly unknown[], data: unknown): boolean {
   if (queryClient.getQueryData(queryKey) !== undefined) return false;
   queryClient.setQueryData(queryKey, data);
   return true;
-};
-
-const bootstrapSnapshot = api.getBootstrapSnapshot().then(
-  (snapshot) => {
-    if (seedQuery(PROFILE_PREFERENCES_QUERY_KEY, snapshot.profilePreferences)) {
-      const { accentColor, accentTargets, accentIntensity } = snapshot.profilePreferences.profile;
-      applyProfileAccentTheme(accentColor, accentTargets, accentIntensity);
-    }
-    seedQuery(APP_UI_PREFERENCES_QUERY_KEY, snapshot.appUiPreferences);
-    seedQuery(STREAM_SELECTOR_PREFERENCES_QUERY_KEY, snapshot.streamSelectorPreferences);
-    if (
-      applyStartupRoute &&
-      snapshot.startupRoute &&
-      window.location.pathname === '/' &&
-      (window.history.state?.idx ?? 0) === 0 &&
-      performance.now() - bootstrapStartedAt < STARTUP_ROUTE_TIMEOUT_MS
-    ) {
-      window.history.replaceState(window.history.state, '', snapshot.startupRoute);
-      // A late snapshot lands after the router mounted; it only observes popstate.
-      if (rendered)
-        window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
-    }
-    return snapshot;
-  },
-  () => undefined,
-);
-
-// Start the visible catalog before its page code mounts, using the same query key.
-void bootstrapSnapshot.then(() => {
-  if (!navigator.onLine) return;
-  if (window.location.pathname === '/') {
-    void queryClient.prefetchQuery(homeTrendingQueryOptions);
-  } else if (window.location.pathname === '/search') {
-    void prefetchSearchCatalog(
-      queryClient,
-      readSearchFacets(new URLSearchParams(window.location.search)),
-    );
-  }
-});
-
-// A reload loses the React session but keeps native mpv. A later player init
-// waits on the same queue while the browsing UI can mount independently.
-if (isTauriDesktopRuntime()) {
-  void enqueuePlayerLifecycle(mpvDestroy).catch(() => {
-    console.warn('[app] leftover player teardown failed');
-  });
 }
 
-void withTimeout(bootstrapSnapshot, BOOTSTRAP_PAINT_TIMEOUT_MS, () => undefined).then(() => {
-  rendered = true;
-  ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
-    <React.StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <RootErrorBoundary>
-            <App />
-            <StartupAsciiReveal revealReady={firstFrameRevealPromise} />
-          </RootErrorBoundary>
-        </BrowserRouter>
-      </QueryClientProvider>
-    </React.StrictMode>,
+export function startApp(earlySnapshot?: Promise<BootstrapSnapshot>) {
+  // Prime the always-mounted preference reads so the first frame paints the
+  // stored accent/profile instead of flipping from defaults; the cap keeps a
+  // slow store from holding launch.
+  const BOOTSTRAP_PAINT_TIMEOUT_MS = 300;
+  const STARTUP_ROUTE_TIMEOUT_MS = 2_000;
+  const bootstrapStartedAt = performance.now();
+  const applyStartupRoute = isTauriDesktopRuntime() && window.location.pathname === '/';
+  let rendered = false;
+
+  const bootstrapSnapshot = api.getBootstrapSnapshot(earlySnapshot).then(
+    (snapshot) => {
+      if (seedQuery(PROFILE_PREFERENCES_QUERY_KEY, snapshot.profilePreferences)) {
+        const { accentColor, accentTargets, accentIntensity } = snapshot.profilePreferences.profile;
+        applyProfileAccentTheme(accentColor, accentTargets, accentIntensity);
+      }
+      seedQuery(APP_UI_PREFERENCES_QUERY_KEY, snapshot.appUiPreferences);
+      seedQuery(STREAM_SELECTOR_PREFERENCES_QUERY_KEY, snapshot.streamSelectorPreferences);
+      if (
+        applyStartupRoute &&
+        snapshot.startupRoute &&
+        window.location.pathname === '/' &&
+        (window.history.state?.idx ?? 0) === 0 &&
+        performance.now() - bootstrapStartedAt < STARTUP_ROUTE_TIMEOUT_MS
+      ) {
+        window.history.replaceState(window.history.state, '', snapshot.startupRoute);
+        warmRouteChunk(snapshot.startupRoute);
+        // A late snapshot lands after the router mounted; it only observes popstate.
+        if (rendered)
+          window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+      }
+      return snapshot;
+    },
+    () => undefined,
   );
-});
+
+  // Start the visible catalog before its page code mounts, using the same query key.
+  void bootstrapSnapshot.then(() => {
+    const { pathname, search } = window.location;
+    if (pathname === '/') {
+      warmRouteChunk(pathname);
+      if (navigator.onLine) void queryClient.prefetchQuery(homeTrendingQueryOptions);
+    } else if (pathname === '/search' && navigator.onLine) {
+      void prefetchSearchCatalog(queryClient, readSearchFacets(new URLSearchParams(search)));
+    }
+  });
+
+  // A reload loses the React session but keeps native mpv. A later player init
+  // waits on the same queue while the browsing UI can mount independently.
+  if (isTauriDesktopRuntime()) {
+    void enqueuePlayerLifecycle(mpvDestroy).catch(() => {
+      console.warn('[app] leftover player teardown failed');
+    });
+  }
+
+  void withTimeout(bootstrapSnapshot, BOOTSTRAP_PAINT_TIMEOUT_MS, () => undefined).then(() => {
+    rendered = true;
+    ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
+      <React.StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <BrowserRouter>
+            <RootErrorBoundary>
+              <App />
+              <StartupAsciiReveal revealReady={firstFrameRevealPromise} />
+            </RootErrorBoundary>
+          </BrowserRouter>
+        </QueryClientProvider>
+      </React.StrictMode>,
+    );
+  });
+}

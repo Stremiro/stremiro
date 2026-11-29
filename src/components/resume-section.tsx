@@ -1,12 +1,14 @@
 import { History } from 'lucide-react';
+import { useMemo } from 'react';
 import { RetryBanner } from '@/components/retry-banner';
 import { WatchProgressCard } from '@/components/watch-progress-card';
 import { useLocalDay } from '@/hooks/use-local-day';
 import { useRemoveFromContinueWatching, useResumeRail } from '@/hooks/use-media-library';
 import type { ResumeRailEntry } from '@/lib/api';
-import { watchProgressItemKey } from '@/lib/history-playback';
+import { isSameMediaKind, watchProgressItemKey } from '@/lib/history-playback';
+import { usePlayerSession } from '@/lib/player-session';
 import { toLocalDate } from '@/lib/schedule-dates';
-import { cn, queryNeedsRetry } from '@/lib/utils';
+import { cn, isSeriesLikeMediaType, queryNeedsRetry } from '@/lib/utils';
 import { HorizontalMediaRail, HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS } from './horizontal-media-rail';
 
 // A stable empty keeps the rail's key-set diff from re-running while loading.
@@ -16,6 +18,21 @@ const EMPTY_ENTRIES: ResumeRailEntry[] = [];
 const resumeEntryKey = (entry: ResumeRailEntry) => watchProgressItemKey(entry.row);
 
 const renderResumeEntry = (entry: ResumeRailEntry) => <ResumeCard entry={entry} />;
+
+export function isActiveResumeRow(
+  row: ResumeRailEntry['row'],
+  session: { id?: string; type?: string; season?: string; episode?: string },
+) {
+  if (session.id !== row.id || !isSameMediaKind(session.type, row.type_)) return false;
+  if (!isSeriesLikeMediaType(row.type_)) return true;
+  const season = Number(session.season);
+  const episode = Number(session.episode);
+  if (!Number.isInteger(season) || !Number.isInteger(episode)) return true;
+  return (
+    (row.absolute_season ?? row.season) === season &&
+    (row.absolute_episode ?? row.episode) === episode
+  );
+}
 
 export function ResumeSection() {
   const localDay = useLocalDay();
@@ -28,8 +45,13 @@ export function ResumeSection() {
     isFetching,
     refetch,
   } = resumeRailQuery;
+  const { session } = usePlayerSession();
+  const visibleEntries = useMemo(() => {
+    if (!session?.id) return entries;
+    return entries.filter(({ row }) => !isActiveResumeRow(row, session));
+  }, [entries, session]);
   const showRetry = queryNeedsRetry(resumeRailQuery) && entries.length === 0;
-  if (!showRetry && !isLoading && entries.length === 0) return null;
+  if (!showRetry && !isLoading && visibleEntries.length === 0) return null;
 
   const retryBanner = (showRetry || isError) && (
     <RetryBanner
@@ -53,7 +75,7 @@ export function ResumeSection() {
           icon={History}
           title='Continue Watching'
           railId='continue-watching'
-          items={entries}
+          items={visibleEntries}
           isLoading={isLoading}
           getItemKey={resumeEntryKey}
           renderItem={renderResumeEntry}

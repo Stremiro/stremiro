@@ -53,9 +53,6 @@ version = "1.21.3"
 [dependencies.raw-window-handle]
 version = "0.6.2"
 
-[dependencies.scopeguard]
-version = "1.2.0"
-
 [dependencies.serde]
 version = "1.0.228"
 features = ["derive"]

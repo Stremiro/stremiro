@@ -419,17 +419,17 @@ fn similar_titles_seed_genres(source: &MediaItem, supported: &[String]) -> Vec<S
     seeds
 }
 
-fn watch_seed(details: MediaDetails) -> Option<MediaItem> {
+fn watch_seed(details: &MediaDetails, requested_id: &str) -> Option<MediaItem> {
     let seed = normalize_media_item(MediaItem {
-        id: details.id,
-        type_: details.type_,
-        title: details.title,
-        year: details.year,
-        genres: details.genres,
-        poster: details.poster,
+        id: requested_id.to_owned(),
+        type_: details.type_.clone(),
+        title: details.title.clone(),
+        year: details.year.clone(),
+        genres: details.genres.clone(),
+        poster: details.poster.clone(),
         backdrop: None,
         logo: None,
-        description: details.description,
+        description: details.description.clone(),
         primary_year: None,
         display_year: None,
         matches_search_credit: false,
@@ -458,15 +458,18 @@ pub async fn get_recent_watch_seed(
     let mut candidates: FuturesOrdered<_> = titles
         .iter()
         .map(|(media_type, id)| {
-            super::media_commands::fetch_media_details_inner(&app, &client, media_type, id, false)
+            let details = super::media_commands::fetch_media_details_shared_inner(
+                &app, &client, media_type, id,
+            );
+            async move { (id, details.await) }
         })
         .collect();
     let mut first_error = None;
     let mut loaded_any = false;
-    while let Some(result) = candidates.next().await {
+    while let Some((id, result)) = candidates.next().await {
         match result {
             Ok(details) => {
-                if let Some(seed) = watch_seed(details) {
+                if let Some(seed) = watch_seed(&details, id) {
                     return Ok(Some(seed));
                 }
                 loaded_any = true;
@@ -1241,13 +1244,14 @@ mod tests {
             description: Some("x".repeat(5_000)),
             ..crate::test_helpers::test_details("source", "series")
         };
-        assert!(watch_seed(details.clone()).is_none());
+        assert!(watch_seed(&details, "requested").is_none());
         details.genres = Some(vec!["Mystery".into()]);
-        let seed = watch_seed(details.clone()).unwrap();
+        let seed = watch_seed(&details, "requested").unwrap();
+        assert_eq!(seed.id, "requested");
         assert_eq!(seed.description.unwrap().chars().count(), 4_096);
         assert_eq!(seed.genres.unwrap(), ["Mystery"]);
         details.title = " ".into();
-        assert!(watch_seed(details).is_none());
+        assert!(watch_seed(&details, "requested").is_none());
     }
 
     #[test]

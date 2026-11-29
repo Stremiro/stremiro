@@ -3,6 +3,7 @@ use super::{
     bound_optional, has_manifest_suffix, lenient_option, non_blank, strip_manifest_suffix,
     trim_to_max, ADDON_URL_INVALID_MESSAGE, MANIFEST_JSON_SUFFIX,
 };
+use super::{fetch_policy::fetch_addon_body, ttl_cache::FetchFailure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -497,30 +498,36 @@ pub(crate) async fn fetch_addon_manifest_snapshot(
     require_configured: bool,
 ) -> Result<AddonManifest, String> {
     let manifest_url = build_manifest_url(normalized_base)?;
-    let response = client
-        .get(manifest_url)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| format!("Failed to reach addon: {}", error.without_url()))?;
+    let bytes = fetch_addon_body(
+        client
+            .get(manifest_url)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(10)),
+        MANIFEST_MAX_BYTES,
+        |error| format!("Failed to reach addon: {error}"),
+        |status| {
+            format!(
+                "Addon returned HTTP {}. Check the URL and try again.",
+                status.as_u16()
+            )
+        },
+        |_| MANIFEST_TOO_LARGE_ERROR.to_string(),
+    )
+    .await
+    .map_err(FetchFailure::into_message)?;
 
-    if !response.status().is_success() {
-        return Err(format!(
-            "Addon returned HTTP {}. Check the URL and try again.",
-            response.status().as_u16()
-        ));
-    }
-
-    let bytes = super::read_bounded_body(response, MANIFEST_MAX_BYTES, |_| {
-        MANIFEST_TOO_LARGE_ERROR.to_string()
+    tokio::task::spawn_blocking(move || {
+        let snapshot = parse_addon_manifest_checked(&bytes, require_configured)?;
+        if require_configured && snapshot_resource_kinds(&snapshot).is_empty() {
+            return Err(
+                "This addon provides no supported catalogs, metadata, streams, or subtitles."
+                    .into(),
+            );
+        }
+        Ok(snapshot)
     })
     .await
-    .map_err(|error| error.into_message())?;
-
-    tokio::task::spawn_blocking(move || parse_addon_manifest_checked(&bytes, require_configured))
-        .await
-        .map_err(|_| "Addon manifest response processing task failed.".to_string())?
+    .map_err(|_| "Addon manifest response processing task failed.".to_string())?
 }
 
 #[cfg(test)]

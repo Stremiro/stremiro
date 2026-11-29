@@ -3,16 +3,21 @@ import { useEffect, useRef, useState } from 'react';
 const SWEEP_DURATION_MS = 540;
 const TRAIL_BAND_WIDTH = 0.135;
 const CREST_WIDTH = 0.024;
-const SAFETY_TIMEOUT_MS = 1_600;
+const SHEEN_HEAD_OVERHANG = 0.032;
+const SAFETY_TIMEOUT_MS = 1_800;
 const REVEAL_READY_FALLBACK_MS = 1_500;
+const MAX_FRAME_STEP_MS = 48;
 const CELL_WIDTH_PX = 24;
 const CELL_HEIGHT_PX = 26;
 const GLYPH_STEP_MS = 56;
 const MAX_DPR = 1.5;
+const ATLAS_CELL_CSS_PX = 16;
 
 // Minimal hairline and micro-dot glyphs for a sleek, restrained sweep.
 const CREST_GLYPHS = ['·', '∘', '∙', '+', '×'] as const;
 const WAKE_GLYPHS = ['·', '.', ':', '˙', '┄'] as const;
+const GLYPH_VARIANTS = CREST_GLYPHS.length;
+const BAND_COUNT = 4;
 
 interface AccentRgb {
   r: number;
@@ -24,11 +29,20 @@ interface GlyphGrid {
   width: number;
   height: number;
   dpr: number;
+  diagLen: number;
+  angle: number;
+  crossHalf: number;
+  sheenBandPx: number;
   count: number;
   cellX: Float32Array;
   cellY: Float32Array;
   cellDiag: Float32Array;
   cellSeed: Uint8Array;
+}
+
+interface GlyphAtlas {
+  canvas: HTMLCanvasElement;
+  spritePx: number;
 }
 
 const DEFAULT_ACCENT: AccentRgb = { r: 226, g: 232, b: 240 };
@@ -52,11 +66,19 @@ function prefersReducedMotion(): boolean {
 }
 
 function readAccentState(): { rgb: AccentRgb; glowFactor: number } {
-  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+  if (typeof document === 'undefined') {
     return { rgb: DEFAULT_ACCENT, glowFactor: 1 };
   }
-  const style = getComputedStyle(document.documentElement);
-  const rawRgb = style.getPropertyValue('--app-accent-rgb').trim();
+  const root = document.documentElement;
+  // Prefer inline custom properties written by bootstrap to avoid a forced style recalc on launch.
+  let rawRgb = root.style.getPropertyValue('--app-accent-rgb').trim();
+  let rawGlowText = root.style.getPropertyValue('--app-glow').trim();
+  if ((!rawRgb || !rawGlowText) && typeof getComputedStyle === 'function') {
+    const computed = getComputedStyle(root);
+    if (!rawRgb) rawRgb = computed.getPropertyValue('--app-accent-rgb').trim();
+    if (!rawGlowText) rawGlowText = computed.getPropertyValue('--app-glow').trim();
+  }
+
   const parts = rawRgb.split(/[\s,]+/).filter(Boolean);
   let rgb = DEFAULT_ACCENT;
   if (parts.length >= 3) {
@@ -78,7 +100,7 @@ function readAccentState(): { rgb: AccentRgb; glowFactor: number } {
   if (maxChannel < 110) {
     rgb = mixHighlight(rgb, (110 - maxChannel) / (255 - maxChannel));
   }
-  const rawGlow = Number(style.getPropertyValue('--app-glow').trim());
+  const rawGlow = rawGlowText ? Number(rawGlowText) : 1;
   const glow = Number.isFinite(rawGlow) ? clamp01(rawGlow) : 1;
   return { rgb, glowFactor: 0.58 + 0.42 * glow };
 }
@@ -89,6 +111,37 @@ function mixHighlight(rgb: AccentRgb, weight: number): AccentRgb {
     g: Math.round(rgb.g + (255 - rgb.g) * weight),
     b: Math.round(rgb.b + (255 - rgb.b) * weight),
   };
+}
+
+// Rasterize all 20 glyph+band sprites once into a tiny offscreen sheet so the
+// RAF loop does GPU texture blits instead of hundreds of per-frame fillText calls.
+function buildGlyphAtlas(
+  dpr: number,
+  bandStyles: readonly [string, string, string, string],
+): GlyphAtlas | null {
+  if (typeof document === 'undefined') return null;
+  const spritePx = Math.max(1, Math.round(ATLAS_CELL_CSS_PX * dpr));
+  const canvas = document.createElement('canvas');
+  canvas.width = spritePx * GLYPH_VARIANTS;
+  canvas.height = spritePx * BAND_COUNT;
+  const ctx = canvas.getContext('2d', { alpha: true });
+  if (!ctx) return null;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = '400 11px ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (let band = 0; band < BAND_COUNT; band += 1) {
+    ctx.fillStyle = bandStyles[band]!;
+    const glyphs = band === 0 ? CREST_GLYPHS : WAKE_GLYPHS;
+    const cy = band * ATLAS_CELL_CSS_PX + ATLAS_CELL_CSS_PX * 0.5;
+    for (let col = 0; col < GLYPH_VARIANTS; col += 1) {
+      const cx = col * ATLAS_CELL_CSS_PX + ATLAS_CELL_CSS_PX * 0.5;
+      ctx.fillText(glyphs[col]!, cx, cy);
+    }
+  }
+  return { canvas, spritePx };
 }
 
 function buildGrid(width: number, height: number, dpr: number): GlyphGrid {
@@ -118,7 +171,37 @@ function buildGrid(width: number, height: number, dpr: number): GlyphGrid {
     }
   }
 
-  return { width, height, dpr, count, cellX, cellY, cellDiag, cellSeed };
+  const order = new Int32Array(count);
+  for (let i = 0; i < count; i += 1) order[i] = i;
+  // Ascending diagonal order lets renderFrame advance a single sliding active window.
+  order.sort((a, b) => cellDiag[a]! - cellDiag[b]!);
+  const sortedX = new Float32Array(count);
+  const sortedY = new Float32Array(count);
+  const sortedDiag = new Float32Array(count);
+  const sortedSeed = new Uint8Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const source = order[i]!;
+    sortedX[i] = cellX[source]!;
+    sortedY[i] = cellY[source]!;
+    sortedDiag[i] = cellDiag[source]!;
+    sortedSeed[i] = cellSeed[source]!;
+  }
+
+  const diagLen = Math.hypot(width, height);
+  return {
+    width,
+    height,
+    dpr,
+    diagLen,
+    angle: Math.atan2(height, width),
+    crossHalf: diagLen > 0 ? (width * height) / diagLen + 2 : 2,
+    sheenBandPx: Math.max(1, (TRAIL_BAND_WIDTH + SHEEN_HEAD_OVERHANG) * diagLen),
+    count,
+    cellX: sortedX,
+    cellY: sortedY,
+    cellDiag: sortedDiag,
+    cellSeed: sortedSeed,
+  };
 }
 
 /**
@@ -157,10 +240,14 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
     let rafId = 0;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
     let readyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-    let startedAt: number | null = null;
+    let lastFrameAt: number | null = null;
+    let elapsedMs = 0;
     let grid: GlyphGrid | null = null;
+    let atlas: GlyphAtlas | null = null;
+    let sheenGradient: CanvasGradient | null = null;
+    let activeStart = 0;
 
-    // Precomputed per-band fill styles so the RAF loop allocates zero strings.
+    // Precomputed per-band fill styles and sheen gradient so the RAF loop allocates zero objects/strings.
     let accent = DEFAULT_ACCENT;
     let crestRgb = mixHighlight(DEFAULT_ACCENT, 0.2);
     let bandStyles: readonly [string, string, string, string] = [
@@ -170,6 +257,20 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
       'rgba(226, 232, 240, 0.045)',
     ];
     let sheenPeakAlpha = 0.075;
+
+    const rebuildSheenGradient = () => {
+      if (!grid) return;
+      const bandWidth = TRAIL_BAND_WIDTH + SHEEN_HEAD_OVERHANG;
+      const crestStop = clamp01((TRAIL_BAND_WIDTH - CREST_WIDTH * 0.5) / bandWidth);
+      const grad = ctx.createLinearGradient(0, 0, grid.sheenBandPx, 0);
+      grad.addColorStop(0, `rgba(${accent.r}, ${accent.g}, ${accent.b}, 0)`);
+      grad.addColorStop(
+        crestStop,
+        `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${sheenPeakAlpha.toFixed(4)})`,
+      );
+      grad.addColorStop(1, `rgba(${accent.r}, ${accent.g}, ${accent.b}, 0)`);
+      sheenGradient = grad;
+    };
 
     const refreshPalette = () => {
       const next = readAccentState();
@@ -183,6 +284,10 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
         `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${(0.1 * g).toFixed(3)})`,
         `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${(0.045 * g).toFixed(3)})`,
       ];
+      if (grid) {
+        atlas = buildGlyphAtlas(grid.dpr, bandStyles);
+        rebuildSheenGradient();
+      }
     };
 
     const syncGeometry = () => {
@@ -196,7 +301,18 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
       canvas.height = Math.round(height * dpr);
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
+      activeStart = 0;
+      const dprChanged = !atlas || grid?.dpr !== dpr;
       grid = buildGrid(width, height, dpr);
+      if (dprChanged) {
+        atlas = buildGlyphAtlas(dpr, bandStyles);
+      }
+      if (!atlas) {
+        ctx.font = '400 11px ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+      }
+      rebuildSheenGradient();
     };
 
     const cleanup = () => {
@@ -214,6 +330,12 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
       }
       window.removeEventListener('resize', syncGeometry);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (atlas) {
+        atlas.canvas.width = 0;
+        atlas.canvas.height = 0;
+        atlas = null;
+      }
+      sheenGradient = null;
       canvas.width = 0;
       canvas.height = 0;
     };
@@ -228,69 +350,104 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
     const renderFrame = (now: number) => {
       if (disposed || !grid) return;
 
-      if (startedAt === null) startedAt = now;
-      const t = clamp01((now - startedAt) / SWEEP_DURATION_MS);
+      if (lastFrameAt === null) {
+        lastFrameAt = now;
+      } else {
+        // Clamp any startup decode hiccup so the sweep glides smoothly instead of teleporting.
+        elapsedMs += Math.min(Math.max(0, now - lastFrameAt), MAX_FRAME_STEP_MS);
+        lastFrameAt = now;
+      }
+      const t = clamp01(elapsedMs / SWEEP_DURATION_MS);
       const eased = 1 - (1 - t) ** 2.55;
       const front = -0.02 + eased * (1.04 + TRAIL_BAND_WIDTH);
-      const stepBucket = Math.floor((now - startedAt) / GLYPH_STEP_MS);
+      const stepBucket = Math.floor(elapsedMs / GLYPH_STEP_MS);
 
-      const { width, height, dpr, count, cellX, cellY, cellDiag, cellSeed } = grid;
+      const {
+        width,
+        height,
+        dpr,
+        diagLen,
+        angle,
+        crossHalf,
+        sheenBandPx,
+        count,
+        cellX,
+        cellY,
+        cellDiag,
+        cellSeed,
+      } = grid;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      // Gossamer diagonal accent sheen along the active ribbon (never blocks UI legibility).
-      const fadeEnvelope = t < 0.12 ? t / 0.12 : t > 0.78 ? (1 - t) / 0.22 : 1;
-      const sheenAlpha = sheenPeakAlpha * clamp01(fadeEnvelope);
-      if (sheenAlpha > 0.002) {
-        const grad = ctx.createLinearGradient(0, 0, width, height);
-        const tailStop = clamp01(front - TRAIL_BAND_WIDTH);
-        const crestStop = clamp01(front - CREST_WIDTH * 0.5);
-        const headStop = clamp01(front + 0.03);
-        grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-        if (tailStop > 0 && tailStop < 1) {
-          grad.addColorStop(tailStop, 'rgba(0, 0, 0, 0)');
-        }
-        if (crestStop > 0 && crestStop < 1) {
-          grad.addColorStop(
-            crestStop,
-            `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${sheenAlpha.toFixed(4)})`,
-          );
-        }
-        if (headStop > 0 && headStop < 1) {
-          grad.addColorStop(headStop, 'rgba(0, 0, 0, 0)');
-        }
-        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, width, height);
+      // Gossamer diagonal accent sheen constrained to the active ribbon (~17% viewport area).
+      const fadeEnvelope = clamp01(t < 0.12 ? t / 0.12 : t > 0.78 ? (1 - t) / 0.22 : 1);
+      if (fadeEnvelope > 0.01 && sheenGradient && sheenPeakAlpha > 0.002) {
+        ctx.save();
+        ctx.globalAlpha = fadeEnvelope;
+        ctx.rotate(angle);
+        ctx.translate((front - TRAIL_BAND_WIDTH) * diagLen, 0);
+        ctx.fillStyle = sheenGradient;
+        ctx.fillRect(0, -crossHalf, sheenBandPx, crossHalf * 2);
+        ctx.restore();
       }
 
-      // Draw sparse micro-glyphs in 4 precomputed opacity bands (minimal fillStyle switches).
-      ctx.font = '400 11px ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
+      // Advance the sliding diagonal window and blit pre-rasterized micro-glyphs.
+      const tailEdge = front - TRAIL_BAND_WIDTH;
+      while (activeStart < count && cellDiag[activeStart]! <= tailEdge) {
+        activeStart += 1;
+      }
 
-      let currentBand = -1;
-      for (let i = 0; i < count; i += 1) {
-        const delta = front - cellDiag[i]!;
-        if (delta < 0 || delta >= TRAIL_BAND_WIDTH) continue;
-
-        let band: number;
-        let glyph: string;
-        const seed = cellSeed[i]! + stepBucket;
-        if (delta < CREST_WIDTH) {
-          band = 0;
-          glyph = CREST_GLYPHS[seed % CREST_GLYPHS.length]!;
-        } else {
-          const trailRatio = (delta - CREST_WIDTH) / (TRAIL_BAND_WIDTH - CREST_WIDTH);
-          band = trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
-          glyph = WAKE_GLYPHS[seed % WAKE_GLYPHS.length]!;
+      const halfSprite = ATLAS_CELL_CSS_PX * 0.5;
+      const wakeSpan = TRAIL_BAND_WIDTH - CREST_WIDTH;
+      if (atlas) {
+        const { canvas: sheet, spritePx } = atlas;
+        for (let i = activeStart; i < count; i += 1) {
+          const diag = cellDiag[i]!;
+          if (diag > front) break;
+          const delta = front - diag;
+          const variant = (cellSeed[i]! + stepBucket) % GLYPH_VARIANTS;
+          let band: number;
+          if (delta < CREST_WIDTH) {
+            band = 0;
+          } else {
+            const trailRatio = (delta - CREST_WIDTH) / wakeSpan;
+            band = trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
+          }
+          ctx.drawImage(
+            sheet,
+            variant * spritePx,
+            band * spritePx,
+            spritePx,
+            spritePx,
+            cellX[i]! - halfSprite,
+            cellY[i]! - halfSprite,
+            ATLAS_CELL_CSS_PX,
+            ATLAS_CELL_CSS_PX,
+          );
         }
-
-        if (band !== currentBand) {
-          ctx.fillStyle = bandStyles[band]!;
-          currentBand = band;
+      } else {
+        let currentBand = -1;
+        for (let i = activeStart; i < count; i += 1) {
+          const diag = cellDiag[i]!;
+          if (diag > front) break;
+          const delta = front - diag;
+          const variant = (cellSeed[i]! + stepBucket) % GLYPH_VARIANTS;
+          let band: number;
+          let glyph: string;
+          if (delta < CREST_WIDTH) {
+            band = 0;
+            glyph = CREST_GLYPHS[variant]!;
+          } else {
+            const trailRatio = (delta - CREST_WIDTH) / wakeSpan;
+            band = trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
+            glyph = WAKE_GLYPHS[variant]!;
+          }
+          if (band !== currentBand) {
+            ctx.fillStyle = bandStyles[band]!;
+            currentBand = band;
+          }
+          ctx.fillText(glyph, cellX[i]!, cellY[i]!);
         }
-        ctx.fillText(glyph, cellX[i]!, cellY[i]!);
       }
 
       if (t >= 1) {
@@ -308,12 +465,16 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
         readyFallbackTimer = null;
       }
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      refreshPalette();
-      syncGeometry();
-      window.addEventListener('resize', syncGeometry);
-      // Arm the safety deadline only once the reveal has actually started.
+      // Warm geometry + glyph atlas on the first settled frame after native window show,
+      // then start the sweep on the following frame so DWM show/initial layout never clips frame 1.
       safetyTimer = setTimeout(finish, SAFETY_TIMEOUT_MS);
-      rafId = requestAnimationFrame(renderFrame);
+      rafId = requestAnimationFrame(() => {
+        if (disposed) return;
+        refreshPalette();
+        syncGeometry();
+        window.addEventListener('resize', syncGeometry);
+        rafId = requestAnimationFrame(renderFrame);
+      });
     };
 
     let revealed = false;
@@ -369,7 +530,7 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
       ref={canvasRef}
       aria-hidden='true'
       data-startup-ascii-reveal='true'
-      className='pointer-events-none fixed inset-0 z-[120] select-none motion-reduce:hidden'
+      className='pointer-events-none fixed inset-0 z-[120] select-none contain-strict motion-reduce:hidden'
     />
   );
 }

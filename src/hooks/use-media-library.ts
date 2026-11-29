@@ -6,7 +6,6 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { Channel } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import {
   api,
@@ -27,10 +26,12 @@ import {
 } from '@/lib/api';
 import { bumpWatchProgressEpoch, getWatchProgressEpoch } from '@/lib/api-cache';
 import { pendingDetailsPrefetch } from '@/lib/details-prefetch';
+import { isSameMediaKind } from '@/lib/history-playback';
 import { notifyAction } from '@/lib/notify';
-import { reinsertSnapshotRows, restoreQueryArrayEntry } from '@/lib/optimistic-query';
+import { reinsertSnapshotRows } from '@/lib/optimistic-query';
 import {
   invalidateLibraryQueries,
+  invalidateListMetadataQueries,
   invalidateListQueries,
   invalidatePlaybackHistoryQueries,
   LIBRARY_QUERY_KEY,
@@ -113,7 +114,7 @@ interface ListMembershipVariables {
 
 interface ToggleLibraryMutationContext {
   itemId?: string;
-  previousLibraryItem?: MediaItem;
+  wasInLibrary?: boolean;
   removal?: LibraryRemovalSnapshot;
 }
 
@@ -125,7 +126,7 @@ interface ProfileLibraryRemoval {
 
 interface LibraryRemovalSnapshot {
   ids: ReadonlySet<string>;
-  previousLibrary: MediaItem[];
+  previousLibrary: ReadonlySet<string> | undefined;
   previousStatuses: Record<string, WatchStatus>;
   previousProfileEntries: ProfileLibraryRemoval[];
 }
@@ -268,16 +269,46 @@ function restoreCachedWatchHistory(
   }
 }
 
-// Shared per-array index built once per fetch, reused by all cards.
-const libraryIdSetCache = new WeakMap<MediaItem[], Set<string>>();
+export function removeCachedContinueWatchingTitle(
+  queryClient: QueryClient,
+  itemId: string,
+  mediaType: string,
+) {
+  return removeCachedWatchHistory(
+    queryClient,
+    (entry) => entry.id === itemId && isSameMediaKind(entry.type_, mediaType),
+    true,
+  );
+}
 
-function getLibraryIdSet(library: MediaItem[]): Set<string> {
-  let cached = libraryIdSetCache.get(library);
-  if (!cached) {
-    cached = new Set(library.map((item) => item.id));
-    libraryIdSetCache.set(library, cached);
-  }
-  return cached;
+export function restoreCachedContinueWatchingTitle(
+  queryClient: QueryClient,
+  context: CachedHistoryRemoval | undefined,
+) {
+  restoreCachedWatchHistory(queryClient, context);
+}
+
+function syncCachedContinueWatchingProgress(
+  queryClient: QueryClient,
+  item: MediaItem,
+  progress: TitleWatchProgress,
+) {
+  const matches = (row: WatchProgress) =>
+    row.id === item.id && isSameMediaKind(row.type_, item.type);
+  const candidate = isSeriesLikeMediaType(item.type)
+    ? progress.seriesResumeEntry
+    : progress.movieResumeEntry;
+  const replacement = candidate && matches(candidate) ? candidate : undefined;
+  queryClient.setQueriesData<ResumeRailEntry[]>({ queryKey: [RESUME_RAIL_QUERY_KEY] }, (rows) => {
+    if (!rows) return rows;
+    let changed = false;
+    const next = rows.flatMap((entry) => {
+      if (entry.isNewEpisode !== undefined || !matches(entry.row)) return [entry];
+      changed = true;
+      return replacement ? [{ ...entry, row: replacement }] : [];
+    });
+    return changed ? next : rows;
+  });
 }
 
 export function useProfileLibrary(filters: LibraryFilters, options?: { enabled?: boolean }) {
@@ -337,10 +368,7 @@ export function useResumeRail(localToday: string | undefined, localTodayMs: numb
       });
       const request = query?.promise;
       const progressEpoch = getWatchProgressEpoch();
-      const channel = new Channel<ResumeRailEntry[]>();
-      // Channel is not an EventTarget — onmessage is its only surface.
-      // eslint-disable-next-line unicorn/prefer-add-event-listener
-      channel.onmessage = (snapshot) => {
+      return api.getResumeRail(localToday, localTodayMs, (snapshot) => {
         if (
           snapshot.length > 0 &&
           query?.promise === request &&
@@ -350,10 +378,6 @@ export function useResumeRail(localToday: string | undefined, localTodayMs: numb
         ) {
           queryClient.setQueryData(resumeRailQueryKey(localToday), snapshot);
         }
-      };
-      return api.getResumeRail(localToday, localTodayMs, channel).finally(() => {
-        // eslint-disable-next-line unicorn/prefer-add-event-listener
-        channel.onmessage = () => undefined;
       });
     },
     enabled,
@@ -418,11 +442,11 @@ export function useIsItemInLibrary(itemId?: string, options?: SharedCollectionQu
   const enabled = (options?.enabled ?? true) && Boolean(itemId);
   return useQuery({
     queryKey: LIBRARY_QUERY_KEY,
-    queryFn: api.getLibrary,
+    queryFn: async (): Promise<ReadonlySet<string>> => new Set(await api.getLibraryIds()),
     enabled,
     subscribed: enabled,
     staleTime: options?.staleTime ?? LIBRARY_STALE_TIME,
-    select: (library: MediaItem[]) => Boolean(itemId && getLibraryIdSet(library).has(itemId)),
+    select: (ids) => itemId !== undefined && ids.has(itemId),
   });
 }
 
@@ -510,17 +534,13 @@ function restoreCachedProfileLibraryItems(
   }
 }
 
-export function setCachedLibraryMembership(
-  queryClient: QueryClient,
-  item: MediaItem,
-  saved: boolean,
-) {
-  queryClient.setQueryData<MediaItem[]>(LIBRARY_QUERY_KEY, (old) => {
-    if (!old) return old;
-    if (!saved) return old.filter((entry) => entry.id !== item.id);
-    return old.some((entry) => entry.id === item.id)
-      ? old.map((entry) => (entry.id === item.id ? toMediaItem(item) : entry))
-      : [...old, toMediaItem(item)];
+export function setCachedLibraryMembership(queryClient: QueryClient, id: string, saved: boolean) {
+  queryClient.setQueryData<ReadonlySet<string>>(LIBRARY_QUERY_KEY, (old) => {
+    if (!old || old.has(id) === saved) return old;
+    const next = new Set(old);
+    if (saved) next.add(id);
+    else next.delete(id);
+    return next;
   });
 }
 
@@ -533,13 +553,15 @@ async function removeCachedLibraryItems(
     queryClient.cancelQueries({ queryKey: PROFILE_LIBRARY_QUERY_KEY }),
     queryClient.cancelQueries({ queryKey: WATCH_STATUSES_QUERY_KEY }),
   ]);
-  const previousLibrary = queryClient.getQueryData<MediaItem[]>(LIBRARY_QUERY_KEY) ?? [];
+  const previousLibrary = queryClient.getQueryData<ReadonlySet<string>>(LIBRARY_QUERY_KEY);
   const previousStatuses =
     queryClient.getQueryData<Record<string, WatchStatus>>(WATCH_STATUSES_QUERY_KEY) ?? {};
   const previousProfileEntries = removeCachedProfileLibraryItems(queryClient, ids);
-  queryClient.setQueryData<MediaItem[]>(LIBRARY_QUERY_KEY, (current) =>
-    current?.filter((item) => !ids.has(item.id)),
-  );
+  if (previousLibrary && [...ids].some((id) => previousLibrary.has(id))) {
+    const next = new Set(previousLibrary);
+    for (const id of ids) next.delete(id);
+    queryClient.setQueryData(LIBRARY_QUERY_KEY, next);
+  }
   patchCachedWatchStatuses(queryClient, ids, () => null);
   return { ids, previousLibrary, previousStatuses, previousProfileEntries };
 }
@@ -560,12 +582,14 @@ function restoreCachedLibraryItems(
   queryClient: QueryClient,
   { ids, previousLibrary, previousStatuses, previousProfileEntries }: LibraryRemovalSnapshot,
 ) {
-  const matchesItem = (row: MediaItem) => ids.has(row.id);
-  queryClient.setQueryData<MediaItem[]>(LIBRARY_QUERY_KEY, (current) =>
-    current
-      ? reinsertSnapshotRows(current, previousLibrary, matchesItem, (row) => row.id)
-      : current,
-  );
+  if (previousLibrary) {
+    queryClient.setQueryData<ReadonlySet<string>>(LIBRARY_QUERY_KEY, (current) => {
+      if (!current) return current;
+      const next = new Set(current);
+      for (const id of ids) if (previousLibrary.has(id)) next.add(id);
+      return next;
+    });
+  }
   restoreCachedProfileLibraryItems(queryClient, previousProfileEntries, ids);
   restoreCachedWatchStatuses(queryClient, ids, previousStatuses);
 }
@@ -611,21 +635,16 @@ export function useToggleLibraryItem(options: UseMediaCollectionActionsOptions) 
         };
       }
       await queryClient.cancelQueries({ queryKey: LIBRARY_QUERY_KEY });
-      const previousLibraryItem = queryClient
-        .getQueryData<MediaItem[]>(LIBRARY_QUERY_KEY)
-        ?.find((entry) => entry.id === item.id);
-      setCachedLibraryMembership(queryClient, item, true);
-      return { itemId: item.id, previousLibraryItem };
+      const wasInLibrary = queryClient
+        .getQueryData<ReadonlySet<string>>(LIBRARY_QUERY_KEY)
+        ?.has(item.id);
+      setCachedLibraryMembership(queryClient, item.id, true);
+      return { itemId: item.id, wasInLibrary };
     },
     onError: (_error, _variables, context) => {
       if (context?.removal) restoreCachedLibraryItems(queryClient, context.removal);
       else if (context?.itemId !== undefined) {
-        restoreQueryArrayEntry(
-          queryClient,
-          LIBRARY_QUERY_KEY,
-          context.itemId,
-          context.previousLibraryItem,
-        );
+        setCachedLibraryMembership(queryClient, context.itemId, context.wasInLibrary === true);
       }
 
       notifyAction('Failed to update library', { tone: 'error' });
@@ -636,7 +655,7 @@ export function useToggleLibraryItem(options: UseMediaCollectionActionsOptions) 
       }
 
       await queryClient.cancelQueries({ queryKey: LIBRARY_QUERY_KEY });
-      setCachedLibraryMembership(queryClient, savedItem ?? item, savedItem !== null);
+      setCachedLibraryMembership(queryClient, savedItem?.id ?? item.id, savedItem !== null);
     },
     onSettled: (_data, error, { isInLibrary }) =>
       reconcileCollectionQueries(queryClient, 'library-membership', error != null, isInLibrary),
@@ -650,7 +669,12 @@ export function useToggleLibraryItem(options: UseMediaCollectionActionsOptions) 
         mutation.mutate(options);
       }
     },
-    mutateAsync: () => mutation.mutateAsync(options),
+    mutateAsync: () => {
+      if (queryClient.isMutating({ mutationKey, exact: true }) > 0) {
+        return Promise.reject(new Error('Library update already in progress'));
+      }
+      return mutation.mutateAsync(options);
+    },
   };
 }
 
@@ -803,24 +827,26 @@ export function useBulkAddToList() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey: ['list-membership', 'bulk-add'],
-    mutationFn: ({ listId, itemIds }: { listId: string; itemIds: string[] }) =>
-      api.bulkAddToList(listId, itemIds),
-    onMutate: async ({ listId, itemIds }) => {
+    mutationFn: ({
+      listId,
+      itemIds,
+    }: {
+      listId: string;
+      itemIds: string[];
+      selectedItems?: ReadonlyMap<string, MediaItem>;
+    }) => api.bulkAddToList(listId, itemIds),
+    onMutate: async ({ listId, itemIds, selectedItems }) => {
       const selectedIds = new Set(itemIds);
       const itemsById = new Map<string, MediaItem>();
-      const snapshots = [
-        queryClient.getQueryData<MediaItem[]>(LIBRARY_QUERY_KEY) ?? [],
-        ...queryClient
-          .getQueriesData<ProfileLibrary>({ queryKey: PROFILE_LIBRARY_QUERY_KEY })
-          .map(([, data]) => data?.items ?? []),
-      ];
-      for (const snapshot of snapshots) {
-        for (const item of snapshot) {
+      for (const [, snapshot] of queryClient.getQueriesData<ProfileLibrary>({
+        queryKey: PROFILE_LIBRARY_QUERY_KEY,
+      })) {
+        for (const item of snapshot?.items ?? []) {
           if (selectedIds.has(item.id)) itemsById.set(item.id, item);
         }
       }
       const items = [...selectedIds]
-        .map((id) => itemsById.get(id))
+        .map((id) => itemsById.get(id) ?? selectedItems?.get(id))
         .filter((item) => item !== undefined);
       await cancelListQueries(queryClient);
       return setCachedListItems(queryClient, listId, new Set(items.map((item) => item.id)), items);
@@ -952,11 +978,9 @@ export function useRemoveFromContinueWatching({
       return normalizedMediaType;
     },
     onMutate: () =>
-      removeCachedWatchHistory(
-        queryClient,
-        (entry) => entry.id === itemId && entry.type_ === normalizedMediaType,
-        true,
-      ),
+      normalizedMediaType
+        ? removeCachedContinueWatchingTitle(queryClient, itemId, normalizedMediaType)
+        : undefined,
     onSuccess: (dismissedType, _variables, context) => {
       toastRemovedWithUndo(
         'Removed from Continue Watching',
@@ -1045,6 +1069,7 @@ function useEpisodesWatchedMutation(
     },
     onSuccess: ([progress, previousRows, statusChange], { episodes, watched, label }) => {
       queryClient.setQueryData<TitleWatchProgress>(progressKey, progress);
+      if (item) syncCachedContinueWatchingProgress(queryClient, item, progress);
       if (seasonAction && item) {
         toastRemovedWithUndo(
           label ?? (watched ? 'Season marked as watched' : 'Season marked as unwatched'),
@@ -1093,6 +1118,7 @@ const collectionReconciliationTimers = new WeakMap<
   {
     timer: ReturnType<typeof setTimeout>;
     library: boolean;
+    list: boolean;
     refetchLibrary: boolean;
     watchStatusChanged: boolean;
   }
@@ -1108,6 +1134,7 @@ export function reconcileCollectionQueries(
   clearTimeout(previous?.timer);
   const pending = {
     library: mutationKey === 'library-membership' || previous?.library === true,
+    list: mutationKey === 'list-membership' || previous?.list === true,
     refetchLibrary: refetchLibrary || previous?.refetchLibrary === true,
     watchStatusChanged:
       previous?.watchStatusChanged === true ||
@@ -1123,15 +1150,18 @@ export function reconcileCollectionQueries(
       )
         return;
       collectionReconciliationTimers.delete(queryClient);
-      void (pending.library
-        ? invalidateLibraryQueries(queryClient, {
-            watchStatusChanged: pending.watchStatusChanged,
-            refetchLibrary:
-              pending.refetchLibrary ||
-              queryClient.getQueryData(LIBRARY_QUERY_KEY) === undefined ||
-              queryClient.getQueryState(LIBRARY_QUERY_KEY)?.isInvalidated,
-          })
-        : invalidateListQueries(queryClient, { membershipOnly: true }));
+      if (pending.library) {
+        void invalidateLibraryQueries(queryClient, {
+          watchStatusChanged: pending.watchStatusChanged,
+          refetchLibrary:
+            pending.refetchLibrary ||
+            queryClient.getQueryData(LIBRARY_QUERY_KEY) === undefined ||
+            queryClient.getQueryState(LIBRARY_QUERY_KEY)?.isInvalidated,
+        });
+        if (pending.list) void invalidateListMetadataQueries(queryClient);
+      } else {
+        void invalidateListQueries(queryClient, { membershipOnly: true });
+      }
     }, 0),
   };
   collectionReconciliationTimers.set(queryClient, pending);

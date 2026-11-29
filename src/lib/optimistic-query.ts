@@ -9,20 +9,6 @@ interface RunOptimisticQueryMutationOptions<TData, TVariables> {
   variables: TVariables;
 }
 
-export function restoreQueryArrayEntry(
-  queryClient: QueryClient,
-  queryKey: QueryKey,
-  itemId: string,
-  previousEntry: { id: string } | null | undefined,
-): void {
-  queryClient.setQueryData<{ id: string }[]>(queryKey, (current) => {
-    if (!previousEntry) return current?.filter((entry) => entry.id !== itemId);
-    return current?.some((entry) => entry.id === itemId)
-      ? current.map((entry) => (entry.id === itemId ? previousEntry : entry))
-      : [...(current ?? []), previousEntry];
-  });
-}
-
 // Anchors each restored row beside its nearest snapshot neighbour still cached (predecessor first, then successor), so overlapping removals keep relative order.
 export function reinsertSnapshotRows<T>(
   current: readonly T[],

@@ -1,8 +1,8 @@
+use super::addon_settings::merge_classified_capabilities;
 use super::backup_commands::{
     normalize_backup_path, prepare_import_lists, validate_backup_size, validate_import_capacity,
     MAX_BACKUP_PATH_LEN, MAX_IMPORT_BYTES,
 };
-use super::config_commands::{classify_missing_addon_capabilities, merge_classified_capabilities};
 use super::config_store::{
     normalize_addon_url, resolve_addon_configs, AddonConfig, LEGACY_INSTALL_SCHEME,
 };
@@ -384,8 +384,8 @@ fn up_next_filters_before_recency_cap_and_rejects_stale_or_unfinished_sources() 
     assert_eq!(sources[11].id, "tt13");
 }
 
-fn up_next_schedule(episodes: &[(u32, u32, &str)]) -> media_commands::MediaSchedule {
-    media_commands::MediaSchedule {
+fn up_next_schedule(episodes: &[(u32, u32, &str)]) -> media_schedule::MediaSchedule {
+    media_schedule::MediaSchedule {
         id: "tt7654321".to_string(),
         type_: "series".to_string(),
         title: "Schedule title".to_string(),
@@ -395,7 +395,7 @@ fn up_next_schedule(episodes: &[(u32, u32, &str)]) -> media_commands::MediaSched
             .iter()
             .enumerate()
             .map(
-                |(index, &(season, episode, date))| media_commands::MediaScheduleEpisode {
+                |(index, &(season, episode, date))| media_schedule::MediaScheduleEpisode {
                     id: index.to_string(),
                     title: None,
                     season,
@@ -2016,31 +2016,6 @@ fn unclassified_snapshots_leave_the_name_and_capabilities_untouched() {
         .0
     );
     assert_eq!(installed, vec![addon]);
-}
-
-#[tokio::test]
-async fn new_addon_validation_reports_failure_without_rejecting_installed_offline_sources() {
-    for enabled in [true, false] {
-        let addon = AddonConfig {
-            url: "http://127.0.0.1:0/config?token=private-value".to_string(),
-            name: "127.0.0.1:0".to_string(),
-            capabilities: None,
-            enabled,
-            ..cinemeta_addon()
-        };
-        let error = classify_missing_addon_capabilities(vec![addon.clone()], true)
-            .await
-            .expect_err("a new unreachable addon must not report a successful installation");
-        assert!(error.contains("Failed to reach addon"), "enabled={enabled}");
-        assert!(!error.contains("private-value"), "enabled={enabled}");
-        assert_eq!(
-            classify_missing_addon_capabilities(vec![addon.clone()], false)
-                .await
-                .expect("installed offline sources remain usable settings entries"),
-            vec![addon],
-            "enabled={enabled}"
-        );
-    }
 }
 
 /// Table-driven `normalize_addon_url` cases: `Ok(Some(url))` expects a

@@ -18,7 +18,7 @@ function TooltipContent({
     <TooltipPrimitive.Content
       sideOffset={sideOffset}
       className={cn(
-        'z-50 overflow-hidden rounded-md border border-white/10 bg-zinc-950/95 px-3 py-2 text-[13px] leading-relaxed text-zinc-100 shadow-xl animate-surface-in data-[state=closed]:animate-surface-out motion-reduce:animate-none motion-reduce:data-[state=closed]:animate-none',
+        'z-50 overflow-hidden rounded-md border border-white/[0.09] bg-[#09090b] px-2.5 py-1.5 text-[12.5px] font-medium leading-snug text-zinc-100 shadow-[0_12px_32px_-8px_rgb(0_0_0/0.9)] animate-surface-in data-[state=closed]:animate-surface-out motion-reduce:animate-none motion-reduce:data-[state=closed]:animate-none',
         className,
       )}
       {...props}

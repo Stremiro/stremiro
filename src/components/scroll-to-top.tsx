@@ -46,7 +46,7 @@ export function ScrollToTop() {
           window.scrollTo({ top: 0, behavior: scrollBehavior() });
         }}
         className={cn(
-          'group fixed bottom-4 left-1/2 z-30 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border border-white/[0.08] bg-zinc-950/70 text-zinc-400 shadow-[0_14px_34px_-18px_rgb(0_0_0/0.95),inset_0_1px_0_rgb(255_255_255/0.05)] backdrop-blur-md transition-[opacity,translate,color,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/15 hover:bg-zinc-900/80 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35 motion-reduce:transition-none',
+          'group fixed bottom-4 left-1/2 z-30 flex size-9 -translate-x-1/2 items-center justify-center rounded-md border border-white/[0.08] bg-zinc-950/80 text-zinc-400 shadow-[0_14px_34px_-18px_rgb(0_0_0/0.95)] backdrop-blur-md transition-[opacity,translate,color,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/15 hover:bg-zinc-900/90 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35 motion-reduce:transition-none',
           visible ? 'translate-y-0 opacity-100' : 'pointer-events-none translate-y-2.5 opacity-0',
         )}
       >

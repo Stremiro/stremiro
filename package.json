@@ -1,7 +1,7 @@
 {
   "name": "stremiro",
   "private": true,
-  "version": "0.9.6-beta",
+  "version": "0.9.7-beta",
   "type": "module",
   "packageManager": "bun@1.4.2",
   "engines": {
@@ -27,7 +27,7 @@
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --locked",
     "test:ui": "bun test ./scripts",
-    "check": "bun run format:check && bun run lint && bun run typecheck && bun run test:ui && bun run release:version:check && bun run fmt:rust && bun run clippy",
+    "check": "bun run --parallel --no-exit-on-error format:check lint typecheck test:ui release:version:check fmt:rust clippy",
     "release:version:check": "bun ./scripts/release-version.mjs check",
     "release:version:set": "bun ./scripts/release-version.mjs set",
     "release:manifest": "bun ./scripts/release-github.mjs manifest",
@@ -60,13 +60,13 @@
   },
   "devDependencies": {
     "@babel/core": "^7.29.7",
-    "@rolldown/plugin-babel": "^0.2.4",
+    "@rolldown/plugin-babel": "^0.3.2",
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/cli": "^2.12.4",
     "@types/node": "^26.6.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.1.2",
+    "@vitejs/plugin-react": "^6.3.0",
     "babel-plugin-react-compiler": "^1.0.0",
     "oxfmt": "0.70.0",
     "oxlint": "1.85.0",
@@ -74,6 +74,6 @@
     "tailwindcss": "^4.3.3",
     "tailwindcss-animate": "^1.0.7",
     "typescript": "~7.0.2",
-    "vite": "^8.3.5"
+    "vite": "^8.4.0"
   }
 }

@@ -21,7 +21,6 @@ import { BROWSE_SHORTCUTS, CALENDAR_SHORTCUTS } from '@/lib/shortcuts';
 import { cn } from '@/lib/utils';
 import {
   SETTINGS_CAPTION_CLASS,
-  SETTINGS_OUTLINE_BUTTON_CLASS,
   SettingsBody,
   SettingsCard,
   SettingsGroup,
@@ -33,8 +32,8 @@ const SLOT_IDS = ['primary', 'secondary'] as const;
 const MODIFIER_KEYS = new Set(['shift', 'control', 'alt', 'altgraph', 'meta', 'os']);
 
 const KEY_SLOT_CLASS =
-  'inline-flex h-7 min-w-7 cursor-pointer items-center justify-center whitespace-nowrap rounded-md border px-2 font-mono text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/45 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
-const SHORTCUT_CAPTION_CLASS = `mb-1.5 ${SETTINGS_CAPTION_CLASS}`;
+  'inline-flex h-8 min-w-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-[5px] border px-2.5 font-mono text-[12.5px] font-medium leading-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/45 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 motion-reduce:transition-none';
+const SHORTCUT_CAPTION_CLASS = `mb-2 border-b border-white/[0.06] pb-2 ${SETTINGS_CAPTION_CLASS}`;
 export const FIXED_SHORTCUT_SECTIONS = [
   ['Player', FIXED_PLAYER_SHORTCUTS],
   ['Browsing', BROWSE_SHORTCUTS],
@@ -169,7 +168,7 @@ export function ShortcutsSection() {
   };
 
   return (
-    <div className='space-y-8'>
+    <div className='space-y-6'>
       <SettingsQueryError query={preferencesQuery} message="Couldn't load your shortcuts." />
       <SettingsGroup>
         <SettingsGroupHeader
@@ -179,16 +178,13 @@ export function ShortcutsSection() {
           action={
             <Button
               size='sm'
-              variant='outline'
+              variant='ghost'
               disabled={isHydrating}
               aria-disabled={isSaving || !hasOverrides || undefined}
               onClick={handleResetAll}
-              className={cn(
-                'h-10 gap-2 px-3.5 text-[14px] aria-disabled:pointer-events-none aria-disabled:opacity-50',
-                SETTINGS_OUTLINE_BUTTON_CLASS,
-              )}
+              className='h-9 gap-1.5 rounded-md px-3 text-[13.5px] font-medium text-zinc-400 hover:bg-white/[0.06] hover:text-white aria-disabled:pointer-events-none aria-disabled:opacity-35'
             >
-              <RotateCcw className='h-3.5 w-3.5' />
+              <RotateCcw aria-hidden='true' className='size-3.5' />
               Reset all
             </Button>
           }
@@ -197,18 +193,18 @@ export function ShortcutsSection() {
           <p
             aria-live='polite'
             className={cn(
-              'border-b border-white/[0.06] px-4 sm:px-6 text-[13px] text-zinc-300',
+              'border-b border-white/[0.06] px-4 sm:px-5 text-[13px] text-zinc-300',
               notice ? 'py-2.5' : 'hidden',
             )}
           >
             {notice}
           </p>
           <SettingsBody className='@container/shortcuts'>
-            <div className='grid items-start gap-6 @min-[42rem]/shortcuts:grid-cols-2 @min-[64rem]/shortcuts:grid-cols-3'>
+            <div className='grid gap-x-8 gap-y-6 @min-[42rem]/shortcuts:grid-cols-2 @min-[68rem]/shortcuts:grid-cols-3'>
               {PLAYER_ACTION_GROUPS.map((group) => (
                 <section key={group} aria-label={group} className='min-w-0'>
                   <h3 className={SHORTCUT_CAPTION_CLASS}>{group}</h3>
-                  <ul className='divide-y divide-white/[0.06]'>
+                  <ul className='divide-y divide-white/[0.05]'>
                     {PLAYER_ACTIONS.filter((action) => action.group === group).map((action) => (
                       <PlayerBindingRow
                         key={action.id}
@@ -244,14 +240,14 @@ export function ShortcutsSection() {
         />
         <SettingsCard>
           <SettingsBody className='@container/shortcuts'>
-            <div className='grid items-start gap-6 @min-[42rem]/shortcuts:grid-cols-2 @min-[64rem]/shortcuts:grid-cols-3'>
+            <div className='grid gap-x-8 gap-y-6 @min-[42rem]/shortcuts:grid-cols-2 @min-[68rem]/shortcuts:grid-cols-3'>
               {FIXED_SHORTCUT_SECTIONS.map(([title, shortcuts]) => (
                 <section key={title} aria-label={title} className='min-w-0'>
                   <h3 className={SHORTCUT_CAPTION_CLASS}>{title}</h3>
                   <ShortcutTable
                     shortcuts={shortcuts}
                     idPrefix={`setting-fixed-${title}`}
-                    className='grid-cols-1 divide-y divide-white/[0.06] @xl:grid-cols-1 [&>div]:h-auto [&>div]:min-h-10 [&>div]:py-1.5 [&_dt]:whitespace-normal [&_dt]:overflow-visible [&_dd]:max-w-[60%] [&_dd]:flex-wrap [&_dd]:justify-end'
+                    className='grid-cols-1 divide-y divide-white/[0.05] @xl:grid-cols-1 [&>div]:min-h-10 [&>div]:py-2 [&_dt]:whitespace-normal [&_dt]:overflow-visible [&_dd]:max-w-[60%] [&_dd]:flex-wrap [&_dd]:justify-end'
                   />
                 </section>
               ))}
@@ -294,20 +290,34 @@ function PlayerBindingRow({
   return (
     <li
       id={`setting-shortcut-${action}`}
-      className='flex min-h-11 items-center justify-between gap-3 py-2.5'
+      className='group/shortcut -mx-2 flex min-h-11 items-center justify-between gap-3 rounded-md px-2 py-2 transition-colors duration-150 hover:bg-white/[0.03] motion-reduce:transition-none'
     >
-      <span className='flex min-w-0 flex-1 items-center gap-2 text-[15px] leading-snug text-zinc-200'>
-        <span>{label}</span>
+      <span className='flex min-w-0 flex-1 items-center gap-2 text-[14.5px] font-medium leading-snug text-zinc-200 transition-colors duration-150 group-hover/shortcut:text-white motion-reduce:transition-none'>
+        <span className='truncate'>{label}</span>
         {customized ? (
-          <span
-            title='Customized'
-            className='h-1.5 w-1.5 shrink-0 rounded-full bg-[color-mix(in_srgb,var(--accent-nav)_72%,white)]'
-          >
+          <span title='Customized' className='size-1.5 shrink-0 rounded-full bg-(--accent-nav)'>
             <span className='sr-only'>Customized</span>
           </span>
         ) : null}
       </span>
-      <div className='flex max-w-[65%] shrink-0 flex-wrap items-center justify-end gap-1'>
+      <div className='flex max-w-[65%] shrink-0 flex-wrap items-center justify-end gap-1.5'>
+        {customized ? (
+          <button
+            type='button'
+            aria-label={`Reset ${label} to default`}
+            title='Reset to default'
+            disabled={disabled}
+            aria-disabled={isSaving || undefined}
+            onClick={() => {
+              if (isSaving) return;
+              primarySlotRef.current?.focus({ preventScroll: true });
+              onReset();
+            }}
+            className='flex size-8 items-center justify-center rounded-[5px] text-zinc-500 transition-colors duration-150 hover:bg-white/[0.07] hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/45 aria-disabled:pointer-events-none motion-reduce:transition-none'
+          >
+            <RotateCcw aria-hidden='true' className='size-3.5' />
+          </button>
+        ) : null}
         {visibleSlots.map((slotId, slot) => {
           const key = keys[slot] ?? null;
           const listening = capture?.action === action && capture.slot === slot;
@@ -328,6 +338,7 @@ function PlayerBindingRow({
                     ? `${label}: ${keyLabel}. Change key`
                     : `Add a key for ${label}`
               }
+              title={key === null && !listening ? 'Add alternate key' : undefined}
               onClick={() => {
                 if (isSaving) return;
                 if (listening) onCancelCapture();
@@ -338,42 +349,24 @@ function PlayerBindingRow({
               className={cn(
                 KEY_SLOT_CLASS,
                 listening
-                  ? 'border-(--accent-nav)/60 bg-(--accent-nav)/12 text-white shadow-[0_0_0_1px_rgb(var(--accent-nav-rgb)/0.18)]'
+                  ? 'border-(--accent-nav)/70 bg-(--accent-nav)/14 text-white'
                   : key === null
-                    ? 'border-dashed border-white/[0.1] text-zinc-500 hover:border-white/20 hover:text-zinc-300'
-                    : 'border-white/[0.09] bg-white/[0.04] text-zinc-200 shadow-[inset_0_-1px_0_rgba(255,255,255,0.05),inset_0_1px_0_rgba(255,255,255,0.04)] hover:border-white/20 hover:bg-white/[0.08]',
+                    ? 'border-transparent bg-transparent px-1.5 text-zinc-500 opacity-0 transition-[opacity,color,background-color] duration-150 group-hover/shortcut:opacity-100 group-focus-within/shortcut:opacity-100 focus-visible:opacity-100 hover:bg-white/[0.07] hover:text-zinc-200 [@media(hover:none)]:opacity-100'
+                    : 'border-white/[0.11] bg-[#141418] text-zinc-100 hover:border-white/[0.24] hover:bg-[#1c1c22] hover:text-white',
               )}
             >
               {listening ? (
-                <span className='animate-pulse font-sans motion-reduce:animate-none'>
-                  Press a key
+                <span className='animate-pulse font-sans text-[12px] motion-reduce:animate-none'>
+                  Press key…
                 </span>
               ) : keyLabel ? (
                 keyLabel
               ) : (
-                <Plus aria-hidden='true' className='h-3 w-3' />
+                <Plus aria-hidden='true' className='size-3.5' />
               )}
             </button>
           );
         })}
-        <button
-          type='button'
-          aria-label={`Reset ${label} to default`}
-          title='Reset to default'
-          disabled={disabled || !customized}
-          aria-disabled={isSaving || undefined}
-          onClick={() => {
-            if (isSaving) return;
-            primarySlotRef.current?.focus({ preventScroll: true });
-            onReset();
-          }}
-          className={cn(
-            'flex h-6 w-6 items-center justify-center rounded-[5px] text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/45 aria-disabled:pointer-events-none',
-            !customized && 'invisible',
-          )}
-        >
-          <RotateCcw aria-hidden='true' className='h-3.5 w-3.5' />
-        </button>
       </div>
     </li>
   );

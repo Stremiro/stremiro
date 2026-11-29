@@ -29,7 +29,12 @@ async fn load_caches_single_flight_and_replays_disk_with_original_expiry() {
     let mut restarted = EnrichmentClient::new(Some(dir.to_path_buf()));
     restarted.set_base_url(Source::Kitsu, server.url.clone());
     let hit = restarted
-        .load(key, Source::Kitsu, restarted.get(&url), decode_json)
+        .load(
+            key,
+            Source::Kitsu,
+            || panic!("disk hit must not build a request"),
+            decode_json,
+        )
         .await
         .unwrap();
     assert_eq!(hit["ok"], 1);
@@ -377,18 +382,8 @@ async fn cooldown_headers_are_bounded_and_validate_dates() {
         .await
         .is_err());
     let until = client.cooldown_until(Source::Kitsu).unwrap();
-    assert!(until <= Instant::now() + MAX_COOLDOWN + Duration::from_secs(1));
+    assert!(until <= Instant::now() + Duration::from_secs(7 * 24 * 60 * 60 + 1));
     assert!(until > Instant::now());
-
-    // IMF-fixdate rejects extra clock components, invalid times/dates/zones.
-    for value in [
-        "Sun, 06 Nov 1994 08:49:37:99 GMT",
-        "Sun, 06 Nov 1994 24:00:00 GMT",
-        "Sun, 30 Feb 2024 00:00:00 GMT",
-        "Sun, 06 Nov 1994 08:49:37 PST",
-    ] {
-        assert_eq!(parse_imf_fixdate(value), None, "{value}");
-    }
 
     // AniList exhaustion: Remaining=0 + Reset epoch ~120s out, no Retry-After -
     // the Reset stamp drives the cooldown, not the 30s default.

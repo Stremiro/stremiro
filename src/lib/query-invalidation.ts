@@ -160,7 +160,6 @@ export async function invalidateLibraryQueries(
     ...(refetchLibrary ? [invalidateQuery(queryClient, LIBRARY_QUERY_KEY)] : []),
     invalidateQuery(queryClient, PROFILE_LIBRARY_QUERY_KEY),
     invalidateQuery(queryClient, WATCHLIST_QUERY_KEY),
-    invalidateListMetadataQueries(queryClient),
     watchStatusChanged && invalidateQuery(queryClient, WATCH_STATUSES_QUERY_KEY),
     invalidateQuery(queryClient, DATA_STATS_QUERY_KEY),
   ]);
@@ -206,13 +205,9 @@ export async function invalidatePlaybackHistoryQueries(
   await Promise.all([
     invalidateHistoryCollections(queryClient, itemId, refetchTitleProgress),
     ...(libraryChanged
-      ? [
-          LIBRARY_QUERY_KEY,
-          PROFILE_LIBRARY_QUERY_KEY,
-          WATCH_STATUSES_QUERY_KEY,
-          LISTS_QUERY_KEY,
-          LIST_SUMMARIES_QUERY_KEY,
-        ].map((key) => invalidateQuery(queryClient, key))
+      ? [LIBRARY_QUERY_KEY, PROFILE_LIBRARY_QUERY_KEY, WATCH_STATUSES_QUERY_KEY].map((key) =>
+          invalidateQuery(queryClient, key),
+        )
       : []),
   ]);
 }
@@ -283,6 +278,14 @@ export async function invalidateStreamQueries(queryClient: QueryClient) {
 }
 
 const discoveryEpoch = createGeneration();
+const ADDON_ROUTING_QUERY_KEYS = [
+  ADDON_SUBTITLES_QUERY_KEY,
+  DETAILS_QUERY_KEY,
+  SEARCH_CATALOG_QUERY_KEY,
+  CALENDAR_EVENTS_QUERY_KEY,
+  TRENDING_QUERY_KEY,
+  BROWSE_GENRES_QUERY_KEY,
+] as const;
 
 export const getDiscoveryEpoch = discoveryEpoch.get;
 
@@ -293,13 +296,8 @@ export async function invalidateDiscoveryQueries(queryClient: QueryClient, refre
   await Promise.all([
     queryClient.resetQueries({ queryKey: STREAMS_QUERY_KEY, type: 'active' }),
     ...[
-      ADDON_SUBTITLES_QUERY_KEY,
-      DETAILS_QUERY_KEY,
-      SEARCH_CATALOG_QUERY_KEY,
+      ...ADDON_ROUTING_QUERY_KEYS,
       [RESUME_RAIL_QUERY_KEY],
-      CALENDAR_EVENTS_QUERY_KEY,
-      TRENDING_QUERY_KEY,
-      BROWSE_GENRES_QUERY_KEY,
       ...(refreshSeed ? [RECENT_WATCH_SEED_QUERY_KEY] : []),
     ].map((queryKey) => invalidateQuery(queryClient, queryKey)),
   ]);
@@ -311,18 +309,8 @@ export async function invalidateAddonCapabilityQueries(
   queryClient: QueryClient,
   routingChanged: boolean,
 ) {
-  const routingKeys = routingChanged
-    ? [
-        ADDON_SUBTITLES_QUERY_KEY,
-        BROWSE_GENRES_QUERY_KEY,
-        CALENDAR_EVENTS_QUERY_KEY,
-        DETAILS_QUERY_KEY,
-        SEARCH_CATALOG_QUERY_KEY,
-        TRENDING_QUERY_KEY,
-      ]
-    : [];
   await Promise.all(
-    [ADDON_CONFIGS_QUERY_KEY, ...routingKeys].map((queryKey) =>
+    [ADDON_CONFIGS_QUERY_KEY, ...(routingChanged ? ADDON_ROUTING_QUERY_KEYS : [])].map((queryKey) =>
       invalidateQuery(queryClient, queryKey),
     ),
   );
@@ -347,22 +335,33 @@ export async function invalidatePlaybackLanguageQueries(
 
 export async function invalidateStoredDataQueries(
   queryClient: QueryClient,
-  restoreSettings = false,
+  { settingsChanged, addonsChanged }: { settingsChanged: boolean; addonsChanged: boolean },
 ) {
-  // Settings discovery owns the awaited schedule refresh when restored;
-  // data-only imports keep the usual nonblocking schedule refresh.
-  if (!restoreSettings) refreshScheduleQueries(queryClient);
+  const discoveryChanged = settingsChanged || addonsChanged;
+  // Whole-snapshot writers need fresh inputs before they can persist again.
+  if (settingsChanged) {
+    await Promise.all(
+      [
+        PROFILE_PREFERENCES_QUERY_KEY,
+        PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY,
+        STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
+      ].map((queryKey) => queryClient.resetQueries({ queryKey })),
+    );
+  }
+  if (discoveryChanged) await queryClient.resetQueries({ queryKey: ADDON_CONFIGS_QUERY_KEY });
+  else refreshScheduleQueries(queryClient);
+
   await Promise.all([
-    invalidateHistoryCollections(queryClient, undefined, true, !restoreSettings),
+    invalidateHistoryCollections(queryClient, undefined, true, !discoveryChanged),
     invalidateQuery(queryClient, LIBRARY_QUERY_KEY),
     invalidateQuery(queryClient, PROFILE_LIBRARY_QUERY_KEY),
     invalidateListMetadataQueries(queryClient),
     invalidateQuery(queryClient, WATCH_STATUSES_QUERY_KEY),
-    restoreSettings &&
+    settingsChanged &&
       Promise.all([
         invalidateQuery(queryClient, APP_UI_PREFERENCES_QUERY_KEY),
         invalidateQuery(queryClient, EFFECTIVE_PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY),
-        invalidateDiscoveryQueries(queryClient, false),
       ]),
+    discoveryChanged && invalidateDiscoveryQueries(queryClient, false),
   ]);
 }

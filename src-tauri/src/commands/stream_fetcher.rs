@@ -1456,7 +1456,8 @@ async fn run_progressive_fetch(
                 .iter()
                 .any(|stream| stream.stream_key == key && is_probeable_stream(stream))
         });
-        if let Some(channel) = progress {
+        // Skip the final arrival's preview snapshot: `merge_selector_outcomes` returns the settled result immediately after.
+        if let Some(channel) = progress.filter(|_| outcomes.len() < prioritized_addons.len()) {
             // A slow or failed store read must not stall the fan-out: it only costs this
             // snapshot its family signal, and the next arrival retries every missing family.
             let retry_all = family_priorities_incomplete;

@@ -4,8 +4,8 @@ use super::history_helpers::{
     compare_continue_watching, is_series_like_watch_progress, resume_rows, sanitize_watch_progress,
     watch_progress_absolute_episode, watch_progress_absolute_season,
 };
-use super::media_commands::{
-    fetch_media_schedules_with_response_timeout, MediaSchedule, MediaScheduleRequest,
+use super::media_schedule::{
+    fetch_media_schedules, MediaSchedule, MediaScheduleRequest, ScheduleDelivery,
 };
 use super::playback_state::PlaybackStateService;
 use super::store_helpers::load_watch_statuses_map;
@@ -43,7 +43,7 @@ const MS_PER_DAY: u64 = 86_400_000;
 const NEW_EPISODE_WINDOW_MS: u64 = 7 * MS_PER_DAY;
 const UP_NEXT_SCHEDULE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(crate) fn build_up_next_entries(
+pub(super) fn build_up_next_entries(
     sources: Vec<WatchProgress>,
     schedules: Vec<MediaSchedule>,
     local_today: &str,
@@ -158,7 +158,18 @@ pub async fn get_resume_rail(
     }
     let (continue_watching, sources) = playback_state
         .run_store_op(&app, move |service, app| {
-            let mut rows = resume_rows(service.load_continue_watching_entries(app)?);
+            let statuses = super::open_store(app, super::WATCH_STATUS_STORE_FILE)
+                .and_then(|store| load_watch_statuses_map(&store));
+            let terminal_status_ids: Vec<_> = statuses
+                .iter()
+                .flat_map(|statuses| statuses.iter())
+                .filter(|(_, status)| {
+                    super::watch_status_commands::hides_from_continue_watching(Some(status))
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            let mut rows =
+                resume_rows(service.load_continue_watching_entries(app, &terminal_status_ids)?);
             let continue_watching =
                 annotate_watch_progress_list(build_continue_watching_entries(&rows));
             let resumable: HashSet<(&str, &str)> = continue_watching
@@ -172,9 +183,7 @@ pub async fn get_resume_rail(
             if rows.is_empty() {
                 return Ok((continue_watching, Vec::new()));
             }
-            let statuses = match super::open_store(app, super::WATCH_STATUS_STORE_FILE)
-                .and_then(|store| load_watch_statuses_map(&store))
-            {
+            let statuses = match statuses {
                 Ok(statuses) => statuses,
                 Err(error) => {
                     crate::operational_log::log_warn(
@@ -226,11 +235,11 @@ pub async fn get_resume_rail(
             id: source.id.clone(),
         })
         .collect();
-    let schedules = fetch_media_schedules_with_response_timeout(
+    let schedules = fetch_media_schedules(
         &app,
         client.inner(),
         requests,
-        Some(UP_NEXT_SCHEDULE_RESPONSE_TIMEOUT),
+        ScheduleDelivery::WarmUntil(UP_NEXT_SCHEDULE_RESPONSE_TIMEOUT),
     )
     .await?;
     let up_next = build_up_next_entries(
@@ -261,11 +270,11 @@ pub async fn get_next_episode_row(
         media_type: item.type_.clone(),
         id: item.id.clone(),
     };
-    let schedules = fetch_media_schedules_with_response_timeout(
+    let schedules = fetch_media_schedules(
         &app,
         client.inner(),
         vec![request],
-        Some(UP_NEXT_SCHEDULE_RESPONSE_TIMEOUT),
+        ScheduleDelivery::WarmUntil(UP_NEXT_SCHEDULE_RESPONSE_TIMEOUT),
     )
     .await?;
     Ok(

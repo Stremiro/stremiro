@@ -40,7 +40,9 @@ export function WatchProgressCard({
   const progress = progressPercent > 0 ? progressPercent : undefined;
 
   const mediaItem = watchProgressMediaItem(item);
-  const { mutate: setEpisodesWatched } = useToggleEpisodeWatched({ item: mediaItem });
+  const { mutate: setEpisodesWatched, isPending: episodeWatchedPending } = useToggleEpisodeWatched({
+    item: mediaItem,
+  });
   // The S/E tag rides the poster badge (`subtitle`), so the meta line only
   // carries time left.
   const metaLine =
@@ -68,7 +70,11 @@ export function WatchProgressCard({
       onPlayNext={isEpisodeRow && resolvedIntent === 'resume' ? () => void playNext() : undefined}
       onMarkWatched={
         isEpisodeRow && !item.is_watched
-          ? () => setEpisodesWatched({ episodes: [{ id: '', season, episode }], watched: true })
+          ? () => {
+              if (!episodeWatchedPending) {
+                setEpisodesWatched({ episodes: [{ id: '', season, episode }], watched: true });
+              }
+            }
           : undefined
       }
       playbackIntent={resolvedIntent}

@@ -18,7 +18,7 @@ function DropdownMenuContent({
       <DropdownMenuPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-[8rem] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl border border-white/5 bg-zinc-950/80 backdrop-blur-xl p-1 text-zinc-100 shadow-2xl',
+          'z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-[8rem] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto overscroll-contain rounded-md border border-white/[0.09] bg-[#09090b] p-1 text-zinc-100 shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)]',
           POPOVER_MOTION_CLASS,
           className,
         )}
@@ -35,7 +35,7 @@ function DropdownMenuItem({
   return (
     <DropdownMenuPrimitive.Item
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-lg px-2 py-1.5 text-sm outline-hidden transition-colors focus:bg-white/10 focus:text-white data-disabled:pointer-events-none data-disabled:opacity-50',
+        'relative flex cursor-default select-none items-center rounded-sm px-2.5 py-2 text-[13.5px] font-normal text-zinc-200 outline-hidden transition-colors duration-100 focus:bg-white/[0.07] focus:text-white data-disabled:pointer-events-none data-disabled:opacity-50',
         className,
       )}
       {...props}
@@ -54,7 +54,7 @@ function DropdownMenuSubTrigger({
   return (
     <DropdownMenuPrimitive.SubTrigger
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-lg px-2 py-1.5 text-sm outline-hidden transition-colors focus:bg-white/10 focus:text-white data-[state=open]:bg-white/10 data-[state=open]:text-white data-disabled:pointer-events-none data-disabled:opacity-50',
+        'relative flex cursor-default select-none items-center rounded-sm px-2.5 py-2 text-[13.5px] font-normal text-zinc-200 outline-hidden transition-colors duration-100 focus:bg-white/[0.07] focus:text-white data-[state=open]:bg-white/[0.07] data-[state=open]:text-white data-disabled:pointer-events-none data-disabled:opacity-50',
         className,
       )}
       {...props}
@@ -73,7 +73,7 @@ function DropdownMenuSubContent({
     <DropdownMenuPrimitive.Portal>
       <DropdownMenuPrimitive.SubContent
         className={cn(
-          'z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-[8rem] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl border border-white/5 bg-zinc-950/80 backdrop-blur-xl p-1 text-zinc-100 shadow-2xl',
+          'z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-[8rem] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto overscroll-contain rounded-md border border-white/[0.09] bg-[#09090b] p-1 text-zinc-100 shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)]',
           'data-[state=open]:animate-submenu-in data-[state=closed]:animate-surface-out motion-reduce:data-[state=open]:animate-none motion-reduce:data-[state=closed]:animate-none',
           className,
         )}

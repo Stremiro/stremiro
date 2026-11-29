@@ -1,7 +1,7 @@
+use super::super::media_schedule::build_media_schedule;
 use super::{
-    build_media_schedule, enrich_episode_targets, episode_search_indices, search_episodes,
-    subtitle_lookup_ids, DetailsPrefetchBundle, EpisodeSearchFields,
-    PlaybackEpisodeMappingSnapshot,
+    enrich_episode_targets, episode_search_indices, search_episodes, subtitle_lookup_ids,
+    DetailsPrefetchBundle, EpisodeSearchFields, PlaybackEpisodeMappingSnapshot,
 };
 use crate::commands::media_normalization::{normalize_media_details, normalize_media_item};
 use crate::commands::watch_history_commands::TitleWatchProgress;

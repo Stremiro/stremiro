@@ -34,14 +34,17 @@ export function foldAsciiCase(value: string): string {
   return value.replace(/[A-Z]/g, (character) => character.toLowerCase());
 }
 
-const bestStreamValues = new Map<string, { value: BestResolvedStream; expiresAt: number }>();
-const bestStreamInFlight = new Map<string, Promise<BestResolvedStream>>();
+const bestStreamValues = new Map<string, BestResolvedStream>();
+const bestStreamInFlight = new Map<
+  string,
+  { promise: Promise<BestResolvedStream>; abortable?: AbortableInFlight }
+>();
 
 function pruneTimedCache() {
   const now = performance.now();
 
-  for (const [key, entry] of bestStreamValues) {
-    if (entry.expiresAt <= now) bestStreamValues.delete(key);
+  for (const [key, result] of bestStreamValues) {
+    if ((resultExpirations.get(result)?.expiresAt ?? 0) <= now) bestStreamValues.delete(key);
   }
 
   while (bestStreamValues.size > API_CACHE_MAX_ENTRIES) {
@@ -49,35 +52,6 @@ function pruneTimedCache() {
     if (!oldestKey) break;
     bestStreamValues.delete(oldestKey);
   }
-}
-
-function setTimedCache(key: string, value: BestResolvedStream) {
-  const ttlMs = value.cacheTtlMs;
-  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
-    bestStreamValues.delete(key);
-    return;
-  }
-  // Reusing a resolved result must not restart its remaining pool lifetime.
-  let expiration = resultExpirations.get(value);
-  if (!expiration) {
-    const expiresAt = performance.now() + ttlMs;
-    expiration = { expiresAt, refreshAt: expiresAt };
-    resultExpirations.set(value, expiration);
-  }
-  bestStreamValues.set(key, { value, expiresAt: expiration.expiresAt });
-  pruneTimedCache();
-}
-
-function getTimedCache(key: string): BestResolvedStream | undefined {
-  const now = performance.now();
-  const cached = bestStreamValues.get(key);
-  if (!cached) return undefined;
-  if (cached.expiresAt <= now) {
-    bestStreamValues.delete(key);
-    return undefined;
-  }
-
-  return cached.value;
 }
 
 interface CachedRequestAbort {
@@ -96,8 +70,6 @@ interface AbortableInFlight {
   done: boolean;
 }
 
-const abortableInFlight = new WeakMap<Promise<unknown>, AbortableInFlight>();
-
 /**
  * Shares one in-flight load per key. With `abort`, the backend work is cancelled
  * once every caller that joined has aborted; any caller without a signal pins it.
@@ -108,9 +80,12 @@ export function runBestStreamRequest(
   abort?: CachedRequestAbort,
 ): Promise<BestResolvedStream> {
   if (abort?.signal.aborted) return Promise.reject(abort.signal.reason);
-  const cached = getTimedCache(cacheKey);
-  if (cached !== undefined) {
-    return Promise.resolve(cached);
+  const cached = bestStreamValues.get(cacheKey);
+  if (cached) {
+    if ((resultExpirations.get(cached)?.expiresAt ?? 0) > performance.now()) {
+      return Promise.resolve(cached);
+    }
+    bestStreamValues.delete(cacheKey);
   }
 
   let request = bestStreamInFlight.get(cacheKey);
@@ -133,28 +108,32 @@ export function runBestStreamRequest(
           });
         }
         // Only the key's current owner publishes — a clear/prime since request start revokes it.
-        if (bestStreamInFlight.get(cacheKey) === started) {
-          setTimedCache(cacheKey, result);
+        if (
+          bestStreamInFlight.get(cacheKey)?.promise === started &&
+          Number.isFinite(result.cacheTtlMs) &&
+          result.cacheTtlMs > 0
+        ) {
+          bestStreamValues.set(cacheKey, result);
+          pruneTimedCache();
         }
         return result;
       })
       .finally(() => {
         if (abortable) abortable.done = true;
-        if (bestStreamInFlight.get(cacheKey) === started) {
+        if (bestStreamInFlight.get(cacheKey)?.promise === started) {
           bestStreamInFlight.delete(cacheKey);
         }
       });
-    bestStreamInFlight.set(cacheKey, started);
-    if (abortable) abortableInFlight.set(started, abortable);
-    request = started;
+    request = { promise: started, abortable };
+    bestStreamInFlight.set(cacheKey, request);
   }
 
-  const abortable = abortableInFlight.get(request);
+  const { promise, abortable } = request;
   if (!abort) {
     if (abortable) abortable.pinned = true;
-    return request;
+    return promise;
   }
-  return joinAbortable(cacheKey, request, abortable, abort);
+  return joinAbortable(cacheKey, promise, abortable, abort);
 }
 
 function joinAbortable(
@@ -173,11 +152,13 @@ function joinAbortable(
       queueMicrotask(() => {
         if (abortable.waiting > 0 || abortable.pinned || abortable.done) return;
         abortable.done = true;
-        if (bestStreamInFlight.get(cacheKey) === request) bestStreamInFlight.delete(cacheKey);
+        if (bestStreamInFlight.get(cacheKey)?.promise === request)
+          bestStreamInFlight.delete(cacheKey);
         cancel(abortable.requestId);
       });
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
     request.then(
       (value) => {
         signal.removeEventListener('abort', onAbort);

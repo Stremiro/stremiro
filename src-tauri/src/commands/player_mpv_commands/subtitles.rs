@@ -1,9 +1,7 @@
 //! Download outside the mpv gate; only bounded, self-contained subtitle files enter native code.
 //! The native call owns its local input through completion; epochs reject obsolete selections.
 
-use crate::providers::fetch_policy::{
-    redirect_target_allowed, same_origin_for_proxy_headers, MAX_REDIRECT_HOPS,
-};
+use crate::providers::fetch_policy::{build_media_http_client, follow_media_redirects};
 use crate::providers::lock_or_recover;
 use reqwest::{header::HeaderMap, Client, Url};
 use std::borrow::Cow;
@@ -19,15 +17,8 @@ const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "Subtitle selection was cancelled.";
 
 pub(super) static SESSION: LazyLock<SubtitleSession> = LazyLock::new(SubtitleSession::new);
-static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    crate::providers::ensure_rustls_crypto_provider();
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(DOWNLOAD_TIMEOUT)
-        .build()
-        .expect("redirect-disabled subtitle client must build")
-});
+static CLIENT: LazyLock<reqwest::Result<Client>> =
+    LazyLock::new(|| build_media_http_client(DOWNLOAD_TIMEOUT));
 
 pub(super) struct SubtitleSession {
     epoch: watch::Sender<u64>,
@@ -98,7 +89,10 @@ impl SubtitleRequest {
         url: Url,
         headers: HeaderMap,
     ) -> Result<Vec<u8>, String> {
-        self.download_with(&CLIENT, url, headers, DOWNLOAD_TIMEOUT)
+        let client = CLIENT
+            .as_ref()
+            .map_err(|_| "Could not initialize the subtitle HTTP client.".to_string())?;
+        self.download_with(client, url, headers, DOWNLOAD_TIMEOUT)
             .await
     }
 
@@ -165,43 +159,26 @@ pub(super) fn request_headers(fields: &str) -> HeaderMap {
 }
 
 async fn fetch(client: &Client, initial: Url, headers: HeaderMap) -> Result<Vec<u8>, String> {
-    let mut url = initial.clone();
-    for hop in 0..=MAX_REDIRECT_HOPS {
-        let mut request = client.get(url.clone());
-        if same_origin_for_proxy_headers(&initial, &url) {
-            request = request.headers(headers.clone());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| format!("Subtitle download failed: {}", error.without_url()))?;
-        if response.status().is_redirection() {
-            let next = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|location| url.join(location).ok())
-                .filter(|next| redirect_target_allowed(&initial, next))
-                .ok_or_else(|| "Subtitle redirect is invalid or blocked.".to_string())?;
-            if hop == MAX_REDIRECT_HOPS {
-                return Err("Subtitle download exceeded the redirect limit.".to_string());
-            }
-            url = next;
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(format!(
-                "Subtitle download returned HTTP {}.",
-                response.status()
-            ));
-        }
-        return crate::providers::read_bounded_body(response, MAX_SUBTITLE_BYTES, |_| {
-            "Subtitle exceeds the 8 MiB limit.".to_string()
-        })
+    let response = client
+        .get(initial.clone())
+        .headers(headers.clone())
+        .send()
         .await
-        .map_err(crate::providers::BoundedBodyError::into_message);
+        .map_err(|error| format!("Subtitle download failed: {}", error.without_url()))?;
+    let (_, response) = follow_media_redirects(&initial, response, &headers, |url| client.get(url))
+        .await
+        .map_err(|error| format!("Subtitle download failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Subtitle download returned HTTP {}.",
+            response.status()
+        ));
     }
-    unreachable!("redirect limit is enforced on the last hop")
+    crate::providers::read_bounded_body(response, MAX_SUBTITLE_BYTES, |_| {
+        "Subtitle exceeds the 8 MiB limit.".to_string()
+    })
+    .await
+    .map_err(crate::providers::BoundedBodyError::into_message)
 }
 
 pub(super) struct SubtitleInput {

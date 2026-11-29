@@ -83,15 +83,15 @@ export async function getLatestEpisodeResumeStartTime(
 ): Promise<number | undefined> {
   try {
     // Bounded: a wedged store read must not hold "Choose stream" hostage.
-    const progress = await withTimeout(
-      api.getWatchProgress(mediaId, mediaType, season, episode),
+    const position = await withTimeout(
+      api.getResumePosition(mediaId, mediaType, season, episode),
       RESUME_LOOKUP_TIMEOUT_MS,
       () => {
         throw new Error('resume lookup timed out');
       },
     );
     // A definite "no resume" skips the player's own history lookup.
-    return progress?.resume_start_time ?? PLAYER_RESTART_START_TIME;
+    return position ?? PLAYER_RESTART_START_TIME;
   } catch {
     return undefined;
   }

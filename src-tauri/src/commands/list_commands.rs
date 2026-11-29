@@ -1,10 +1,10 @@
 use super::list_helpers::{
     list_item_store_key, list_meta_key, load_list, load_lists_order, normalize_list_icon,
-    normalize_list_id, normalize_list_name, reorder_known_ids, ListError, ListErrorKind,
-    ListItemIdentity, UserList, UserListSummary, UserListWithItems, LISTS_ORDER_KEY,
-    LIST_ITEM_KEY_PREFIX, MAX_LISTS, MAX_LIST_ITEMS,
+    normalize_list_id, normalize_list_name, ListError, ListErrorKind, ListItemIdentity, UserList,
+    UserListSummary, UserListWithItems, LISTS_ORDER_KEY, LIST_ITEM_KEY_PREFIX, MAX_LISTS,
+    MAX_LIST_ITEMS,
 };
-use super::store_helpers::{merge_library_item, normalize_library_item};
+use super::store_helpers::{merge_library_item, normalize_library_item, reorder_known_ids};
 use super::{normalize_media_id, run_typed_store_op, with_store, DurableStore, LISTS_STORE_FILE};
 use crate::providers::MediaItem;
 use serde_json::json;
@@ -105,39 +105,91 @@ pub async fn rename_list(
     .await
 }
 
-#[command]
-pub async fn add_to_list(
-    app: AppHandle,
-    list_id: String,
-    item: MediaItem,
-) -> Result<UserListSummary, ListError> {
-    let list_id = require_list_id(&list_id)?;
-    with_store(app, LISTS_STORE_FILE, move |store| {
-        let mut list = load_list(&store, &list_id)?;
-        let item = normalize_library_item(item).ok_or_else(|| {
-            "Invalid media item. Missing required id, title, or type.".to_string()
-        })?;
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AddListTitlesResult {
+    summary: UserListSummary,
+    added: usize,
+    accepted_indices: Vec<usize>,
+    failure: Option<ListError>,
+}
 
-        if !list.item_ids.contains(&item.id) {
+fn append_list_titles(
+    store: &DurableStore,
+    list_id: String,
+    items: Vec<MediaItem>,
+) -> Result<AddListTitlesResult, ListError> {
+    let mut list = load_list(store, &list_id)?;
+    let initial_count = list.item_ids.len();
+    let mut known =
+        (items.len() > 1).then(|| list.item_ids.iter().cloned().collect::<HashSet<_>>());
+    let mut accepted_indices = Vec::new();
+    let mut failure = None;
+    for (index, item) in items.into_iter().enumerate() {
+        let Some(item) = normalize_library_item(item) else {
+            failure.get_or_insert_with(|| {
+                "Invalid media item. Missing required id, title, or type."
+                    .to_string()
+                    .into()
+            });
+            continue;
+        };
+        let saved = known.as_ref().map_or_else(
+            || list.item_ids.contains(&item.id),
+            |ids| ids.contains(&item.id),
+        );
+        if !saved {
             if list.item_ids.len() >= MAX_LIST_ITEMS {
-                return Err(ListError::new(
-                    ListErrorKind::ListFull,
-                    format!("List is full. Maximum is {} items.", MAX_LIST_ITEMS),
-                ));
+                failure.get_or_insert_with(|| {
+                    ListError::new(
+                        ListErrorKind::ListFull,
+                        format!("List is full. Maximum is {MAX_LIST_ITEMS} items."),
+                    )
+                });
+                continue;
+            }
+            if let Some(known) = &mut known {
+                known.insert(item.id.clone());
             }
             list.item_ids.push(item.id.clone());
             store.set(list_item_store_key(&list_id, &item.id), json!(item));
-            store.set(list_meta_key(&list_id), json!(list));
         }
+        accepted_indices.push(index);
+    }
+    let added = list.item_ids.len() - initial_count;
+    if added > 0 {
+        store.set(list_meta_key(&list_id), json!(list));
+    }
+    if !accepted_indices.is_empty() {
         store.save()?;
-
-        Ok(UserListSummary {
+    }
+    Ok(AddListTitlesResult {
+        summary: UserListSummary {
             id: list_id,
             name: list.name,
             icon: list.icon,
             item_count: list.item_ids.len(),
-            contains_item: true,
-        })
+            contains_item: !accepted_indices.is_empty(),
+        },
+        added,
+        accepted_indices,
+        failure,
+    })
+}
+
+#[command]
+pub(crate) async fn add_titles_to_list(
+    app: AppHandle,
+    list_id: String,
+    items: Vec<MediaItem>,
+) -> Result<AddListTitlesResult, ListError> {
+    let list_id = require_list_id(&list_id)?;
+    let limit = super::store_helpers::MAX_BULK_ITEMS;
+    if items.len() > limit {
+        return Err(format!("Too many titles. Maximum is {limit}.").into());
+    }
+    with_store(app, LISTS_STORE_FILE, move |store| {
+        append_list_titles(&store, list_id, items)
     })
     .await
 }
@@ -760,6 +812,32 @@ mod tests {
         let saves = fixture.store.save_count();
         restore_list_entries(&fixture.store, "list_a", vec![entry("id0", 0)]).unwrap();
         assert_eq!(fixture.store.save_count(), saves);
+    }
+
+    #[test]
+    fn discovered_titles_keep_order_and_partial_success_in_one_save() {
+        let fixture = test_store();
+        seed_list(
+            &fixture.store,
+            (0..MAX_LIST_ITEMS - 2)
+                .map(|id| format!("old{id}"))
+                .collect(),
+        );
+        let result = append_list_titles(
+            &fixture.store,
+            "list_a".into(),
+            ["second", "first", "full", "old0", " second "]
+                .map(|id| test_media_item(id, "movie"))
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(result.added, 2);
+        assert_eq!(result.summary.item_count, MAX_LIST_ITEMS);
+        assert_eq!(result.accepted_indices, [0, 1, 3, 4]);
+        assert_eq!(result.failure.unwrap().kind, ListErrorKind::ListFull);
+        assert_eq!(fixture.store.save_count(), 2);
+        let list = load_list(&fixture.store, "list_a").unwrap();
+        assert_eq!(list.item_ids[MAX_LIST_ITEMS - 2..], ["second", "first"]);
     }
 
     #[test]

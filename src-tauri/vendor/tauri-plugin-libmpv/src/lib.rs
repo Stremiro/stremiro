@@ -33,8 +33,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("libmpv")
         .setup(|app, api| {
             unsafe {
-                let locale = std::ffi::CString::new("C").unwrap();
-                libc::setlocale(libc::LC_NUMERIC, locale.as_ptr());
+                libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
             }
 
             let mpv = desktop::init(app, api)?;

@@ -67,9 +67,14 @@ let previewPlaybackLanguagePreferences: PlaybackLanguagePreferences = {};
 let previewAddonConfigs: AddonConfig[] = [];
 const previewAddonUrls = new Map<string, string>();
 let previewAddonConfigSeq = 0;
-let previewLibrary: MediaItem[] = [];
-let previewWatchStatuses: Record<string, WatchStatus> = {};
-const previewStatusAdded = new Set<string>();
+const previewLibrary = new Map<
+  string,
+  {
+    item: MediaItem;
+    status?: WatchStatus;
+    statusAdded?: true;
+  }
+>();
 let previewLists: UserList[] = [];
 let previewListSeq = 0;
 
@@ -81,8 +86,8 @@ function getPreviewLibraryStatusCounts(): ProfileLibrary['statusCounts'] {
     dropped: 0,
     none: 0,
   };
-  for (const item of previewLibrary) {
-    counts[previewWatchStatuses[item.id] ?? 'none'] += 1;
+  for (const { status } of previewLibrary.values()) {
+    counts[status ?? 'none'] += 1;
   }
   return counts;
 }
@@ -194,23 +199,7 @@ function readPreviewWatchStatus(args: PreviewInvokeArgs): WatchStatus | null {
   throw new Error('Invalid watch status');
 }
 
-function addPreviewLibraryItem(item: MediaItem): boolean {
-  if (previewLibrary.some((entry) => entry.id === item.id)) return false;
-  previewLibrary = [...previewLibrary, item];
-  return true;
-}
-
-function removePreviewLibraryItems(ids: ReadonlySet<string>): number {
-  const previousCount = previewLibrary.length;
-  previewLibrary = previewLibrary.filter((item) => !ids.has(item.id));
-  for (const id of ids) previewStatusAdded.delete(id);
-  previewWatchStatuses = Object.fromEntries(
-    Object.entries(previewWatchStatuses).filter(([id]) => !ids.has(id)),
-  );
-  return previousCount - previewLibrary.length;
-}
-
-function addPreviewListItems(listId: string, items: MediaItem[]): number {
+function addPreviewListItems(listId: string, items: MediaItem[]) {
   const list = previewLists.find((entry) => entry.id === listId);
   if (!list) throw { kind: 'list_not_found', message: 'List not found' };
   const existingIds = new Set(list.item_ids);
@@ -219,16 +208,13 @@ function addPreviewListItems(listId: string, items: MediaItem[]): number {
     existingIds.add(item.id);
     return true;
   });
-  previewLists = previewLists.map((entry) =>
-    entry.id === listId
-      ? {
-          ...entry,
-          item_ids: [...entry.item_ids, ...additions.map((item) => item.id)],
-          items: [...(entry.items ?? []), ...additions],
-        }
-      : entry,
-  );
-  return additions.length;
+  const nextList = {
+    ...list,
+    item_ids: [...list.item_ids, ...additions.map((item) => item.id)],
+    items: [...(list.items ?? []), ...additions],
+  };
+  previewLists = previewLists.map((entry) => (entry === list ? nextList : entry));
+  return { list: nextList, added: additions.length };
 }
 
 function readMediaType(args: PreviewInvokeArgs): string {
@@ -485,20 +471,22 @@ export async function handlePreviewInvoke<T>(
       return 0 as T;
     case 'get_recent_watch_seed':
       return null as T;
-    case 'get_library':
-      return previewLibrary as T;
+    case 'get_library_ids':
+      return [...previewLibrary.keys()] as T;
     case 'get_profile_library': {
       const filters = (args?.filters ?? {}) as LibraryFilters;
       const query = filters.query?.trim().toLowerCase() ?? '';
       const statusCounts = getPreviewLibraryStatusCounts();
-      const items = previewLibrary.filter(
-        (item) =>
-          (!filters.type || filters.type === 'all' || item.type === filters.type) &&
-          (!filters.status ||
-            filters.status === 'all' ||
-            (previewWatchStatuses[item.id] ?? 'none') === filters.status) &&
-          item.title.toLowerCase().includes(query),
-      );
+      const items = [...previewLibrary.values()]
+        .filter(
+          ({ item, status }) =>
+            (!filters.type || filters.type === 'all' || item.type === filters.type) &&
+            (!filters.status ||
+              filters.status === 'all' ||
+              (status ?? 'none') === filters.status) &&
+            item.title.toLowerCase().includes(query),
+        )
+        .map(({ item }) => item);
       items.sort((a, b) => {
         if (filters.sort === 'year-asc' || filters.sort === 'year-desc') {
           if (a.primaryYear !== b.primaryYear) {
@@ -514,11 +502,11 @@ export async function handlePreviewInvoke<T>(
         );
       });
       if (filters.sort === 'title-desc') items.reverse();
-      return { items, allIds: previewLibrary.map((item) => item.id).toSorted(), statusCounts } as T;
+      return { items, allIds: [...previewLibrary.keys()].toSorted(), statusCounts } as T;
     }
     case 'get_watchlist':
-      return previewLibrary
-        .filter((item) => previewWatchStatuses[item.id] === 'plan_to_watch')
+      return [...previewLibrary.values()]
+        .flatMap(({ item, status }) => (status === 'plan_to_watch' ? [item] : []))
         .toSorted(
           (a, b) =>
             (b.primaryYear ?? -1) - (a.primaryYear ?? -1) ||
@@ -527,12 +515,13 @@ export async function handlePreviewInvoke<T>(
         .slice(0, 20) as T;
     case 'add_to_library': {
       const item = readPreviewMediaItem(args?.item);
-      addPreviewLibraryItem(item);
-      previewStatusAdded.delete(item.id);
-      return previewLibrary.find((entry) => entry.id === item.id) as T;
+      const saved = previewLibrary.get(item.id) ?? { item };
+      delete saved.statusAdded;
+      previewLibrary.set(item.id, saved);
+      return saved.item as T;
     }
     case 'remove_from_library':
-      removePreviewLibraryItems(new Set([readStringArg(args, 'id', '')]));
+      previewLibrary.delete(readStringArg(args, 'id', ''));
       return undefined as T;
     case 'bulk_remove_from_library': {
       if (
@@ -541,34 +530,40 @@ export async function handlePreviewInvoke<T>(
       ) {
         throw new Error('Media IDs are required');
       }
-      return removePreviewLibraryItems(new Set(args.ids as string[])) as T;
+      const before = previewLibrary.size;
+      for (const id of args.ids) previewLibrary.delete(id);
+      return (before - previewLibrary.size) as T;
     }
     case 'set_watch_status': {
       const item = readPreviewMediaItem(args?.item);
       const status = readPreviewWatchStatus(args);
+      const saved = previewLibrary.get(item.id);
       if (status === null) {
-        delete previewWatchStatuses[item.id];
-        if (previewStatusAdded.has(item.id)) removePreviewLibraryItems(new Set([item.id]));
-        return (previewLibrary.find((entry) => entry.id === item.id) ?? null) as T;
+        if (!saved || saved.statusAdded) {
+          previewLibrary.delete(item.id);
+          return null as T;
+        }
+        delete saved.status;
+      } else if (saved) {
+        saved.status = status;
+      } else {
+        previewLibrary.set(item.id, { item, status, statusAdded: true });
       }
-      if (addPreviewLibraryItem(item)) previewStatusAdded.add(item.id);
-      previewWatchStatuses[item.id] = status;
-      return previewLibrary.find((entry) => entry.id === item.id) as T;
+      return (saved?.item ?? item) as T;
     }
     case 'bulk_set_watch_status': {
-      const ids = new Set(Array.isArray(args?.ids) ? args.ids : []);
-      const items = previewLibrary.filter((item) => ids.has(item.id));
+      const ids = new Set<unknown>(Array.isArray(args?.ids) ? args.ids : []);
       const status = readPreviewWatchStatus(args);
       let count = 0;
-      for (const item of items) {
+      for (const id of ids) {
+        const row = typeof id === 'string' ? previewLibrary.get(id) : undefined;
+        if (!row) continue;
         if (status === null) {
-          previewStatusAdded.delete(item.id);
-          if (Object.hasOwn(previewWatchStatuses, item.id)) {
-            delete previewWatchStatuses[item.id];
-            count += 1;
-          }
+          count += Number(row.status !== undefined);
+          delete row.status;
+          delete row.statusAdded;
         } else {
-          previewWatchStatuses[item.id] = status;
+          row.status = status;
           count += 1;
         }
       }
@@ -609,26 +604,33 @@ export async function handlePreviewInvoke<T>(
           : list,
       );
       return undefined as T;
-    case 'add_to_list': {
+    case 'add_titles_to_list': {
       const listId = readStringArg(args, 'listId', '');
-      addPreviewListItems(listId, [readPreviewMediaItem(args?.item)]);
-      const list = previewLists.find((entry) => entry.id === listId);
-      if (!list) throw { kind: 'list_not_found', message: 'List not found' };
+      const items = Array.isArray(args?.items) ? args.items.map(readPreviewMediaItem) : [];
+      const { list, added } = addPreviewListItems(listId, items);
       return {
-        id: list.id,
-        name: list.name,
-        icon: list.icon,
-        item_count: list.item_ids.length,
-        contains_item: true,
+        summary: {
+          id: list.id,
+          name: list.name,
+          icon: list.icon,
+          item_count: list.item_ids.length,
+          contains_item: items.length > 0,
+        },
+        added,
+        acceptedIndices: items.map((_, index) => index),
+        failure: null,
       } as T;
     }
     case 'bulk_add_to_list':
       return addPreviewListItems(
         readStringArg(args, 'listId', ''),
         Array.isArray(args?.itemIds)
-          ? previewLibrary.filter((item) => (args.itemIds as string[]).includes(item.id))
+          ? args.itemIds.flatMap((id: unknown) => {
+              const row = typeof id === 'string' ? previewLibrary.get(id.trim()) : undefined;
+              return row ? [row.item] : [];
+            })
           : [],
-      ) as T;
+      ).added as T;
     case 'bulk_remove_from_list': {
       const ids = new Set(Array.isArray(args?.itemIds) ? args.itemIds : []);
       const list = previewLists.find((entry) => entry.id === args?.listId);
@@ -674,13 +676,13 @@ export async function handlePreviewInvoke<T>(
       );
       return undefined as T;
     case 'clear_library':
-      previewLibrary = [];
-      previewWatchStatuses = {};
-      previewStatusAdded.clear();
+      previewLibrary.clear();
       return undefined as T;
     case 'clear_all_watch_statuses':
-      previewWatchStatuses = {};
-      previewStatusAdded.clear();
+      for (const row of previewLibrary.values()) {
+        delete row.status;
+        delete row.statusAdded;
+      }
       return undefined as T;
     case 'clear_all_lists':
       previewLists = [];
@@ -717,11 +719,12 @@ export async function handlePreviewInvoke<T>(
       return previewPlaybackLanguagePreferences as T;
     case 'save_playback_language_preference': {
       const language = typeof args?.language === 'string' ? args.language : undefined;
-      if (args?.preferenceKind === 'audio') {
-        previewPlaybackLanguagePreferences.preferredAudioLanguage = language;
-      } else {
-        previewPlaybackLanguagePreferences.preferredSubtitleLanguage = language;
-      }
+      const key =
+        args?.preferenceKind === 'audio' ? 'preferredAudioLanguage' : 'preferredSubtitleLanguage';
+      previewPlaybackLanguagePreferences = {
+        ...previewPlaybackLanguagePreferences,
+        [key]: language,
+      };
       return previewPlaybackLanguagePreferences as T;
     }
     case 'get_addon_configs':
@@ -745,8 +748,10 @@ export async function handlePreviewInvoke<T>(
     case 'get_browse_genres':
       return PREVIEW_BROWSE_GENRES as T;
     case 'get_all_watch_statuses':
-      return { ...previewWatchStatuses } as T;
-    case 'get_watch_progress':
+      return Object.fromEntries(
+        [...previewLibrary].flatMap(([id, row]) => (row.status ? [[id, row.status]] : [])),
+      ) as T;
+    case 'get_resume_position':
     case 'get_next_episode_row':
       return null as T;
     case 'cancel_stream_request':
@@ -760,10 +765,10 @@ export async function handlePreviewInvoke<T>(
         history_count: 0,
         history_title_count: 0,
         has_learned_playback_data: false,
-        library_count: previewLibrary.length,
+        library_count: previewLibrary.size,
         library_status_counts: getPreviewLibraryStatusCounts(),
         lists_count: previewLists.length,
-        watch_statuses_count: Object.keys(previewWatchStatuses).length,
+        watch_statuses_count: [...previewLibrary.values()].filter((row) => row.status).length,
       } as T;
     case 'get_supported_languages':
       return PREVIEW_SUPPORTED_LANGUAGES as T;

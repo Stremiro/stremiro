@@ -15,7 +15,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { useLocation, useMatch, useParams } from 'react-router';
 import { DesktopTitlebar } from '@/components/desktop-titlebar';
-import { PlayerLoadingOverlay } from '@/components/player-state-overlays';
+import { PlayerLoadingOverlay } from '@/components/player-loading-overlay';
 import { RemoteImage } from '@/components/remote-image';
 import { Sidebar } from '@/components/sidebar';
 import { api } from '@/lib/api';

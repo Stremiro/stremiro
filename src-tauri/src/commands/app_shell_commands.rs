@@ -61,6 +61,7 @@ pub(crate) struct AppShellState {
     background_epoch: AtomicU64,
     maintenance_task: Mutex<Option<BackgroundMaintenanceEntry>>,
     pending_app_link: Mutex<Option<AppLink>>,
+    tray_synced_state: Mutex<Option<(bool, bool)>>,
 }
 
 impl AppShellState {
@@ -91,6 +92,14 @@ impl AppShellState {
 
     fn is_background_epoch_current(&self, epoch: u64) -> bool {
         self.background_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    fn tray_sync_matches(&self, desired: (bool, bool)) -> bool {
+        *lock_or_recover(&self.tray_synced_state) == Some(desired)
+    }
+
+    fn mark_tray_synced(&self, desired: (bool, bool)) {
+        *lock_or_recover(&self.tray_synced_state) = Some(desired);
     }
 }
 
@@ -242,27 +251,31 @@ pub(crate) fn hydrate_preferences(app: &AppHandle, preferences: &AppUiPreference
 
 fn sync_tray_state(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppShellState>();
-    let hidden_or_minimized = app
-        .get_webview_window("main")
-        .is_none_or(|window| is_background_window(&window));
+    let window = app.get_webview_window("main");
+    let hidden_or_minimized = window.as_ref().is_none_or(is_background_window);
+    let hidden = window.is_none_or(|window| !window.is_visible().unwrap_or(false));
+    let tray_visible = state.close_to_tray.load(Ordering::Relaxed)
+        || state.minimize_to_tray.load(Ordering::Relaxed)
+        || hidden;
+    let desired = (hidden_or_minimized, tray_visible);
+    if state.tray_sync_matches(desired) {
+        return Ok(());
+    }
+    let mut label_applied = true;
     if let Some(toggle) = app.try_state::<TrayToggleState>() {
         let label = if hidden_or_minimized {
             format!("Show {}", toggle.app_name)
         } else {
             "Hide to Tray".to_string()
         };
-        let _ = toggle.item.set_text(label);
+        label_applied = toggle.item.set_text(label).is_ok();
     }
     if let Some(tray) = app.tray_by_id("main") {
-        let hidden = app
-            .get_webview_window("main")
-            .is_none_or(|window| !window.is_visible().unwrap_or(false));
-        tray.set_visible(
-            state.close_to_tray.load(Ordering::Relaxed)
-                || state.minimize_to_tray.load(Ordering::Relaxed)
-                || hidden,
-        )
-        .map_err(|error| error.to_string())?;
+        tray.set_visible(tray_visible)
+            .map_err(|error| error.to_string())?;
+    }
+    if label_applied {
+        state.mark_tray_synced(desired);
     }
     Ok(())
 }
@@ -518,33 +531,56 @@ pub(crate) fn prepare_startup_window(app: &AppHandle) {
     }
 }
 
+const STARTUP_CAPABILITY_DEFER: Duration = Duration::from_millis(750);
+
 fn schedule_initial_reveal_fallback(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        frontend_first_frame_ready(app);
+        if app
+            .state::<AppShellState>()
+            .initial_reveal_pending
+            .load(Ordering::Relaxed)
+        {
+            frontend_first_frame_ready(app).await;
+        }
     });
 }
 
 #[tauri::command]
-pub(crate) fn frontend_first_frame_ready(app: AppHandle) {
+pub(crate) async fn frontend_first_frame_ready(app: AppHandle) {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if !handle.state::<AppShellState>().take_initial_reveal() {
-            return;
-        }
-        if let Some(window) = handle.get_webview_window("main") {
-            show_main_window(&window);
-        }
-        super::config_commands::schedule_capability_classification(&handle, |error| {
-            crate::operational_log::log_warn(
-                "startup",
-                "classify_addon_capabilities",
-                "skipped",
-                &[crate::operational_log::field("error", error)],
-            );
-        });
-    });
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    if app
+        .run_on_main_thread(move || {
+            if handle.state::<AppShellState>().take_initial_reveal() {
+                if let Some(window) = handle.get_webview_window("main") {
+                    show_main_window(&window);
+                }
+                // Defer background addon probes past the initial reveal sweep so disk and network
+                // work do not contend with the first visible frames.
+                let classify_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(STARTUP_CAPABILITY_DEFER).await;
+                    super::addon_settings::schedule_capability_classification(
+                        &classify_handle,
+                        |error| {
+                            crate::operational_log::log_warn(
+                                "startup",
+                                "classify_addon_capabilities",
+                                "skipped",
+                                &[crate::operational_log::field("error", error)],
+                            );
+                        },
+                    );
+                });
+            }
+            let _ = done_tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = done_rx.await;
+    }
 }
 
 #[tauri::command]
@@ -684,5 +720,17 @@ mod tests {
         assert_ne!(first, second);
         assert!(!state.is_background_epoch_current(first));
         assert!(state.is_background_epoch_current(second));
+    }
+
+    #[test]
+    fn tray_sync_cache_repeats_only_unchanged_state() {
+        let state = AppShellState::default();
+        assert!(!state.tray_sync_matches((false, false)));
+        state.mark_tray_synced((false, false));
+        assert!(state.tray_sync_matches((false, false)));
+        assert!(!state.tray_sync_matches((true, false)));
+        assert!(!state.tray_sync_matches((false, true)));
+        state.mark_tray_synced((true, true));
+        assert!(state.tray_sync_matches((true, true)));
     }
 }

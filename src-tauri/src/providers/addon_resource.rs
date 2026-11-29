@@ -13,7 +13,7 @@ use serde_json::{value::RawValue, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// 2MiB bound, ~3x headroom over measured catalog pages (decompressed,
@@ -269,7 +269,7 @@ const RESOURCE_COOLDOWN_MESSAGE: &str =
     "Addon fetch skipped: the source is cooling down after a recent transport failure.";
 
 pub(crate) struct AddonResourceClient {
-    client: Client,
+    client: LazyLock<reqwest::Result<Client>>,
     // Shared parsed metadata; shape-specific clones happen outside the cache lock.
     meta_cache: TtlCache<Arc<MediaDetails>>,
     // A title that exhausted the priority grace should not pay it again on every open.
@@ -296,6 +296,12 @@ pub(crate) fn meta_for_shape(details: &MediaDetails, include_episodes: bool) -> 
     if include_episodes {
         return details.clone();
     }
+    let mut trailers = details.trailers.clone();
+    if let Some(trailers) = &mut trailers {
+        trailers.sort_by_cached_key(|trailer| {
+            preview_trailer_priority(trailer.name.as_deref(), &details.title)
+        });
+    }
     MediaDetails {
         id: details.id.clone(),
         imdb_id: details.imdb_id.clone(),
@@ -318,16 +324,43 @@ pub(crate) fn meta_for_shape(details: &MediaDetails, include_episodes: bool) -> 
         country: details.country.clone(),
         awards: details.awards.clone(),
         is_anime: details.is_anime,
-        trailers: details.trailers.clone(),
+        trailers,
         episodes: None,
         seasons: None,
+    }
+}
+
+fn preview_trailer_priority(name: Option<&str>, media_title: &str) -> u8 {
+    let Some(name) = name.filter(|name| !name.eq_ignore_ascii_case(media_title)) else {
+        return 2;
+    };
+    let name = name.to_ascii_lowercase();
+    let mut official = false;
+    let mut trailer = false;
+    let mut teaser = false;
+    for word in name.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        match word {
+            "official" => official = true,
+            "trailer" => trailer = true,
+            "teaser" => teaser = true,
+            "clip" | "featurette" | "interview" | "reaction" | "concept" | "fanmade" | "spot" => {
+                return 4;
+            }
+            _ => {}
+        }
+    }
+    match (teaser, trailer, official) {
+        (true, _, _) => 3,
+        (false, true, true) => 0,
+        (false, true, false) => 1,
+        _ => 2,
     }
 }
 
 impl AddonResourceClient {
     pub(crate) fn new() -> Self {
         Self {
-            client: build_provider_http_client(Some(10)),
+            client: LazyLock::new(|| build_provider_http_client(Some(10))),
             meta_cache: TtlCache::new(
                 META_CACHE_MAX_ENTRIES,
                 RESOURCE_CACHE_TTL,
@@ -396,13 +429,27 @@ impl AddonResourceClient {
 
     pub(crate) fn meta_is_recent_straggler(&self, base_url: &str, type_: &str, id: &str) -> bool {
         self.fetch_failures.cooling_down(&hash_segment(base_url))
-            || build_resource_url(base_url, "meta", type_, id, &[])
-                .ok()
-                .is_some_and(|url| {
-                    self.meta_stragglers
-                        .get(&resource_cache_key("meta", &url))
-                        .is_some()
-                })
+            || self.meta_missed_grace(base_url, type_, id)
+    }
+
+    pub(crate) fn meta_missed_grace(&self, base_url: &str, type_: &str, id: &str) -> bool {
+        build_resource_url(base_url, "meta", type_, id, &[])
+            .ok()
+            .is_some_and(|url| {
+                self.meta_stragglers
+                    .get(&resource_cache_key("meta", &url))
+                    .is_some()
+            })
+    }
+
+    pub(crate) fn cached_meta(
+        &self,
+        base_url: &str,
+        type_: &str,
+        id: &str,
+    ) -> Option<Arc<MediaDetails>> {
+        let url = build_resource_url(base_url, "meta", type_, id, &[]).ok()?;
+        self.meta_cache.get(&resource_cache_key("meta", &url))
     }
 
     pub(crate) fn note_meta_straggler(
@@ -529,10 +576,7 @@ impl AddonResourceClient {
         details: &mut MediaDetails,
         normalize: fn(MediaDetails) -> MediaDetails,
     ) -> Vec<bool> {
-        if !needs_cinemeta_artwork(details) {
-            return Vec::new();
-        }
-        let Some(imdb_id) = canonical_imdb_anchor(details) else {
+        let Some(imdb_id) = cinemeta_artwork_anchor(details) else {
             return Vec::new();
         };
         let Ok(Ok(artwork)) = tokio::time::timeout(
@@ -1273,8 +1317,7 @@ pub(crate) fn parse_fetchable_http_url(url: &str) -> Option<reqwest::Url> {
     if !crate::providers::fetch_policy::is_plain_http_url(&parsed) {
         return None;
     }
-    let host = parsed.host_str()?;
-    (!crate::providers::fetch_policy::is_blocked_ip_literal(host)).then_some(parsed)
+    (parsed.has_host() && !super::fetch_policy::is_local_address(&parsed)).then_some(parsed)
 }
 
 fn encode_path_segment(value: &str, max_chars: usize) -> Result<String, String> {
@@ -1359,8 +1402,11 @@ fn canonical_imdb_anchor(details: &MediaDetails) -> Option<String> {
 }
 
 pub(crate) fn needs_cinemeta_artwork(details: &MediaDetails) -> bool {
-    matches!(details.type_.as_str(), "series" | "anime")
-        && canonical_imdb_anchor(details).is_some()
+    cinemeta_artwork_anchor(details).is_some()
+}
+
+fn cinemeta_artwork_anchor(details: &MediaDetails) -> Option<String> {
+    if matches!(details.type_.as_str(), "series" | "anime")
         && details.episodes.iter().flatten().any(|episode| {
             episode.thumbnail.is_none()
                 || (details.is_anime
@@ -1369,6 +1415,11 @@ pub(crate) fn needs_cinemeta_artwork(details: &MediaDetails) -> bool {
                         .as_deref()
                         .is_some_and(is_metahub_episode_thumbnail))
         })
+    {
+        canonical_imdb_anchor(details)
+    } else {
+        None
+    }
 }
 
 fn artwork_title(title: Option<&str>) -> Option<String> {
@@ -1537,28 +1588,29 @@ pub(crate) async fn enrich_missing_episode_artwork(
     if !matches!(details.type_.as_str(), "series" | "anime") {
         return;
     }
-    let Some(imdb) = canonical_imdb_anchor(details) else {
-        return;
+    let is_anime = details.is_anime;
+    let needs_artwork = |index: usize, ep: &Episode| {
+        ep.thumbnail.is_none()
+            || (is_anime
+                && ep.season != 1
+                && !cinemeta_matched.get(index).copied().unwrap_or(false)
+                && ep
+                    .thumbnail
+                    .as_deref()
+                    .is_some_and(is_metahub_episode_thumbnail))
     };
-    let eligible: Vec<_> = details
+    if !details
         .episodes
         .iter()
         .flatten()
         .enumerate()
-        .map(|(index, ep)| {
-            ep.thumbnail.is_none()
-                || (details.is_anime
-                    && ep.season != 1
-                    && !cinemeta_matched.get(index).copied().unwrap_or(false)
-                    && ep
-                        .thumbnail
-                        .as_deref()
-                        .is_some_and(is_metahub_episode_thumbnail))
-        })
-        .collect();
-    if !eligible.contains(&true) {
+        .any(|(index, ep)| needs_artwork(index, ep))
+    {
         return;
     }
+    let Some(imdb) = canonical_imdb_anchor(details) else {
+        return;
+    };
     let url = format!(
         "{}/lookup/shows?imdb={imdb}",
         enrichment.base_url(Source::Tvmaze)
@@ -1608,10 +1660,10 @@ pub(crate) async fn enrich_missing_episode_artwork(
                 day: row.airdate.as_deref(),
             })
             .collect::<Vec<_>>(),
-        if details.is_anime { 3 } else { 2 },
+        if is_anime { 3 } else { 2 },
     );
-    for ((ep, eligible), target) in episodes.iter_mut().zip(eligible).zip(pairs) {
-        if let Some(target) = target.filter(|_| eligible) {
+    for (index, (ep, target)) in episodes.iter_mut().zip(pairs).enumerate() {
+        if let Some(target) = target.filter(|_| needs_artwork(index, ep)) {
             // Disk cache is untrusted too; reapply the image gate on replay.
             ep.thumbnail = normalize_image_url(&rows[target].image);
         }
@@ -1619,38 +1671,32 @@ pub(crate) async fn enrich_missing_episode_artwork(
 }
 
 async fn fetch_bounded_json(
-    client: &Client,
+    client: &reqwest::Result<Client>,
     url: &str,
     what: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, FetchFailure> {
-    let response = client
+    let request = client
+        .as_ref()
+        .map_err(|_| {
+            FetchFailure::Fatal("Could not initialize the addon HTTP client.".to_string())
+        })?
         .get(url)
         .header("Accept", "application/json")
-        .timeout(Duration::from_secs(RESOURCE_TIMEOUT_SECS))
-        .send()
-        .await
-        .map_err(|error| {
-            let error = error.without_url();
-            let message = format!("Failed to reach addon {what}: {error}");
-            FetchFailure::from_send_error(&error, message)
-        })?;
-
-    if !response.status().is_success() {
-        return Err(FetchFailure::from_http_status(
-            response.status(),
-            format!("Addon {what} returned HTTP {}.", response.status().as_u16()),
-        ));
-    }
-
-    super::read_bounded_body(response, max_bytes, |declared| match declared {
-        Some(bytes) => format!(
-            "Addon {what} response exceeds the size limit ({bytes} bytes declared, {max_bytes} allowed)."
-        ),
-        None => format!("Addon {what} response exceeds the size limit (over {max_bytes} bytes)."),
-    })
+        .timeout(Duration::from_secs(RESOURCE_TIMEOUT_SECS));
+    super::fetch_policy::fetch_addon_body(
+        request,
+        max_bytes,
+        |error| format!("Failed to reach addon {what}: {error}"),
+        |status| format!("Addon {what} returned HTTP {}.", status.as_u16()),
+        |declared| match declared {
+            Some(bytes) => format!(
+                "Addon {what} response exceeds the size limit ({bytes} bytes declared, {max_bytes} allowed)."
+            ),
+            None => format!("Addon {what} response exceeds the size limit (over {max_bytes} bytes)."),
+        },
+    )
     .await
-    .map_err(FetchFailure::from)
 }
 
 #[cfg(test)]

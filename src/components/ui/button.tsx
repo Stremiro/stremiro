@@ -96,7 +96,7 @@ function CopyButton({
       aria-disabled={state !== 'idle' || undefined}
       data-copied={copied}
       className={cn(
-        'copy-button transition-[background-color,border-color,color] duration-150 data-[copied=true]:border-(--accent-act)/20 data-[copied=true]:bg-(--accent-act)/10 data-[copied=true]:text-(--accent-act) motion-reduce:transition-none',
+        'copy-button transition-[background-color,color,transform] duration-150 data-[copied=true]:bg-(--accent-act)/12 data-[copied=true]:text-(--accent-act) motion-reduce:transition-none',
         className,
       )}
       onClick={() => {

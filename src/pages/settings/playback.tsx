@@ -75,7 +75,7 @@ const COUNTDOWN_SECONDS = [5, 8, 10, 15, 30];
 const CONTROLS_HIDE_SECONDS = [2, 3, 5, 8];
 
 const STEP_BUTTON_CLASS =
-  'flex size-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.04] text-zinc-300 shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] transition-colors hover:border-white/[0.16] hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) aria-disabled:cursor-default aria-disabled:opacity-35 aria-disabled:hover:border-white/[0.1] aria-disabled:hover:bg-white/[0.04] motion-reduce:transition-none';
+  'flex size-9 shrink-0 items-center justify-center rounded-md border border-white/[0.09] bg-[#0c0c0f] text-zinc-300 transition-colors hover:border-white/[0.17] hover:bg-[#141418] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) aria-disabled:cursor-default aria-disabled:opacity-35 aria-disabled:hover:border-white/[0.09] aria-disabled:hover:bg-[#0c0c0f] motion-reduce:transition-none';
 
 function SecondsSelect({
   className,
@@ -194,18 +194,20 @@ function LanguageSelector({
             aria-label={`${label}: ${valueLabel}`}
             disabled={status !== 'ready'}
             className={cn(
-              'h-10 w-56 min-w-0 max-w-full justify-between gap-2 px-3.5 text-[14px] shadow-none',
+              'h-10 w-44 min-w-0 max-w-full justify-between gap-2 px-3.5 text-[14px] shadow-none',
               SETTINGS_OUTLINE_BUTTON_CLASS,
             )}
           >
-            <span className='truncate'>{valueLabel}</span>
+            <span title={valueLabel} className='truncate'>
+              {valueLabel}
+            </span>
             <span className='ml-auto flex shrink-0 items-center gap-2'>
               {status === 'ready' && selected?.code && selected.code !== 'off' ? (
                 <span className='font-mono text-[11px] uppercase text-zinc-500'>
                   {selected.code}
                 </span>
               ) : null}
-              <ChevronsUpDown aria-hidden='true' className='h-4 w-4 text-zinc-500' />
+              <ChevronsUpDown aria-hidden='true' className='size-4 text-zinc-500' />
             </span>
           </Button>
         </PopoverTrigger>
@@ -213,7 +215,7 @@ function LanguageSelector({
           align='end'
           sideOffset={6}
           onOpenAutoFocus={() => requestAnimationFrame(() => moveActive(activeIndex))}
-          className='w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-lg border-white/10 bg-zinc-950/95 p-0 shadow-[0_18px_48px_-12px_rgba(0,0,0,0.8)] backdrop-blur-xl'
+          className='w-64 max-w-[calc(100vw-2rem)] overflow-hidden rounded-md border-white/[0.09] bg-[#09090b] p-0 shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)]'
         >
           <div className='flex items-center gap-2 border-b border-white/[0.07] px-3'>
             <Search aria-hidden='true' className='h-3.5 w-3.5 shrink-0 text-zinc-500' />
@@ -430,107 +432,13 @@ export function PlaybackSettings() {
   const subtitleAppearanceChanged = hasSubtitleAppearance(preferences);
 
   return (
-    <div className='@container/playback space-y-8'>
+    <div className='@container/playback space-y-6'>
       <SettingsQueryError
         query={appUiPreferences.preferencesQuery}
         message="Couldn't load your preferences."
       />
-      <div className='grid items-start gap-x-5 gap-y-8 @min-[54rem]/playback:grid-cols-2'>
-        <div className='min-w-0 space-y-8'>
-          <SettingsGroup>
-            <SettingsGroupHeader
-              icon={Languages}
-              title='Languages'
-              description="Preferred tracks for every stream. Auto reuses the title's remembered pick."
-            />
-            <SettingsCard>
-              <SettingsBody rows>
-                <PlaybackLanguageConfig />
-                <AppUiPreferenceToggle
-                  appUiPreferences={appUiPreferences}
-                  field='autoLoadAddonSubtitles'
-                  icon={Download}
-                  label='Load addon subtitles automatically'
-                  description='Use a matching addon subtitle when the stream has none in your preferred language.'
-                />
-              </SettingsBody>
-            </SettingsCard>
-          </SettingsGroup>
-          <SettingsGroup>
-            <SettingsGroupHeader
-              icon={Captions}
-              title='Subtitles'
-              description='Appearance for all videos.'
-              action={
-                <Button
-                  variant='ghost'
-                  aria-label='Reset subtitle appearance'
-                  aria-disabled={isHydrating || !subtitleAppearanceChanged || undefined}
-                  onClick={() => {
-                    if (!isHydrating && subtitleAppearanceChanged)
-                      updatePreferences(SUBTITLE_APPEARANCE_RESET);
-                  }}
-                  className='h-8 gap-1.5 px-2 text-xs text-zinc-400 hover:bg-white/[0.05] hover:text-white aria-disabled:opacity-35'
-                >
-                  <RotateCcw aria-hidden='true' className='size-3' />
-                  Reset
-                </Button>
-              }
-            />
-            <SettingsCard>
-              <SettingsBody>
-                <div id={settingsControlId('Subtitle appearance')}>
-                  <SubtitleAppearanceControls
-                    subtitleFont={preferences.subtitleFont}
-                    subtitleColor={preferences.subtitleColor}
-                    subtitleEdge={preferences.subtitleEdge}
-                    subtitleBold={preferences.subtitleBold}
-                    subtitleItalic={preferences.subtitleItalic}
-                    disabled={isHydrating}
-                    onPatch={updatePreferences}
-                  />
-                </div>
-              </SettingsBody>
-            </SettingsCard>
-          </SettingsGroup>
-        </div>
-        <div className='min-w-0 space-y-8'>
-          <SettingsGroup>
-            <SettingsGroupHeader
-              icon={Volume2}
-              title='Sound'
-              description='Applied to all videos.'
-            />
-            <SettingsCard>
-              <SettingsBody rows>
-                <AppUiPreferenceToggle
-                  appUiPreferences={appUiPreferences}
-                  field='nightMode'
-                  icon={Moon}
-                  label='Night mode'
-                  description='Boost quiet audio and smooth volume changes. Off keeps the original sound.'
-                />
-                <SettingsRow
-                  icon={AudioLines}
-                  label='Audio sync'
-                  description='Positive delays audio; negative plays it earlier.'
-                >
-                  <span className='flex max-w-full items-center gap-2.5'>
-                    <AudioSyncStepper
-                      audioDelay={preferences.audioDelay}
-                      isHydrating={isHydrating}
-                      updatePreferences={updatePreferences}
-                      buttonClassName={STEP_BUTTON_CLASS}
-                      resetClassName={cn(STEP_BUTTON_CLASS, 'ml-0.5')}
-                      outputClassName='w-14 shrink-0 text-center text-[14px] font-medium tabular-nums text-zinc-100'
-                      resetContent={<RotateCcw aria-hidden='true' className='size-3.5' />}
-                      resetTitle='Reset audio sync'
-                    />
-                  </span>
-                </SettingsRow>
-              </SettingsBody>
-            </SettingsCard>
-          </SettingsGroup>
+      <div className='grid items-start gap-x-5 gap-y-6 @min-[46rem]/playback:grid-cols-2'>
+        <div className='min-w-0 space-y-6'>
           <SettingsGroup>
             <SettingsGroupHeader icon={Clapperboard} title='While watching' />
             <SettingsCard>
@@ -580,6 +488,44 @@ export function PlaybackSettings() {
             </SettingsCard>
           </SettingsGroup>
           <SettingsGroup>
+            <SettingsGroupHeader
+              icon={Captions}
+              title='Subtitles'
+              action={
+                <Button
+                  variant='ghost'
+                  aria-label='Reset subtitle appearance'
+                  aria-disabled={isHydrating || !subtitleAppearanceChanged || undefined}
+                  onClick={() => {
+                    if (!isHydrating && subtitleAppearanceChanged)
+                      updatePreferences(SUBTITLE_APPEARANCE_RESET);
+                  }}
+                  className='h-9 gap-1.5 px-3 text-[13px] text-zinc-400 hover:bg-white/[0.06] hover:text-white aria-disabled:opacity-35'
+                >
+                  <RotateCcw aria-hidden='true' className='size-3.5' />
+                  Reset
+                </Button>
+              }
+            />
+            <SettingsCard>
+              <SettingsBody>
+                <div id={settingsControlId('Subtitle appearance')}>
+                  <SubtitleAppearanceControls
+                    subtitleFont={preferences.subtitleFont}
+                    subtitleColor={preferences.subtitleColor}
+                    subtitleEdge={preferences.subtitleEdge}
+                    subtitleBold={preferences.subtitleBold}
+                    subtitleItalic={preferences.subtitleItalic}
+                    disabled={isHydrating}
+                    onPatch={updatePreferences}
+                  />
+                </div>
+              </SettingsBody>
+            </SettingsCard>
+          </SettingsGroup>
+        </div>
+        <div className='min-w-0 space-y-6'>
+          <SettingsGroup>
             <SettingsGroupHeader icon={Compass} title='Browsing' />
             <SettingsCard>
               <SettingsBody rows>
@@ -597,6 +543,61 @@ export function PlaybackSettings() {
                   label='Trailer previews'
                   description='Play a muted trailer when hovering a title card.'
                 />
+              </SettingsBody>
+            </SettingsCard>
+          </SettingsGroup>
+          <SettingsGroup>
+            <SettingsGroupHeader
+              icon={Languages}
+              title='Languages'
+              description="Preferred tracks for every stream. Auto reuses the title's remembered pick."
+            />
+            <SettingsCard>
+              <SettingsBody rows>
+                <PlaybackLanguageConfig />
+                <AppUiPreferenceToggle
+                  appUiPreferences={appUiPreferences}
+                  field='autoLoadAddonSubtitles'
+                  icon={Download}
+                  label='Load addon subtitles automatically'
+                  description='Use a matching addon subtitle when the stream has none in your preferred language.'
+                />
+              </SettingsBody>
+            </SettingsCard>
+          </SettingsGroup>
+          <SettingsGroup>
+            <SettingsGroupHeader
+              icon={Volume2}
+              title='Sound'
+              description='Applied to all videos.'
+            />
+            <SettingsCard>
+              <SettingsBody rows>
+                <AppUiPreferenceToggle
+                  appUiPreferences={appUiPreferences}
+                  field='nightMode'
+                  icon={Moon}
+                  label='Night mode'
+                  description='Boost quiet audio and smooth volume changes. Off keeps the original sound.'
+                />
+                <SettingsRow
+                  icon={AudioLines}
+                  label='Audio sync'
+                  description='Positive delays audio; negative plays it earlier.'
+                >
+                  <span className='flex max-w-full items-center gap-2.5'>
+                    <AudioSyncStepper
+                      audioDelay={preferences.audioDelay}
+                      isHydrating={isHydrating}
+                      updatePreferences={updatePreferences}
+                      buttonClassName={STEP_BUTTON_CLASS}
+                      resetClassName={cn(STEP_BUTTON_CLASS, 'ml-0.5')}
+                      outputClassName='w-14 shrink-0 text-center text-[14px] font-medium tabular-nums text-zinc-100'
+                      resetContent={<RotateCcw aria-hidden='true' className='size-3.5' />}
+                      resetTitle='Reset audio sync'
+                    />
+                  </span>
+                </SettingsRow>
               </SettingsBody>
             </SettingsCard>
           </SettingsGroup>

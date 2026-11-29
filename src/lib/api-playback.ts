@@ -1,4 +1,3 @@
-import { Channel } from '@tauri-apps/api/core';
 import type {
   AddonStream,
   AddonSubtitle,
@@ -29,7 +28,7 @@ import {
   trackWatchProgressSave,
   withStreamingCacheClear,
 } from '@/lib/api-cache';
-import { safeInvoke } from '@/lib/api-core';
+import { cancelStreamRequest, safeInvoke, withIpcProgress } from '@/lib/api-core';
 import { trackNoncriticalAppWrite, trackPendingAppWrite } from '@/lib/pending-app-writes';
 import {
   buildStreamRankingCacheKey,
@@ -152,18 +151,20 @@ export const playbackApi = {
     episode: number | undefined,
     absoluteEpisode: number | undefined,
     options: StreamRankingOptions | undefined,
-    onProgress?: Channel<StreamSelectorData>,
+    onProgress?: (snapshot: StreamSelectorData) => void,
   ) =>
     // No TS cache — RQ owns the UI entry, Rust owns ranking/cache. `onProgress` gets merged+ranked snapshots per addon.
-    safeInvoke<StreamSelectorData>('get_stream_selector_data', {
-      mediaType: type,
-      id,
-      season,
-      episode,
-      absoluteEpisode,
-      ...options,
-      onProgress,
-    }),
+    withIpcProgress(onProgress, (channel) =>
+      safeInvoke<StreamSelectorData>('get_stream_selector_data', {
+        mediaType: type,
+        id,
+        season,
+        episode,
+        absoluteEpisode,
+        ...options,
+        onProgress: channel,
+      }),
+    ),
   getStreamSelectorIndices: (
     streams: readonly AddonStream[],
     filters: StreamSelectorPreferences,
@@ -230,7 +231,7 @@ export const playbackApi = {
       signal && {
         signal,
         cancel: (requestId) => {
-          void safeInvoke<void>('cancel_stream_request', { requestId }).catch(() => {});
+          void cancelStreamRequest(requestId).catch(() => {});
         },
       },
     );
@@ -251,8 +252,7 @@ export const playbackApi = {
       }),
     );
   },
-  cancelStreamRequest: (requestId: string) =>
-    safeInvoke<void>('cancel_stream_request', { requestId }),
+  cancelStreamRequest,
   /** Sets one global language default; `undefined` clears it. */
   savePlaybackLanguagePreference: (preferenceKind: 'audio' | 'sub', language?: string) =>
     withStreamingCacheClear(
@@ -326,13 +326,15 @@ export const playbackApi = {
   getResumeRail: (
     localToday: string,
     localTodayMs: number,
-    onProgress: Channel<ResumeRailEntry[]>,
+    onProgress: (snapshot: ResumeRailEntry[]) => void,
   ) =>
-    safeInvoke<ResumeRailEntry[]>('get_resume_rail', {
-      localToday,
-      localTodayMs,
-      onProgress,
-    }),
+    withIpcProgress(onProgress, (channel) =>
+      safeInvoke<ResumeRailEntry[]>('get_resume_rail', {
+        localToday,
+        localTodayMs,
+        onProgress: channel,
+      }),
+    ),
   getNextEpisodeRow: (item: WatchProgress, localToday: string) =>
     safeInvoke<WatchProgress | null>('get_next_episode_row', { item, localToday }),
   getTitleWatchProgress: (id: string) =>
@@ -340,8 +342,8 @@ export const playbackApi = {
   getTotalWatchTimeSecs: () => safeInvoke<number>('get_total_watch_time_secs'),
   buildHistoryPlaybackPlan: (item: WatchProgress, from: string) =>
     safeInvoke<HistoryPlaybackPlan>('build_history_playback_plan', { item, from }),
-  getWatchProgress: (id: string, type: string, season?: number, episode?: number) =>
-    safeInvoke<WatchProgress | null>('get_watch_progress', {
+  getResumePosition: (id: string, type: string, season?: number, episode?: number) =>
+    safeInvoke<number | null>('get_resume_position', {
       id,
       type,
       season,

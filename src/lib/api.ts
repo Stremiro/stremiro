@@ -658,6 +658,7 @@ export interface SearchCatalogContinuation {
     retry?: boolean;
     pageHash?: string;
   }[];
+  sentQuery?: string;
   sourcePages?: string[];
   seenKeys: string[];
 }

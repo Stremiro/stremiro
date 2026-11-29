@@ -1,12 +1,12 @@
 use log::{error, info, trace, warn};
 use once_cell::sync::OnceCell;
 use raw_window_handle::HasWindowHandle;
-use scopeguard::defer;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::Emitter;
 use tauri::{plugin::PluginApi, AppHandle, Manager, Runtime};
@@ -37,6 +37,13 @@ fn valid_observed_property_name(name: &str) -> bool {
 
 /// Property formats the wrapper accepts for observation.
 const OBSERVED_PROPERTY_FORMATS: &[&str] = &["string", "flag", "int64", "double", "node"];
+
+fn decode_response(wrapper: &LibmpvWrapper, pointer: NonNull<c_char>) -> Result<FfiResponse> {
+    // The wrapper returns an owned, nul-terminated JSON buffer. Decode to owned data before freeing it.
+    let response = serde_json::from_str(&unsafe { CStr::from_ptr(pointer.as_ptr()) }.to_string_lossy());
+    unsafe { wrapper.mpv_wrapper_free(pointer.as_ptr()) };
+    Ok(response?)
+}
 
 pub fn validate_mpv_config(mpv_config: &MpvConfig) -> Result<()> {
     for (name, value) in &mpv_config.initial_options {
@@ -156,6 +163,10 @@ fn forward_events(
 impl<R: Runtime> Mpv<R> {
     pub fn init(&self, mpv_config: MpvConfig, window_label: &str) -> Result<String> {
         self.init_wid_mode(mpv_config, window_label)
+    }
+
+    pub fn warm_wrapper(&self) -> Result<()> {
+        self.get_wrapper().map(|_| ())
     }
 
     fn init_wid_mode(&self, mpv_config: MpvConfig, window_label: &str) -> Result<String> {
@@ -335,7 +346,7 @@ impl<R: Runtime> Mpv<R> {
     pub fn command(
         &self,
         name: &str,
-        args: &Vec<serde_json::Value>,
+        args: &[serde_json::Value],
         window_label: &str,
     ) -> Result<()> {
         trace!("COMMAND '{}'", name);
@@ -343,7 +354,7 @@ impl<R: Runtime> Mpv<R> {
         self.with_instance(window_label, |instance| {
             let wrapper = self.get_wrapper()?;
 
-            let args_string = serde_json::to_string(&args)?;
+            let args_string = serde_json::to_string(args)?;
 
             let c_name = CString::new(name)?;
             let c_args = CString::new(args_string)?;
@@ -352,16 +363,10 @@ impl<R: Runtime> Mpv<R> {
                 wrapper.mpv_wrapper_command(instance.handle, c_name.as_ptr(), c_args.as_ptr())
             };
 
-            if result_ptr.is_null() {
+            let Some(result_ptr) = NonNull::new(result_ptr) else {
                 return Err(crate::Error::FFI("Call returned null pointer".into()));
-            }
-
-            defer! {
-                unsafe { wrapper.mpv_wrapper_free(result_ptr) };
-            }
-
-            let response_str = unsafe { CStr::from_ptr(result_ptr).to_string_lossy() };
-            let response: FfiResponse = serde_json::from_str(&response_str)?;
+            };
+            let response = decode_response(wrapper, result_ptr)?;
 
             if let Some(err) = response.error {
                 Err(crate::Error::Command {
@@ -405,16 +410,10 @@ impl<R: Runtime> Mpv<R> {
             wrapper.mpv_wrapper_set_property(instance.handle, c_name.as_ptr(), c_value.as_ptr())
         };
 
-        if result_ptr.is_null() {
+        let Some(result_ptr) = NonNull::new(result_ptr) else {
             return Err(crate::Error::FFI("Call returned null pointer".into()));
-        }
-
-        defer! {
-            unsafe { wrapper.mpv_wrapper_free(result_ptr) };
-        }
-
-        let response_str = unsafe { CStr::from_ptr(result_ptr).to_string_lossy() };
-        let response: FfiResponse = serde_json::from_str(&response_str)?;
+        };
+        let response = decode_response(wrapper, result_ptr)?;
 
         if let Some(err) = response.error {
             Err(crate::Error::SetProperty {
@@ -432,6 +431,13 @@ impl<R: Runtime> Mpv<R> {
         format: &str,
         window_label: &str,
     ) -> crate::Result<serde_json::Value> {
+        // The v0.1.1 wrapper's synchronous node getter is incompatible with libmpv's output ABI.
+        if !matches!(format, "string" | "flag" | "int64" | "double") {
+            return Err(Error::GetProperty {
+                window_label: window_label.to_string(),
+                message: format!("Unsupported property read format '{format}'"),
+            });
+        }
         self.with_instance(window_label, |instance| {
             let wrapper = self.get_wrapper()?;
 
@@ -447,20 +453,13 @@ impl<R: Runtime> Mpv<R> {
                 )
             };
 
-            if result_ptr.is_null() {
+            let Some(result_ptr) = NonNull::new(result_ptr) else {
                 return Err(crate::Error::GetProperty {
                     window_label: window_label.to_string(),
                     message: "FFI call returned null pointer".into(),
                 });
-            }
-
-            defer! {
-                unsafe { wrapper.mpv_wrapper_free(result_ptr) };
-            }
-
-            let response_str = unsafe { CStr::from_ptr(result_ptr).to_string_lossy() };
-
-            let response: FfiResponse = serde_json::from_str(&response_str)?;
+            };
+            let response = decode_response(wrapper, result_ptr)?;
 
             if let Some(err) = response.error {
                 return Err(crate::Error::GetProperty {

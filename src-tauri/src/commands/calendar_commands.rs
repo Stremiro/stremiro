@@ -1,14 +1,16 @@
 use super::config_store::addon_configs_generation;
 use super::history_helpers::is_series_like_watch_progress;
-use super::media_commands::{fetch_media_schedules, MediaSchedule, MediaScheduleRequest};
 use super::media_normalization::days_in_month;
+use super::media_schedule::{
+    fetch_media_schedules, MediaSchedule, MediaScheduleRequest, ScheduleDelivery,
+};
 use super::playback_state::PlaybackStateService;
 use super::resume_store::ResumeTitleIdentity;
 use super::store_helpers::{load_library_item_identities, load_watch_statuses_map};
 use super::stream_commands::StreamRequestRegistry;
 use super::watch_history_commands::{
-    annotate_watch_progress_list, build_title_episode_progress, build_title_watch_history_rows,
-    build_watched_episode_ceiling,
+    annotate_watch_progress_list, build_title_watch_history_rows, build_watched_episode_ceiling,
+    title_episode_progress_rows,
 };
 use super::WatchProgress;
 use crate::providers::{addon_resource::AddonResourceClient, ttl_cache::TtlCache, MediaItem};
@@ -60,7 +62,7 @@ impl CalendarScheduleCache {
         app: &AppHandle,
         client: &AddonResourceClient,
         requests: Vec<MediaScheduleRequest>,
-        mut on_cached: impl FnMut(&[Arc<MediaSchedule>]),
+        mut on_cached: impl FnMut(&[Arc<MediaSchedule>]) + Send,
     ) -> Result<Vec<Arc<MediaSchedule>>, String> {
         let generation = self.generation.load(Ordering::SeqCst);
         // Registry generation identifies the source URLs, order and capabilities.
@@ -92,7 +94,7 @@ impl CalendarScheduleCache {
                 on_cached(&cached);
                 last_publish = Some(Instant::now());
             }
-            if let Err(error) = fetch_media_schedules(app, client, missing, |fetched| {
+            let mut publish = |fetched: Vec<MediaSchedule>| {
                 for schedule in fetched {
                     let key = format!("{source_generation}:{}:{}", schedule.type_, schedule.id);
                     let schedule = Arc::new(schedule);
@@ -113,7 +115,13 @@ impl CalendarScheduleCache {
                     .collect();
                 on_cached(&snapshot);
                 last_publish = Some(Instant::now());
-            })
+            };
+            if let Err(error) = fetch_media_schedules(
+                app,
+                client,
+                missing,
+                ScheduleDelivery::Progress(&mut publish),
+            )
             .await
             {
                 if schedules.is_empty() {
@@ -286,7 +294,7 @@ fn calendar_event_date<'a>(
 /// Same watched and spoiler-ceiling rules as the details episode list.
 struct CalendarWatchProgress {
     movie_watched: bool,
-    episodes: HashMap<String, (bool, bool)>,
+    episodes: HashMap<(u32, u32), (bool, bool)>,
     episode_ceiling: HashMap<u32, u32>,
 }
 
@@ -298,9 +306,13 @@ impl CalendarWatchProgress {
                 .iter()
                 .find(|row| !is_series_like_watch_progress(row))
                 .is_some_and(|row| row.is_watched),
-            episodes: build_title_episode_progress(&history, None)
-                .into_iter()
-                .map(|(key, row)| (key, (row.is_watched, row.has_started_watching)))
+            episodes: title_episode_progress_rows(&history, None)
+                .map(|((_, season, episode), row)| {
+                    (
+                        (season, episode),
+                        (row.is_watched, row.has_started_watching),
+                    )
+                })
                 .collect(),
             episode_ceiling: build_watched_episode_ceiling(&history),
         }
@@ -309,7 +321,6 @@ impl CalendarWatchProgress {
 
 fn episode_progress_flags(
     progress: Option<&CalendarWatchProgress>,
-    media_id: &str,
     season: u32,
     episode: u32,
 ) -> (bool, bool) {
@@ -318,7 +329,7 @@ fn episode_progress_flags(
     };
     let (watched, started) = progress
         .episodes
-        .get(&format!("{media_id}:{season}:{episode}"))
+        .get(&(season, episode))
         .copied()
         .unwrap_or_default();
     let within_ceiling = progress
@@ -368,6 +379,7 @@ fn calendar_events<'a>(
             });
             continue;
         }
+        let watch_progress = progress.get(&schedule.id);
         for episode in &schedule.episodes {
             let Some(date) = calendar_event_date(episode.release_date.as_deref(), range, upcoming)
             else {
@@ -382,12 +394,8 @@ fn calendar_events<'a>(
             )) {
                 continue;
             }
-            let (watched, seen_episode) = episode_progress_flags(
-                progress.get(&schedule.id),
-                &schedule.id,
-                episode.season,
-                episode.episode,
-            );
+            let (watched, seen_episode) =
+                episode_progress_flags(watch_progress, episode.season, episode.episode);
             if watched && range.hide_watched {
                 continue;
             }
@@ -555,7 +563,7 @@ async fn load_calendar_events(
 
 #[cfg(test)]
 mod tests {
-    use super::super::media_commands::MediaScheduleEpisode;
+    use super::super::media_schedule::MediaScheduleEpisode;
     use super::*;
     use crate::test_helpers::{test_media_item, test_store};
 

@@ -1,5 +1,6 @@
-import { ChevronDown, type LucideIcon } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { ChevronsUpDown, type LucideIcon } from 'lucide-react';
+import type { ComponentProps, ReactNode } from 'react';
+import { PageSectionHeader } from '@/components/page-section';
 import { RetryBanner } from '@/components/retry-banner';
 import { Button } from '@/components/ui/button';
 import {
@@ -44,32 +45,43 @@ export function SettingsQueryError({
 export const SETTINGS_HEADER_STATUS_CLASS =
   'block pt-0.5 text-[14px] font-medium leading-5 tabular-nums text-zinc-400';
 
-/** Glass chrome for outline `Button`s across sections; callers own size. */
+/** Quiet outline treatment for Settings controls; callers own size. */
 export const SETTINGS_OUTLINE_BUTTON_CLASS =
-  'rounded-lg border-white/[0.09] bg-white/[0.03] font-medium text-zinc-100 shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] hover:border-white/[0.15] hover:bg-white/[0.07] hover:text-white';
+  'rounded-md border-white/[0.09] bg-[#0c0c0f] font-medium text-zinc-200 shadow-none hover:border-white/[0.17] hover:bg-[#141418] hover:text-white';
 
 /** Small uppercase caption that groups rows inside one card. */
 export const SETTINGS_CAPTION_CLASS =
-  'text-[13px] font-semibold uppercase leading-5 tracking-[0.08em] text-zinc-400';
+  'text-[12px] font-semibold uppercase leading-4 tracking-[0.09em] text-zinc-400';
 
-export const SETTINGS_INSET_SURFACE_CLASS =
-  'rounded-xl border border-white/[0.065] bg-[#070709] shadow-[inset_0_1px_0_rgb(255_255_255/0.025)]';
+export const SETTINGS_INSET_SURFACE_CLASS = 'rounded-md border border-white/[0.08] bg-[#09090b]';
 
 /** Shared `SettingsRow` shells — used directly by rows with a custom label slot (clear-records). */
 export const SETTINGS_ROW_CLASS =
-  'group/row flex flex-wrap items-center justify-between gap-x-5 gap-y-3 py-4 first:pt-0 last:pb-0';
+  'group/row flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 py-3 first:pt-0 last:pb-0';
 export const SETTINGS_ROW_DESCRIPTION_CLASS =
-  'mt-1 block max-w-[52ch] text-[14px] leading-6 text-zinc-400';
+  'mt-0.5 block max-w-[52ch] text-[13.5px] leading-relaxed text-zinc-400';
 
 export function settingsControlId(label: string) {
   return `setting-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
 }
 
-export {
-  PageCard as SettingsCard,
-  PageSection as SettingsGroup,
-  PageSectionHeader as SettingsGroupHeader,
-} from '@/components/page-section';
+export { PageSection as SettingsGroup } from '@/components/page-section';
+
+export function SettingsGroupHeader(props: ComponentProps<typeof PageSectionHeader>) {
+  return <PageSectionHeader {...props} />;
+}
+
+export function SettingsCard({ className, ...props }: ComponentProps<'div'>) {
+  return (
+    <div
+      {...props}
+      className={cn(
+        'relative min-w-0 overflow-hidden rounded-lg border border-white/[0.085] bg-[#0c0c0f]',
+        className,
+      )}
+    />
+  );
+}
 
 export function SettingsBody({
   children,
@@ -81,13 +93,7 @@ export function SettingsBody({
   rows?: boolean;
 }) {
   return (
-    <div
-      className={cn(
-        'px-4 py-4 sm:px-6 sm:py-5',
-        rows && 'divide-y divide-white/[0.055]',
-        className,
-      )}
-    >
+    <div className={cn('px-4 py-3.5 sm:px-5', rows && 'divide-y divide-white/[0.055]', className)}>
       {children}
     </div>
   );
@@ -124,7 +130,7 @@ export function SettingsRow({
           />
         ) : null}
         <div className='min-w-0'>
-          <span className='block text-[16px] font-medium leading-snug text-zinc-100'>{label}</span>
+          <span className='block text-[15px] font-medium leading-snug text-zinc-100'>{label}</span>
           {description ? (
             <span id={descriptionId} className={SETTINGS_ROW_DESCRIPTION_CLASS}>
               {description}
@@ -160,22 +166,22 @@ export function SettingsSelect<Value extends string | number>({
           aria-label={`${ariaLabel}: ${valueLabel}`}
           disabled={disabled}
           className={cn(
-            'group/select h-10 w-48 min-w-0 max-w-full justify-between px-3.5 text-[14px] shadow-none',
+            'group/select h-10 min-w-32 max-w-[min(11rem,100%)] justify-between gap-2.5 px-3.5 text-[14px] shadow-none',
             SETTINGS_OUTLINE_BUTTON_CLASS,
           )}
         >
           <span title={valueLabel} className='truncate'>
             {valueLabel}
           </span>
-          <ChevronDown
+          <ChevronsUpDown
             aria-hidden='true'
-            className='ml-3 h-4 w-4 shrink-0 text-zinc-500 transition-transform duration-150 group-data-[state=open]/select:rotate-180 motion-reduce:transition-none'
+            className='size-4 shrink-0 text-zinc-500 transition-colors duration-150 group-hover/select:text-zinc-300 group-data-[state=open]/select:text-zinc-200 motion-reduce:transition-none'
           />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
         align='end'
-        className='max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))] min-w-40 border-white/10 bg-zinc-950 backdrop-blur-none'
+        className='max-h-[min(20rem,var(--radix-dropdown-menu-content-available-height))] min-w-40'
       >
         {options.map((option) => (
           <RadioDropdownItem

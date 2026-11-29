@@ -8,12 +8,12 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Blocks,
   GripVertical,
   Link2,
   Loader2,
   Pencil,
   Plus,
-  Puzzle,
   SlidersHorizontal,
   Trash2,
   X,
@@ -66,7 +66,7 @@ interface AddonRowProps {
 }
 
 const ADDON_ICON_BUTTON_CLASS =
-  'flex h-8 w-8 items-center justify-center rounded-lg transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--accent-nav)/35';
+  'flex h-9 w-9 items-center justify-center rounded-md transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--accent-nav)/35';
 
 const ADDON_RESOURCE_LABELS: Record<AddonResourceKind, string> = {
   catalog: 'Catalog',
@@ -122,67 +122,52 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
             alt=''
             loading='lazy'
             onError={onAddonLogoError}
-            className='h-8 w-8 shrink-0 object-contain drop-shadow-[0_1px_3px_rgba(0,0,0,0.6)]'
+            className='size-8 shrink-0 object-contain'
           />
         ) : (
           <span
             aria-hidden='true'
-            className='flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-white/[0.07] bg-white/[0.05] text-[13px] font-semibold text-zinc-300 shadow-[inset_0_1px_0_rgb(255_255_255/0.05)]'
+            className='flex size-8 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-[#141418] text-[13px] font-semibold text-zinc-300'
           >
             {addonMonogram(addon.name)}
           </span>
         )}
-        <div className='min-w-0 flex-1'>
-          <div className='flex min-w-0 items-center gap-2'>
-            <span title={addon.name} className='truncate text-[14px] font-medium text-zinc-100'>
+        <div className='min-w-0 flex-1' title={addon.displayUrl}>
+          <div className='flex min-w-0 items-baseline gap-2'>
+            <span title={addon.name} className='truncate text-[15px] font-medium text-zinc-100'>
               {addon.name}
             </span>
             {addon.version ? (
-              <span className='shrink-0 text-[12px] tabular-nums text-zinc-500'>
+              <span className='shrink-0 font-mono text-[12px] tabular-nums text-zinc-500'>
                 v{addon.version}
               </span>
             ) : null}
             {addon.pinned ? (
-              <span className='inline-flex h-[18px] shrink-0 items-center rounded-[5px] border border-white/[0.08] px-1.5 text-[11px] font-semibold leading-none text-zinc-400'>
-                Default
-              </span>
+              <span className='shrink-0 text-[12px] font-medium text-zinc-500'>· Default</span>
             ) : null}
           </div>
-          {addon.description ? (
-            <p
-              title={addon.description}
-              className='mt-0.5 truncate text-[13px] leading-tight text-zinc-400'
-            >
-              {addon.description}
+          {addon.description || (addon.resources && addon.resources.length > 0) ? (
+            <p className='mt-0.5 truncate text-[13px] leading-snug text-zinc-400'>
+              {addon.resources && addon.resources.length > 0 ? (
+                <span aria-label='Provides' className='text-zinc-300/85'>
+                  {addon.resources.map((resource) => ADDON_RESOURCE_LABELS[resource]).join(' · ')}
+                </span>
+              ) : null}
+              {addon.resources && addon.resources.length > 0 && addon.description ? (
+                <span aria-hidden='true' className='mx-1.5 text-zinc-600'>
+                  —
+                </span>
+              ) : null}
+              {addon.description ? (
+                <span title={addon.description}>{addon.description}</span>
+              ) : null}
             </p>
           ) : null}
-          <div className='mt-1 flex items-center gap-2'>
-            {addon.resources && addon.resources.length > 0 ? (
-              <ul aria-label='Provides' className='flex shrink-0 flex-wrap gap-1'>
-                {addon.resources.map((resource) => (
-                  <li
-                    key={resource}
-                    className='inline-flex h-[18px] items-center rounded-[5px] border border-white/[0.07] bg-white/[0.03] px-1.5 text-[11px] font-medium leading-none text-zinc-400'
-                  >
-                    {ADDON_RESOURCE_LABELS[resource]}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <p
-              data-selectable='true'
-              title={addon.displayUrl}
-              className='min-w-0 flex-1 truncate font-mono text-[12px] leading-tight text-zinc-500'
-            >
-              {addon.displayUrl}
-            </p>
-          </div>
         </div>
       </div>
 
-      {/* Fixed slots keep controls column-aligned; pinned rows reserve the remove slot. */}
-      <div className='col-start-2 flex shrink-0 items-center justify-self-end gap-1.5'>
-        <div className='flex items-center gap-1'>
+      <div className='col-start-2 flex shrink-0 items-center justify-self-end gap-1'>
+        <div className='flex items-center gap-0.5 opacity-80 transition-opacity duration-150 group-hover/row:opacity-100 group-focus-within/row:opacity-100 motion-reduce:transition-none'>
           {addon.configurable ? (
             <button
               type='button'
@@ -196,14 +181,12 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
               }}
               className={cn(
                 ADDON_ICON_BUTTON_CLASS,
-                'text-zinc-400 not-aria-disabled:hover:bg-white/[0.06] not-aria-disabled:hover:text-white aria-disabled:opacity-40',
+                'text-zinc-400 not-aria-disabled:hover:bg-white/[0.07] not-aria-disabled:hover:text-white aria-disabled:opacity-40',
               )}
             >
-              <SlidersHorizontal aria-hidden='true' className='h-4 w-4' />
+              <SlidersHorizontal aria-hidden='true' className='size-4' />
             </button>
-          ) : (
-            <span aria-hidden='true' className='h-8 w-8' />
-          )}
+          ) : null}
           {onReplaceUrl ? (
             <button
               type='button'
@@ -214,14 +197,12 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
               onClick={() => onReplaceUrl(addon.id)}
               className={cn(
                 ADDON_ICON_BUTTON_CLASS,
-                'text-zinc-500 hover:bg-white/[0.06] hover:text-white disabled:opacity-40',
+                'text-zinc-400 hover:bg-white/[0.07] hover:text-white disabled:opacity-40',
               )}
             >
-              <Pencil aria-hidden='true' className='h-3.5 w-3.5' />
+              <Pencil aria-hidden='true' className='size-3.5' />
             </button>
-          ) : (
-            <span aria-hidden='true' className='h-8 w-8' />
-          )}
+          ) : null}
           <CopyButton
             data-addon-control='copy'
             title='Copy addon link'
@@ -229,7 +210,7 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
             onCopy={() => copyAddonShareLink(addon.id)}
             className={cn(
               ADDON_ICON_BUTTON_CLASS,
-              'border border-transparent text-zinc-400 hover:border-white/10 hover:bg-white/[0.06] hover:text-white',
+              'text-zinc-400 hover:bg-white/[0.07] hover:text-white',
             )}
           />
           {!addon.pinned && onRemove ? (
@@ -244,15 +225,14 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
               aria-disabled={isWorking || undefined}
               className={cn(
                 ADDON_ICON_BUTTON_CLASS,
-                'text-zinc-500 not-aria-disabled:hover:bg-red-500/15 not-aria-disabled:hover:text-red-400 aria-disabled:opacity-40',
+                'text-zinc-400 not-aria-disabled:hover:bg-red-500/15 not-aria-disabled:hover:text-red-400 aria-disabled:opacity-40',
               )}
             >
-              <Trash2 aria-hidden='true' className='h-4 w-4' />
+              <Trash2 aria-hidden='true' className='size-4' />
             </button>
-          ) : (
-            <span aria-hidden='true' className='h-8 w-8' />
-          )}
+          ) : null}
         </div>
+        <span aria-hidden='true' className='mx-1.5 h-4 w-px bg-white/[0.08]' />
         <SettingsSwitch
           ariaLabel={addon.enabled ? `Disable ${addon.name}` : `Enable ${addon.name}`}
           checked={addon.enabled}
@@ -287,7 +267,7 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
 }
 
 const ADDON_ROW_CLASS =
-  'group/row grid grid-cols-[24px_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5 px-4 py-3.5 transition-colors hover:bg-white/[0.025] sm:flex sm:gap-3 sm:px-6';
+  'group/row grid grid-cols-[20px_minmax(0,1fr)] items-center gap-x-2.5 gap-y-1.5 px-4 py-3 transition-colors hover:bg-white/[0.025] sm:flex sm:gap-3 sm:px-5';
 
 function SortableAddonRow(props: Omit<AddonRowProps, 'handle'>) {
   const {
@@ -630,7 +610,7 @@ export function AddonSettings() {
   return (
     <SettingsGroup>
       <SettingsGroupHeader
-        icon={Puzzle}
+        icon={Blocks}
         title='Addons'
         description='Defaults stay pinned on top. Drag the rest to set stream priority.'
         action={
@@ -643,7 +623,7 @@ export function AddonSettings() {
       />
 
       <SettingsCard>
-        <SettingsBody className='border-b border-white/[0.06] bg-black/25'>
+        <SettingsBody className='border-b border-white/[0.06]'>
           <form
             ref={addonFormRef}
             autoComplete='off'
@@ -658,7 +638,7 @@ export function AddonSettings() {
               <Link2
                 aria-hidden='true'
                 className={cn(
-                  'pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 transition-colors',
+                  'pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 transition-colors',
                   replacement ? 'text-(--accent-nav)' : 'text-zinc-500',
                 )}
               />
@@ -674,9 +654,17 @@ export function AddonSettings() {
                 aria-label={
                   replacement ? `New manifest URL for ${replacement.name}` : 'Addon manifest URL'
                 }
-                aria-describedby='addon-url-hint'
+                aria-describedby={
+                  manifestError ||
+                  isCheckingManifest ||
+                  installFeedback ||
+                  trimmedNewUrl ||
+                  replacement
+                    ? 'addon-url-hint'
+                    : undefined
+                }
                 aria-invalid={!!trimmedNewUrl && !!inspection && !isValidNewUrl}
-                placeholder='https://addon.host/.../manifest.json'
+                placeholder='Paste manifest.json or stremiro:// link…'
                 value={newUrl}
                 onChange={(e) => {
                   setNewUrl(e.target.value);
@@ -697,9 +685,9 @@ export function AddonSettings() {
                 }}
                 readOnly={isWorking}
                 className={cn(
-                  'h-10 rounded-lg border-white/[0.085] bg-[#070709] pl-10 font-mono text-[13.5px] text-zinc-100 shadow-[inset_0_1px_2px_rgb(0_0_0/0.4)] transition-[border-color,background-color,box-shadow] placeholder:text-zinc-600 hover:border-white/[0.14] focus-visible:border-(--accent-nav)/60 focus-visible:ring-1 focus-visible:ring-(--accent-nav)/20 focus-visible:ring-offset-0',
-                  newUrl && !isWorking ? 'pr-9' : 'pr-3.5',
-                  replacement && 'border-(--accent-nav)/35',
+                  'h-10 rounded-md border-white/[0.09] bg-[#09090b] pl-9.5 font-mono text-[13.5px] text-zinc-100 shadow-none transition-colors placeholder:font-sans placeholder:text-zinc-500 hover:border-white/[0.15] focus-visible:border-white/[0.24] focus-visible:ring-0',
+                  newUrl && !isWorking ? 'pr-9' : 'pr-3',
+                  replacement && 'border-(--accent-nav)/40',
                 )}
               />
               {newUrl && !isWorking ? (
@@ -712,9 +700,9 @@ export function AddonSettings() {
                     setInstallFeedback('');
                     newUrlInputRef.current?.focus({ preventScroll: true });
                   }}
-                  className='absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-zinc-500 transition-colors hover:bg-white/[0.07] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30'
+                  className='absolute right-2 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-zinc-500 transition-colors hover:bg-white/[0.07] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30'
                 >
-                  <X aria-hidden='true' className='h-3.5 w-3.5' />
+                  <X aria-hidden='true' className='size-3.5' />
                 </button>
               ) : null}
             </div>
@@ -723,19 +711,19 @@ export function AddonSettings() {
               type='submit'
               aria-disabled={!canSubmitNewAddon || undefined}
               aria-busy={isCheckingManifest || undefined}
-              className='h-10 shrink-0 gap-2 rounded-lg bg-white px-4 text-[13.5px] font-semibold text-black shadow-[0_1px_2px_rgb(0_0_0/0.4)] transition-[background-color,transform,opacity] hover:bg-zinc-200 active:scale-[0.98] aria-disabled:opacity-45'
+              className='h-10 shrink-0 gap-1.5 rounded-md bg-white px-4 text-[13.5px] font-semibold text-black transition-[background-color,opacity] hover:bg-zinc-200 aria-disabled:opacity-40'
             >
               {isCheckingManifest ? (
                 <Loader2
                   aria-hidden='true'
-                  className='h-4 w-4 animate-spin motion-reduce:animate-none'
+                  className='size-4 animate-spin motion-reduce:animate-none'
                 />
               ) : replacement ? (
-                <Pencil aria-hidden='true' className='h-3.5 w-3.5' />
+                <Pencil aria-hidden='true' className='size-3.5' />
               ) : (
-                <Plus aria-hidden='true' className='h-4 w-4' />
+                <Plus aria-hidden='true' className='size-4' />
               )}
-              {replacement ? 'Update link' : 'Add addon'}
+              {replacement ? 'Update' : 'Add addon'}
             </Button>
             {replacement && (
               <Button
@@ -743,7 +731,7 @@ export function AddonSettings() {
                 type='button'
                 variant='ghost'
                 disabled={isWorking}
-                className='h-10 rounded-lg text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+                className='h-10 rounded-md px-3 text-[13.5px] text-zinc-400 hover:bg-white/[0.06] hover:text-white'
                 onClick={() => {
                   setReplacementId(undefined);
                   setNewUrl('');
@@ -759,28 +747,28 @@ export function AddonSettings() {
             <p
               id='addon-url-hint'
               role='alert'
-              className='mt-2.5 flex items-center gap-2 text-[12px] leading-relaxed text-red-400 [overflow-wrap:anywhere]'
+              className='mt-2 flex items-center gap-2 text-[12px] leading-relaxed text-red-400 [overflow-wrap:anywhere]'
             >
-              <span aria-hidden='true' className='h-1.5 w-1.5 shrink-0 rounded-full bg-red-400' />
+              <span aria-hidden='true' className='size-1.5 shrink-0 rounded-full bg-red-400' />
               <span>{manifestError}</span>
             </p>
           ) : isCheckingManifest || (!trimmedNewUrl && installFeedback) ? (
             <p
               id='addon-url-hint'
               role='status'
-              className='mt-2.5 flex items-center gap-2 text-[12px] leading-relaxed text-zinc-300'
+              className='mt-2 flex items-center gap-2 text-[12px] leading-relaxed text-zinc-300'
             >
               <span
                 aria-hidden='true'
                 className={cn(
-                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  'size-1.5 shrink-0 rounded-full',
                   isCheckingManifest ? 'bg-zinc-400' : 'bg-emerald-400',
                 )}
               />
               <span>{isCheckingManifest ? 'Checking addon manifest…' : installFeedback}</span>
             </p>
           ) : inspectionCurrent && !inspection && queryNeedsRetry(inspectionQuery) ? (
-            <div id='addon-url-hint' className='mt-2.5'>
+            <div id='addon-url-hint' className='mt-2'>
               <SettingsQueryError
                 query={inspectionQuery}
                 message="Couldn't check this addon URL."
@@ -790,31 +778,19 @@ export function AddonSettings() {
             <p
               id='addon-url-hint'
               className={cn(
-                'mt-2.5 flex items-center gap-2 text-[12px] leading-relaxed [overflow-wrap:anywhere]',
+                'mt-2 flex items-center gap-2 text-[12px] leading-relaxed [overflow-wrap:anywhere]',
                 addonHintTone,
               )}
             >
-              <span aria-hidden='true' className='h-1.5 w-1.5 shrink-0 rounded-full bg-current' />
+              <span aria-hidden='true' className='size-1.5 shrink-0 rounded-full bg-current' />
               <span>{addonHintText}</span>
             </p>
           ) : replacement ? (
-            <p id='addon-url-hint' className='mt-2.5 text-[12px] leading-relaxed text-zinc-400'>
-              Paste the new install link for{' '}
+            <p id='addon-url-hint' className='mt-2 text-[12px] leading-relaxed text-zinc-400'>
+              Replacing link for{' '}
               <span className='font-medium text-zinc-200'>{replacement.name}</span>.
             </p>
-          ) : (
-            <p id='addon-url-hint' className='mt-2.5 text-[12px] leading-relaxed text-zinc-500'>
-              Paste an addon{' '}
-              <code className='rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400'>
-                manifest.json
-              </code>{' '}
-              or{' '}
-              <code className='rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400'>
-                stremiro://
-              </code>{' '}
-              link.
-            </p>
-          )}
+          ) : null}
         </SettingsBody>
 
         <div id='setting-addon-list'>

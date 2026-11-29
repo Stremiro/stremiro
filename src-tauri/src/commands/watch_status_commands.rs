@@ -1,4 +1,5 @@
 use super::library_commands::LibraryWriteError;
+use super::playback_state::PlaybackStateService;
 use super::store_helpers::{
     library_item_key, load_library_index, load_status_added_ids, load_watch_status_index,
     load_watch_statuses_map, mark_status_added, normalize_watch_status, persist_index_map,
@@ -6,14 +7,14 @@ use super::store_helpers::{
     LIBRARY_LAYOUT, WATCH_STATUS_LAYOUT,
 };
 use super::{
-    normalize_media_id, run_typed_store_op, DurableStore, LIBRARY_INDEX_KEY, LIBRARY_STORE_FILE,
-    WATCH_STATUS_INDEX_KEY, WATCH_STATUS_STORE_FILE,
+    normalize_media_id, normalize_watch_progress_type, run_typed_store_op, DurableStore,
+    LIBRARY_INDEX_KEY, LIBRARY_STORE_FILE, WATCH_STATUS_INDEX_KEY, WATCH_STATUS_STORE_FILE,
 };
 use crate::providers::MediaItem;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use tauri::{command, AppHandle};
+use tauri::{command, AppHandle, State};
 
 /// Bound on the status index: every set rewrites the index key, so an
 /// unbounded index makes every read/write linear in junk entries.
@@ -51,13 +52,21 @@ impl From<LibraryWriteError> for WatchStatusError {
 #[command]
 pub async fn set_watch_status(
     app: AppHandle,
+    playback_state: State<'_, PlaybackStateService>,
     item: MediaItem,
     status: Option<String>,
 ) -> Result<Option<MediaItem>, WatchStatusError> {
+    let playback_state = playback_state.inner().clone();
     run_typed_store_op(move || {
         let store = super::open_store(&app, WATCH_STATUS_STORE_FILE)?;
         let library_store = super::open_store(&app, LIBRARY_STORE_FILE)?;
-        write_watch_status(&store, &library_store, item, status)
+        let target = watch_progress_target(&item);
+        let dismissed = hides_from_continue_watching(status.as_deref());
+        let written = write_watch_status(&store, &library_store, item, status)?;
+        if let Some(target) = target {
+            set_continue_watching_dismissed_targets(&playback_state, &app, &[target], dismissed);
+        }
+        Ok(written)
     })
     .await
 }
@@ -136,6 +145,35 @@ pub(super) fn write_watch_status(
     Ok(Some(item))
 }
 
+fn watch_progress_target(item: &MediaItem) -> Option<(String, String)> {
+    let media_id = normalize_media_id(&item.id)?;
+    let media_type = normalize_watch_progress_type(&item.type_)?;
+    Some((media_type, media_id))
+}
+
+pub(super) fn hides_from_continue_watching(status: Option<&str>) -> bool {
+    status.is_some_and(|status| {
+        let status = status.trim();
+        status.eq_ignore_ascii_case("watched") || status.eq_ignore_ascii_case("dropped")
+    })
+}
+
+pub(super) fn set_continue_watching_dismissed_targets(
+    playback_state: &PlaybackStateService,
+    app: &AppHandle,
+    targets: &[(String, String)],
+    dismissed: bool,
+) {
+    if let Err(error) = playback_state.set_watch_status_dismissals(app, targets, dismissed) {
+        crate::operational_log::log_warn(
+            "watch-status",
+            "dismiss-continue-watching",
+            "degraded",
+            &[crate::operational_log::field("error", error)],
+        );
+    }
+}
+
 fn normalize_bulk_status(status: Option<String>) -> Result<Option<String>, WatchStatusError> {
     status
         .map(|status| {
@@ -146,14 +184,11 @@ fn normalize_bulk_status(status: Option<String>) -> Result<Option<String>, Watch
         .transpose()
 }
 
-fn resolve_bulk_status_ids(
+fn resolve_bulk_status_items(
     store: &DurableStore,
     ids: Vec<String>,
-) -> Result<Vec<String>, WatchStatusError> {
-    Ok(super::library_commands::resolve_library_items(store, ids)?
-        .into_iter()
-        .map(|item| item.id)
-        .collect())
+) -> Result<Vec<MediaItem>, WatchStatusError> {
+    Ok(super::library_commands::resolve_library_items(store, ids)?)
 }
 
 /// Bulk clears run inside the Library page, so the titles stay and become the user's own.
@@ -208,21 +243,30 @@ fn set_watch_status_items(
 #[command]
 pub async fn bulk_set_watch_status(
     app: AppHandle,
+    playback_state: State<'_, PlaybackStateService>,
     ids: Vec<String>,
     status: Option<String>,
 ) -> Result<usize, WatchStatusError> {
+    let playback_state = playback_state.inner().clone();
     run_typed_store_op(move || {
         let status = normalize_bulk_status(status)?;
         if ids.is_empty() {
             return Ok(0);
         }
         let library_store = super::open_store(&app, LIBRARY_STORE_FILE)?;
-        let ids = resolve_bulk_status_ids(&library_store, ids)?;
+        let items = resolve_bulk_status_items(&library_store, ids)?;
+        let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
         let store = super::open_store(&app, WATCH_STATUS_STORE_FILE)?;
-        match status {
+        let dismiss = hides_from_continue_watching(status.as_deref());
+        let result = match status.as_ref() {
             None => clear_watch_status_items(&store, &library_store, &ids),
-            Some(status) => set_watch_status_items(&store, &library_store, ids, status),
+            Some(status) => set_watch_status_items(&store, &library_store, ids, status.clone()),
+        }?;
+        let targets: Vec<_> = items.iter().filter_map(watch_progress_target).collect();
+        if !targets.is_empty() {
+            set_continue_watching_dismissed_targets(&playback_state, &app, &targets, dismiss);
         }
+        Ok(result)
     })
     .await
 }
@@ -241,6 +285,29 @@ pub async fn get_all_watch_statuses(
 mod tests {
     use super::*;
     use crate::test_helpers::{test_media_item, test_store, test_store_pair};
+
+    fn resolve_bulk_status_ids(
+        store: &DurableStore,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, WatchStatusError> {
+        Ok(resolve_bulk_status_items(store, ids)?
+            .into_iter()
+            .map(|item| item.id)
+            .collect())
+    }
+
+    #[test]
+    fn continue_watching_targets_normalize_and_only_terminal_statuses_hide() {
+        let item = test_media_item(" tt1 ", "Anime");
+        assert_eq!(
+            watch_progress_target(&item),
+            Some(("series".to_string(), "tt1".to_string()))
+        );
+        assert!(hides_from_continue_watching(Some("WATCHED")));
+        assert!(hides_from_continue_watching(Some("dropped")));
+        assert!(!hides_from_continue_watching(Some("watching")));
+        assert!(!hides_from_continue_watching(None));
+    }
 
     #[test]
     fn clearing_a_status_removes_only_titles_the_status_added() {

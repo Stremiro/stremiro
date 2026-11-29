@@ -154,6 +154,23 @@ function buildVideoMarginRatio(
   return ratio;
 }
 
+function rectFromContainerAndRatio(
+  containerRect: { left: number; top: number; width: number; height: number },
+  ratio: VideoMarginRatio,
+): MiniVideoRect | null {
+  const x = containerRect.left + (ratio.left ?? 0) * containerRect.width;
+  const y = containerRect.top + (ratio.top ?? 0) * containerRect.height;
+  const width =
+    containerRect.width -
+    (ratio.left ?? 0) * containerRect.width -
+    (ratio.right ?? 0) * containerRect.width;
+  const height =
+    containerRect.height -
+    (ratio.top ?? 0) * containerRect.height -
+    (ratio.bottom ?? 0) * containerRect.height;
+  return width > 0 && height > 0 ? { x, y, width, height } : null;
+}
+
 interface UsePlayerSurfaceLayoutArgs {
   playerContainerRef: RefObject<HTMLDivElement | null>;
   activeStreamUrl?: string;
@@ -178,8 +195,10 @@ export function usePlayerSurfaceLayout({
   // Last ratio actually sent — the mini dock FLIP's origin; kept across
   // presentation flips so the mini mount reads where the video visibly was.
   const lastAppliedRatioRef = useRef<VideoMarginRatio | null>(null);
+  const lastExpandedVideoRectRef = useRef<MiniVideoRect | null>(null);
   // Stale async applies must never overwrite a newer computation.
   const marginGenerationRef = useRef(0);
+  const activeMarginApplyRef = useRef<Promise<unknown>>(Promise.resolve());
   const isMini = presentation === 'mini';
   useEffect(() => {
     if (!mpvSurfaceReady || !activeStreamUrl) return;
@@ -227,33 +246,38 @@ export function usePlayerSurfaceLayout({
 
       // Chrome overlays the frame; reserving it would letterbox the video while loading.
       const windowed = !isFullscreen && !isPip;
-      return applyMarginRatio(
-        buildVideoMarginRatio(containerRect.width, containerRect.height, {
-          leftPx: windowed ? PLAYER_SIDEBAR_WIDTH_PX : 0,
-          rightPx: 0,
-          topPx: windowed ? PLAYER_TITLEBAR_HEIGHT_PX : 0,
-          bottomPx: 0,
-        }),
-        generation,
-      );
+      const ratio = buildVideoMarginRatio(containerRect.width, containerRect.height, {
+        leftPx: windowed ? PLAYER_SIDEBAR_WIDTH_PX : 0,
+        rightPx: 0,
+        topPx: windowed ? PLAYER_TITLEBAR_HEIGHT_PX : 0,
+        bottomPx: 0,
+      });
+      const applied = await applyMarginRatio(ratio, generation);
+      if (applied && generation === marginGenerationRef.current) {
+        const rect = rectFromContainerAndRatio(containerRect, ratio);
+        if (rect) lastExpandedVideoRectRef.current = rect;
+      }
+      return applied;
     },
     [applyMarginRatio, isFullscreen, isPip, playerContainerRef, showErrorOverlay],
   );
 
   // Latest-render binding for imperative callers; a state token would re-render
   // the player tree per margin event. Write precedes every effect that reads it.
-  const marginRequestRef = useRef<() => void>(() => undefined);
+  const marginRequestRef = useRef<() => Promise<unknown>>(() => Promise.resolve());
   useEffect(() => {
     marginRequestRef.current = () => {
-      if (isMini || !mpvSurfaceReady || !activeStreamUrl) return;
+      if (isMini || !mpvSurfaceReady || !activeStreamUrl) return Promise.resolve();
 
       const generation = ++marginGenerationRef.current;
       // The expanded apply is the hole-release signal: until it lands the
       // deferred mask keeps the surface where the frame left it. A failed or
       // deduped send must not lift the mask on an unverified paint.
-      void applyVideoMargins(generation).then((applied) => {
+      const pending = applyVideoMargins(generation).then((applied) => {
         if (applied && generation === marginGenerationRef.current) releaseDeferredMiniMasks();
       });
+      activeMarginApplyRef.current = pending;
+      return pending;
     };
   });
 
@@ -274,7 +298,7 @@ export function usePlayerSurfaceLayout({
       animationFrameId = window.requestAnimationFrame(() => {
         animationFrameId = null;
         // Imperative apply — a container resize never re-renders the tree.
-        marginRequestRef.current();
+        void marginRequestRef.current();
       });
     });
 
@@ -289,7 +313,24 @@ export function usePlayerSurfaceLayout({
   }, [isMini, playerContainerRef]);
 
   useEffect(() => {
-    marginRequestRef.current();
+    if (isMini || showErrorOverlay) return;
+    const containerRect = playerContainerRef.current?.getBoundingClientRect();
+    if (!containerRect || containerRect.width <= 0 || containerRect.height <= 0) return;
+    const windowed = !isFullscreen && !isPip;
+    const ratio =
+      lastAppliedRatioRef.current ??
+      buildVideoMarginRatio(containerRect.width, containerRect.height, {
+        leftPx: windowed ? PLAYER_SIDEBAR_WIDTH_PX : 0,
+        rightPx: 0,
+        topPx: windowed ? PLAYER_TITLEBAR_HEIGHT_PX : 0,
+        bottomPx: 0,
+      });
+    const rect = rectFromContainerAndRatio(containerRect, ratio);
+    if (rect) lastExpandedVideoRectRef.current = rect;
+  }, [isFullscreen, isMini, isPip, playerContainerRef, showErrorOverlay]);
+
+  useEffect(() => {
+    void marginRequestRef.current();
     return () => {
       marginGenerationRef.current += 1;
       invalidateMarginRatio(lastAppliedMarginFingerprintRef);
@@ -298,31 +339,32 @@ export function usePlayerSurfaceLayout({
 
   // Stable handle for mpv reconfig triggers; routes to the latest gated apply.
   const requestMarginApply = () => {
-    marginRequestRef.current();
+    void marginRequestRef.current();
+  };
+
+  // Allows viewport transitions to hold their veil until mpv's updated margin IPC settles.
+  const settleVideoMargins = async () => {
+    if (isMini || !mpvSurfaceReady || !activeStreamUrl) return;
+    await marginRequestRef.current();
+    await activeMarginApplyRef.current;
   };
 
   // Where the expanded surface last painted — the mini player's FLIP origin,
-  // rebuilt from the live container rect.
+  // rebuilt from the live container rect with a cached fallback for unmount/fullscreen transitions.
   const getExpandedVideoRect = (): MiniVideoRect | null => {
     const ratio = lastAppliedRatioRef.current;
     const containerRect = playerContainerRef.current?.getBoundingClientRect();
-    if (!ratio || !containerRect || containerRect.width <= 0 || containerRect.height <= 0) {
-      return null;
+    if (ratio && containerRect && containerRect.width > 0 && containerRect.height > 0) {
+      const liveRect = rectFromContainerAndRatio(containerRect, ratio);
+      if (liveRect) {
+        lastExpandedVideoRectRef.current = liveRect;
+        return liveRect;
+      }
     }
-    const x = containerRect.left + (ratio.left ?? 0) * containerRect.width;
-    const y = containerRect.top + (ratio.top ?? 0) * containerRect.height;
-    const width =
-      containerRect.width -
-      (ratio.left ?? 0) * containerRect.width -
-      (ratio.right ?? 0) * containerRect.width;
-    const height =
-      containerRect.height -
-      (ratio.top ?? 0) * containerRect.height -
-      (ratio.bottom ?? 0) * containerRect.height;
-    return width > 0 && height > 0 ? { x, y, width, height } : null;
+    return lastExpandedVideoRectRef.current;
   };
 
-  return { requestMarginApply, getExpandedVideoRect };
+  return { requestMarginApply, settleVideoMargins, getExpandedVideoRect };
 }
 
 export interface MiniVideoRect {

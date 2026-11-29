@@ -1,6 +1,6 @@
 use super::{ProgressWrite, ResumeStore};
 use crate::commands::history_helpers::{
-    should_skip_watch_progress_save, WATCH_PROGRESS_FUTURE_SKEW_MS,
+    build_history_key, should_skip_watch_progress_save, WATCH_PROGRESS_FUTURE_SKEW_MS,
 };
 use crate::commands::watch_history_commands::{
     prepare_episode_watch_changes, validate_history_batch, WatchedEpisode,
@@ -146,12 +146,67 @@ fn episode_prefilter_preserves_canonical_claims_raw_fallback_and_all_donors() {
 fn continue_watching_titles(store: &mut ResumeStore) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     store
-        .load_continue_watching_entries()
+        .load_continue_watching_entries(&[])
         .unwrap()
         .into_iter()
         .map(|(_, row)| format!("{}:{}", row.type_, row.id))
         .filter(|title| seen.insert(title.clone()))
         .collect()
+}
+
+#[test]
+fn watch_status_and_manual_dismissals_keep_independent_cutoffs_through_restore() {
+    use super::DismissalSource;
+
+    let path = TempPath::file("watch-status-dismissal-source");
+    let mut store = ResumeStore::open(&path).unwrap();
+    let progress = sample_progress(100, 120.0);
+    let key = build_history_key(&progress.type_, &progress.id, None, None);
+    let targets = [(progress.type_.clone(), progress.id.clone())];
+    let terminal_ids = [progress.id.as_str()];
+    store.upsert_progress(&key, &progress).unwrap();
+    store
+        .dismiss_continue_watching(&progress.type_, &progress.id)
+        .unwrap();
+    store.set_watch_status_dismissals(&targets, true).unwrap();
+    store.set_watch_status_dismissals(&targets, false).unwrap();
+    assert!(store
+        .load_continue_watching_entries(&[])
+        .unwrap()
+        .is_empty());
+
+    store.set_watch_status_dismissals(&targets, true).unwrap();
+    store
+        .restore_continue_watching(&progress.type_, &progress.id)
+        .unwrap();
+    assert_eq!(store.load_continue_watching_entries(&[]).unwrap().len(), 1);
+    assert!(store
+        .load_continue_watching_entries(&terminal_ids)
+        .unwrap()
+        .is_empty());
+
+    let dismissals = store
+        .load_continue_watching_dismissals(DismissalSource::WatchStatus)
+        .unwrap();
+    let restored_path = TempPath::file("watch-status-dismissal-restore");
+    let mut restored = ResumeStore::open(&restored_path).unwrap();
+    restored
+        .merge_entries(store.load_entries().unwrap(), true, dismissals)
+        .unwrap();
+    assert!(restored
+        .load_continue_watching_entries(&terminal_ids)
+        .unwrap()
+        .is_empty());
+    restored
+        .upsert_progress(&key, &sample_progress(200, 130.0))
+        .unwrap();
+    assert_eq!(
+        restored
+            .load_continue_watching_entries(&terminal_ids)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 fn dismissal_rows(store: &ResumeStore) -> Vec<(String, String, i64)> {
@@ -307,7 +362,10 @@ fn malformed_continue_watching_cutoffs_do_not_hide_titles_and_are_pruned() {
         )
         .expect("seed malformed markers");
     assert_eq!(
-        store.load_continue_watching_dismissals().unwrap().len(),
+        store
+            .load_continue_watching_dismissals(super::DismissalSource::Manual)
+            .unwrap()
+            .len(),
         1,
         "only integer cutoffs are readable"
     );
@@ -357,8 +415,12 @@ fn backup_continue_watching_roundtrip_keeps_cutoffs_types_and_local_visibility()
     }
     seed_title(&mut source, "movie:resumed", "movie", "resumed", 200);
     let entries = source.load_entries().unwrap();
-    let markers =
-        serde_json::to_value(source.load_continue_watching_dismissals().unwrap()).unwrap();
+    let markers = serde_json::to_value(
+        source
+            .load_continue_watching_dismissals(super::DismissalSource::Manual)
+            .unwrap(),
+    )
+    .unwrap();
     for fresh in [true, false] {
         let path = TempPath::file("backup-cw-destination");
         let mut destination = ResumeStore::open(&path).unwrap();
@@ -442,6 +504,7 @@ fn backup_continue_watching_rejects_invalid_orphans_and_keeps_local_marker_capac
         media_type: type_.into(),
         media_id: id.into(),
         dismissed_through: through,
+        source: super::DismissalSource::Manual,
     };
     let entries = ["new", "overflow"]
         .into_iter()
@@ -494,6 +557,7 @@ fn backup_continue_watching_marker_failure_rolls_back_history_and_dismissals() {
         media_type: row.type_.clone(),
         media_id: row.id.clone(),
         dismissed_through: 100,
+        source: super::DismissalSource::Manual,
     };
     assert!(store
         .merge_entries(vec![("movie:tt1234567".into(), row)], true, vec![marker])
@@ -1603,7 +1667,7 @@ fn corrupt_row_drops_only_itself_and_non_finite_position_clamps() {
         )
         .expect("seed dismissals");
     let dismissals = store
-        .load_continue_watching_dismissals()
+        .load_continue_watching_dismissals(super::DismissalSource::Manual)
         .expect("bad dismissal cell does not fail the read");
     assert_eq!(dismissals.len(), 1);
     assert_eq!(dismissals[0].media_id, "tt1234567");

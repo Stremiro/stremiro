@@ -1,7 +1,8 @@
 import { expect, mock, test } from 'bun:test';
 import type { KeyboardEvent } from 'react';
-import type { MediaItem, UserList } from '../src/lib/api';
-import { handlePreviewInvoke as previewInvoke } from '../src/lib/api-preview-mocks';
+import type { BootstrapSnapshot, MediaItem, UserList } from '../src/lib/api';
+import { api } from '../src/lib/api';
+import { handlePreviewInvoke as previewInvoke } from '../src/test/fixtures/preview-invoke';
 import { handleRovingGroupKeyDown } from '../src/lib/dom';
 import { resolvePlayerRouteMediaType } from '../src/lib/player-navigation';
 import { mediaTypeLabel, orderByIds } from '../src/lib/utils';
@@ -23,6 +24,24 @@ test('orderByIds preserves row identity and duplicate, unknown, and omitted ID b
   expect(source).toEqual([first, second, last, third]);
 });
 
+test('the early bootstrap request feeds pending preference reads until it settles', async () => {
+  const snapshot = { startupRoute: null } as BootstrapSnapshot;
+  const early = Promise.resolve(snapshot);
+  const request = api.getBootstrapSnapshot(early);
+  expect(request).toBe(early);
+  const pending = api.pendingBootstrapSnapshot();
+  expect(pending).toBeDefined();
+  await expect(request).resolves.toBe(snapshot);
+  await expect(pending).resolves.toBe(snapshot);
+  expect(api.pendingBootstrapSnapshot()).toBeUndefined();
+
+  const rejected = api.getBootstrapSnapshot(Promise.reject(new Error('snapshot unavailable')));
+  const pendingFailure = api.pendingBootstrapSnapshot();
+  await expect(rejected).rejects.toThrow('snapshot unavailable');
+  await expect(pendingFailure).resolves.toBeUndefined();
+  expect(api.pendingBootstrapSnapshot()).toBeUndefined();
+});
+
 test('mediaTypeLabel titlecases addon-declared types', () => {
   expect(mediaTypeLabel('channel')).toBe('Channel');
   expect(mediaTypeLabel(' movie ')).toBe('Movie');
@@ -40,19 +59,31 @@ test('resolvePlayerRouteMediaType passes addon-declared types through', () => {
   expect(resolvePlayerRouteMediaType('  ')).toBe('series');
 });
 
-test.each(['anime', 'channel'])(
+test.each([
+  ['anime', 'preview-anime'],
+  ['channel', '__proto__'],
+])(
   'preview invoke preserves %s media type across library, lists, and details',
-  async (type) => {
-    const item: MediaItem = { id: `preview-${type}`, title: type, type };
+  async (type, id) => {
+    const item: MediaItem = { id, title: type, type };
     const list = await previewInvoke<UserList>('create_list', { name: type });
     try {
       expect(await previewInvoke('add_to_library', { item })).toMatchObject(item);
-      expect(await previewInvoke('add_to_list', { listId: list.id, item })).toMatchObject({
-        item_count: 1,
+      expect(await previewInvoke('get_library_ids')).toContain(item.id);
+      expect(
+        await previewInvoke('add_titles_to_list', { listId: list.id, items: [item] }),
+      ).toMatchObject({
+        summary: { item_count: 1 },
+        added: 1,
+        acceptedIndices: [0],
+        failure: null,
       });
       expect(await previewInvoke('set_watch_status', { item, status: 'watching' })).toMatchObject(
         item,
       );
+      const statuses = await previewInvoke<Record<string, string>>('get_all_watch_statuses');
+      expect(Object.hasOwn(statuses, id)).toBe(true);
+      expect(statuses[id]).toBe('watching');
       expect(
         await previewInvoke('get_media_details', {
           id: item.id,

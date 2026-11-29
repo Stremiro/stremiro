@@ -129,6 +129,7 @@ export function AccentControls({
     <>
       <div
         id={idPrefix ? `${idPrefix}-accent` : undefined}
+        data-accent-editor
         className='space-y-3'
         onBlurCapture={(event) => {
           if (!event.currentTarget.contains(event.relatedTarget)) {
@@ -191,7 +192,7 @@ export function AccentControls({
                 aria-label={`${preset.label} accent`}
                 aria-pressed={isActive}
                 onClick={() => changeColor(color)}
-                className='flex size-7 items-center justify-center justify-self-center rounded-full border border-white/10 transition-[filter] duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/60 motion-reduce:transition-none'
+                className='flex size-7 items-center justify-center justify-self-center rounded-full border border-white/10 transition-[filter,box-shadow] duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/60 motion-reduce:transition-none'
                 // Selected ring uses the swatch's own color with a dark gap —
                 // quiet on every hue where a white ring + glow shouted.
                 style={{
@@ -223,7 +224,7 @@ export function AccentControls({
             className='h-10 rounded-lg border-white/[0.08] bg-white/[0.03] pl-12 text-[13px] font-mono text-zinc-100 uppercase placeholder:text-zinc-500 focus-visible:ring-1 focus-visible:ring-white/20 focus-visible:ring-offset-0'
           />
           <div
-            className='absolute left-2.5 top-1/2 size-6 -translate-y-1/2 overflow-hidden rounded-md border border-white/10 focus-within:ring-2 focus-within:ring-white/50 focus-within:ring-offset-2 focus-within:ring-offset-zinc-950'
+            className='absolute left-2.5 top-1/2 size-6 -translate-y-1/2 overflow-hidden rounded-md border border-white/10 transition-colors duration-200 focus-within:ring-2 focus-within:ring-white/50 focus-within:ring-offset-2 focus-within:ring-offset-zinc-950 motion-reduce:transition-none'
             style={{ backgroundColor: active }}
           >
             <input
@@ -272,7 +273,7 @@ export function AccentControls({
         >
           <SliderPrimitive.Track className='relative h-1.5 w-full grow overflow-hidden rounded-[2px] bg-white/10'>
             <SliderPrimitive.Range
-              className='absolute h-full rounded-[2px]'
+              className='absolute h-full rounded-[2px] transition-colors duration-200 motion-reduce:transition-none'
               style={{ backgroundColor: active }}
             />
           </SliderPrimitive.Track>

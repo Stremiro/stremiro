@@ -9,30 +9,17 @@ import {
   useState,
 } from 'react';
 
+import {
+  getMediaCardGridColumnCount,
+  MEDIA_CARD_GRID_GAP_PX,
+  MEDIA_CARD_GRID_ROW_GAP_PX,
+} from '@/components/media-card';
 import { WindowVirtualizedStack } from '@/components/window-virtualized-stack';
 
-const DEFAULT_GRID_GAP_PX = 16;
-const DEFAULT_FALLBACK_ITEM_WIDTH_PX = 160;
+const DEFAULT_FALLBACK_ITEM_WIDTH_PX = 176;
 const DEFAULT_OVERSCAN_ROWS = 2;
 const DEFAULT_VIRTUALIZATION_THRESHOLD = 24;
 const getRowKey = (index: number) => `row-${index}`;
-
-function getDefaultWindowGridColumnCount(viewportWidth: number) {
-  if (viewportWidth >= 1280) {
-    return 6;
-  }
-  if (viewportWidth >= 1024) {
-    return 5;
-  }
-  if (viewportWidth >= 768) {
-    return 4;
-  }
-  if (viewportWidth >= 640) {
-    return 3;
-  }
-
-  return 2;
-}
 
 interface WindowVirtualizedGridProps<T> {
   items: readonly T[];
@@ -49,9 +36,9 @@ export function WindowVirtualizedGrid<T>({
   getItemKey,
   renderItem,
   estimateItemHeight,
-  getColumnCount = getDefaultWindowGridColumnCount,
-  gap = DEFAULT_GRID_GAP_PX,
-  rowGap = gap,
+  getColumnCount = getMediaCardGridColumnCount,
+  gap = MEDIA_CARD_GRID_GAP_PX,
+  rowGap = MEDIA_CARD_GRID_ROW_GAP_PX,
 }: WindowVirtualizedGridProps<T>) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [metrics, setMetrics] = useState(() => ({

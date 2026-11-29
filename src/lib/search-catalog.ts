@@ -3,11 +3,17 @@ import {
   replaceEqualDeep,
   type InfiniteData,
   type QueryClient,
+  type QueryFunctionContext,
 } from '@tanstack/react-query';
 
 import { api, type SearchCatalogContinuation, type SearchCatalogPage } from '@/lib/api';
 import { canonicalizeSearchText, foldAsciiCase } from '@/lib/api-cache';
-import { SEARCH_CATALOG_GC_TIME_MS, SEARCH_CATALOG_QUERY_KEY } from '@/lib/query-invalidation';
+import {
+  MEDIA_ROW_STALE_TIME_MS,
+  SEARCH_CATALOG_GC_TIME_MS,
+  SEARCH_CATALOG_QUERY_KEY,
+  trendingRowQueryKey,
+} from '@/lib/query-invalidation';
 import type { SearchFacets } from '@/lib/search-page-state';
 
 type CachedSearchCatalogPage = Omit<SearchCatalogPage, 'continuation'> & {
@@ -17,6 +23,13 @@ type CachedSearchCatalogData = InfiniteData<
   CachedSearchCatalogPage,
   SearchCatalogContinuation | undefined
 >;
+
+export const homeTrendingQueryOptions = {
+  queryKey: trendingRowQueryKey('all', 'All'),
+  queryFn: ({ signal }: QueryFunctionContext) =>
+    api.querySearchCatalogPage({}, signal).then((page) => page.items),
+  staleTime: MEDIA_ROW_STALE_TIME_MS,
+};
 
 export function searchCatalogQueryOptions(facets: SearchFacets, localYear: number) {
   // The UI key and request share the same bounded text; Rust validates it.

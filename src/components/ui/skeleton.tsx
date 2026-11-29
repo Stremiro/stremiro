@@ -37,7 +37,12 @@ function RouteLoadingBar() {
 // Shared by the route-chunk fallback and the metadata query to avoid two loading layouts.
 function DetailsSkeleton() {
   return (
-    <div className='relative min-h-[calc(100vh-2rem)] bg-background pb-20' aria-busy='true'>
+    <div className='relative z-0 min-h-[calc(100vh-2rem)] pb-20' aria-busy='true'>
+      <div
+        aria-hidden='true'
+        data-mini-mask
+        className='pointer-events-none fixed inset-0 -z-10 bg-background'
+      />
       <RouteLoadingBar />
       <span role='status' className='sr-only'>
         Loading title details…

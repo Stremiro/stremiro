@@ -40,6 +40,7 @@ import {
   RenameListDialog,
   warmListEditorDialog,
 } from '@/components/list/list-editor-dialog';
+import { MEDIA_CARD_GRID_CLASS_NAME } from '@/components/media-card';
 import { PosterThumb } from '@/components/poster-thumb';
 import {
   CollectionBulkActionBar,
@@ -954,11 +955,7 @@ function ListItemsView({ list }: { list: UserList }) {
           >
             <div
               ref={itemsContainerRef}
-              className={
-                viewMode === 'grid'
-                  ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4'
-                  : 'flex flex-col gap-1'
-              }
+              className={viewMode === 'grid' ? MEDIA_CARD_GRID_CLASS_NAME : 'flex flex-col gap-1'}
             >
               {visibleItems.map((item) => (
                 <SortableItemRow

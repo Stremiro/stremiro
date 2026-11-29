@@ -1,9 +1,10 @@
+use super::fetch_policy::{cooldown_from_now, retry_after_delay, unix_now_secs};
 use super::ttl_cache::{hash_segment, InFlight, TtlCache};
 use super::{lock_or_recover, read_bounded_body, DiskEnvelope};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// External metadata/id services sharing one transport, cache and policy.
@@ -83,7 +84,7 @@ struct CachedBody {
 /// One managed enrichment transport: bounded memory + disk caches, per-key
 /// single-flight, per-source pacing and cooldowns. Fixed provider roots only.
 pub(crate) struct EnrichmentClient {
-    client: Client,
+    client: LazyLock<reqwest::Result<Client>>,
     base_urls: [String; 4],
     cache: TtlCache<Arc<CachedBody>>,
     failures: TtlCache<String>,
@@ -107,7 +108,7 @@ impl EnrichmentClient {
 
     pub(crate) fn new(cache_dir: Option<PathBuf>) -> Self {
         Self {
-            client: super::build_provider_http_client(Some(2)),
+            client: LazyLock::new(|| super::build_provider_http_client(Some(2))),
             base_urls: [
                 Source::Arm.base_url().to_string(),
                 Source::Kitsu.base_url().to_string(),
@@ -132,17 +133,33 @@ impl EnrichmentClient {
         &self.base_urls[source.index()]
     }
 
-    pub(crate) fn get(&self, url: &str) -> RequestBuilder {
-        self.client.get(url).timeout(REQUEST_TIMEOUT)
+    fn http_client(&self) -> Result<&Client, String> {
+        self.client
+            .as_ref()
+            .map_err(|_| TRANSIENT_ERROR.to_string())
+    }
+
+    pub(crate) fn get<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> impl FnOnce() -> Result<RequestBuilder, String> + 'a {
+        move || Ok(self.http_client()?.get(url).timeout(REQUEST_TIMEOUT))
     }
 
     /// POST builder for AniList GraphQL queries (serialized body + Content-Type).
-    pub(crate) fn post_json(&self, url: &str, body: Vec<u8>) -> RequestBuilder {
-        self.client
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .timeout(REQUEST_TIMEOUT)
+    pub(crate) fn post_json<'a>(
+        &'a self,
+        url: &'a str,
+        body: Vec<u8>,
+    ) -> impl FnOnce() -> Result<RequestBuilder, String> + 'a {
+        move || {
+            Ok(self
+                .http_client()?
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .timeout(REQUEST_TIMEOUT))
+        }
     }
 
     #[cfg(test)]
@@ -181,7 +198,7 @@ impl EnrichmentClient {
         &self,
         key: &str,
         source: Source,
-        request: RequestBuilder,
+        request: impl FnOnce() -> Result<RequestBuilder, String> + Send,
         decode: impl Fn(&[u8]) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
         self.load_compacted(key, source, request, MAX_BODY_BYTES, Ok, decode)
@@ -195,7 +212,7 @@ impl EnrichmentClient {
         &self,
         key: &str,
         source: Source,
-        request: RequestBuilder,
+        request: impl FnOnce() -> Result<RequestBuilder, String> + Send,
         max_body: usize,
         compact: impl Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + 'static,
         decode: impl Fn(&[u8]) -> Result<(T, bool), String>,
@@ -249,23 +266,22 @@ impl EnrichmentClient {
             }
             *gate = Instant::now() + gap;
         }
-        let fetched = self.fetch(request, source, max_body).await;
+        let fetched = self.fetch(request()?, source, max_body).await;
         drop(gate);
         // Compaction parses, filters, and rewrites up to `max_body` bytes of
         // JSON on one thread — blocking work, so it joins disk IO on the
         // blocking pool instead of the runtime worker.
-        let fetched = match tokio::task::spawn_blocking(move || {
-            fetched.and_then(compact).and_then(|body| {
+        let fetched = match fetched {
+            Ok(body) => tokio::task::spawn_blocking(move || {
+                let body = compact(body)?;
                 if body.len() > MAX_BODY_BYTES {
                     return Err(TOO_LARGE_ERROR.to_string());
                 }
                 Ok(Arc::<[u8]>::from(body))
             })
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => Err(format!("compaction task failed: {error}")),
+            .await
+            .unwrap_or_else(|error| Err(format!("compaction task failed: {error}"))),
+            Err(error) => Err(error),
         };
         let failed = |error: String| {
             crate::operational_log::log_warn(
@@ -325,7 +341,10 @@ impl EnrichmentClient {
             return Ok(b"null".to_vec());
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
-            self.note_cooldown(source, retry_after_until(response.headers()));
+            self.note_cooldown(
+                source,
+                cooldown_from_now(retry_after_delay(response.headers(), DEFAULT_COOLDOWN)),
+            );
             return Err(TRANSIENT_ERROR.to_string());
         }
         if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
@@ -402,70 +421,6 @@ impl EnrichmentClient {
         })
         .await;
     }
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
-/// Cooldown deadline arithmetic is checked and clamped: a hostile
-/// `Retry-After: u64::MAX` can never panic the deadline.
-const MAX_COOLDOWN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-fn cooldown_from_now(delay: Duration) -> Instant {
-    Instant::now()
-        .checked_add(delay.min(MAX_COOLDOWN))
-        .unwrap_or_else(|| Instant::now() + MAX_COOLDOWN)
-}
-
-/// 429 cooldown: max(Retry-After, default) - numeric seconds or IMF-fixdate.
-fn retry_after_until(headers: &reqwest::header::HeaderMap) -> Instant {
-    let supplied = headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let value = value.trim();
-            if let Ok(secs) = value.parse::<u64>() {
-                return Some(secs);
-            }
-            parse_imf_fixdate(value).map(|epoch| epoch.saturating_sub(unix_now_secs()))
-        });
-    cooldown_from_now(Duration::from_secs(
-        supplied.unwrap_or(0).max(DEFAULT_COOLDOWN.as_secs()),
-    ))
-}
-
-/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) - epoch seconds; reuses the
-/// validated Gregorian ordinal, relative to 1970-01-01.
-fn parse_imf_fixdate(value: &str) -> Option<u64> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (_, date) = value.split_once(", ")?;
-    let mut parts = date.split(' ');
-    let day = parts.next()?;
-    let month_name = parts.next()?;
-    let month = MONTHS.iter().position(|name| *name == month_name)? + 1;
-    let year = parts.next()?;
-    let mut clock = parts.next()?.split(':');
-    let hour: u32 = clock.next()?.parse().ok()?;
-    let minute: u32 = clock.next()?.parse().ok()?;
-    let second: u32 = clock.next()?.parse().ok()?;
-    // Exactly three clock components and exactly one GMT token - no extras.
-    if clock.next().is_some() || parts.next() != Some("GMT") || parts.next().is_some() {
-        return None;
-    }
-    if hour >= 24 || minute >= 60 || second >= 60 {
-        return None;
-    }
-    let date = format!("{year}-{month:02}-{day}");
-    let ordinal = crate::commands::calendar_commands::date_ordinal(&date)?;
-    let epoch = crate::commands::calendar_commands::date_ordinal("1970-01-01")?;
-    let days = ordinal.checked_sub(epoch)?;
-    Some(days as u64 * 86_400 + hour as u64 * 3_600 + minute as u64 * 60 + second as u64)
 }
 
 fn read_disk_envelope(path: &Path, key: &str) -> Option<(Arc<[u8]>, SystemTime)> {

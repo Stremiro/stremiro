@@ -5,7 +5,9 @@ import { WatchStatusIcon } from '@/components/watch-status-icon';
 import {
   getOwnWatchStatus,
   reconcileCollectionQueries,
+  removeCachedContinueWatchingTitle,
   removeCachedProfileLibraryItems,
+  restoreCachedContinueWatchingTitle,
   setCachedLibraryMembership,
   setCachedWatchStatus,
   useIsItemInLibrary,
@@ -19,7 +21,6 @@ import {
   type WatchStatus,
 } from '@/lib/api';
 import { notifyAction } from '@/lib/notify';
-import { restoreQueryArrayEntry } from '@/lib/optimistic-query';
 import {
   LIBRARY_QUERY_KEY,
   PROFILE_LIBRARY_QUERY_KEY,
@@ -32,6 +33,7 @@ interface WatchStatusMutationContext {
   previousStatus?: WatchStatus;
   addedToLibrary?: boolean;
   wasInLibrary?: boolean;
+  continueWatching?: Awaited<ReturnType<typeof removeCachedContinueWatchingTitle>>;
 }
 
 // Watch-status read + optimistic setter for the details hero chip group.
@@ -67,23 +69,29 @@ export function useDetailsWatchStatus(
         queryClient.cancelQueries({ queryKey: WATCH_STATUSES_QUERY_KEY }),
         queryClient.cancelQueries({ queryKey: LIBRARY_QUERY_KEY }),
       ]);
-      const previousLibrary = queryClient.getQueryData<MediaItem[]>(LIBRARY_QUERY_KEY);
-      const wasInLibrary = previousLibrary?.some((entry) => entry.id === itemId);
+      const wasInLibrary = queryClient
+        .getQueryData<ReadonlySet<string>>(LIBRARY_QUERY_KEY)
+        ?.has(itemId);
       const previousStatus = getOwnWatchStatus(
         queryClient.getQueryData<Record<string, WatchStatus>>(WATCH_STATUSES_QUERY_KEY),
         itemId,
       );
       setCachedWatchStatus(queryClient, itemId, status);
+      const continueWatching =
+        item?.type && (status === 'watched' || status === 'dropped')
+          ? await removeCachedContinueWatchingTitle(queryClient, itemId, item.type)
+          : undefined;
 
-      const addedToLibrary = status !== null && !!previousLibrary && !wasInLibrary;
-      if (addedToLibrary) setCachedLibraryMembership(queryClient, item, true);
-      return { itemId, previousStatus, addedToLibrary, wasInLibrary };
+      const addedToLibrary = status !== null && wasInLibrary === false;
+      if (addedToLibrary) setCachedLibraryMembership(queryClient, itemId, true);
+      return { itemId, previousStatus, addedToLibrary, wasInLibrary, continueWatching };
     },
     onError: (error, _status, context) => {
       if (context?.itemId !== undefined) {
         setCachedWatchStatus(queryClient, context.itemId, context.previousStatus ?? null);
+        restoreCachedContinueWatchingTitle(queryClient, context.continueWatching);
         if (context.addedToLibrary) {
-          restoreQueryArrayEntry(queryClient, LIBRARY_QUERY_KEY, context.itemId, null);
+          setCachedLibraryMembership(queryClient, context.itemId, false);
         }
       }
       notifyAction('Failed to update status', {
@@ -101,7 +109,8 @@ export function useDetailsWatchStatus(
       if (!libraryItem && context.itemId) {
         removeCachedProfileLibraryItems(queryClient, new Set([context.itemId]));
       }
-      if (item) setCachedLibraryMembership(queryClient, libraryItem ?? item, libraryItem !== null);
+      if (item)
+        setCachedLibraryMembership(queryClient, libraryItem?.id ?? item.id, libraryItem !== null);
       if (status === null) {
         notifyAction(
           !libraryItem && context.wasInLibrary ? 'Removed from Library' : 'Status cleared',

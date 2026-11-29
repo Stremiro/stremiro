@@ -65,6 +65,31 @@ pub(crate) struct ContinueWatchingDismissal {
     pub media_type: String,
     pub media_id: String,
     pub dismissed_through: i64,
+    #[serde(skip)]
+    pub source: DismissalSource,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum DismissalSource {
+    #[default]
+    Manual,
+    WatchStatus,
+}
+
+impl DismissalSource {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Manual => "continue_watching_dismissals",
+            Self::WatchStatus => "watch_status_dismissals",
+        }
+    }
+
+    fn capacity(self) -> i64 {
+        match self {
+            Self::Manual => MAX_CONTINUE_WATCHING_DISMISSALS,
+            Self::WatchStatus => MAX_RESUME_TOTAL_ENTRIES,
+        }
+    }
 }
 
 impl ResumeStore {
@@ -338,14 +363,16 @@ impl ResumeStore {
 
     pub(crate) fn load_continue_watching_dismissals(
         &mut self,
+        source: DismissalSource,
     ) -> Result<Vec<ContinueWatchingDismissal>, String> {
         self.connection
-            .prepare(
-                "SELECT media_type, media_id, dismissed_through FROM continue_watching_dismissals
+            .prepare(&format!(
+                "SELECT media_type, media_id, dismissed_through FROM {}
                  WHERE typeof(media_type) = 'text' AND typeof(media_id) = 'text'
                    AND typeof(dismissed_through) = 'integer'
                  ORDER BY media_type, media_id",
-            )
+                source.table(),
+            ))
             .and_then(|mut statement| {
                 statement
                     .query_map([], |row| {
@@ -353,6 +380,7 @@ impl ResumeStore {
                             media_type: row.get(0)?,
                             media_id: row.get(1)?,
                             dismissed_through: row.get(2)?,
+                            source,
                         })
                     })?
                     .collect()
@@ -363,7 +391,10 @@ impl ResumeStore {
     /// `load_entries` minus titles dismissed from Continue Watching.
     pub(crate) fn load_continue_watching_entries(
         &mut self,
+        terminal_status_ids: &[&str],
     ) -> Result<Vec<(String, WatchProgress)>, String> {
+        let terminal_status_ids = serde_json::to_string(terminal_status_ids)
+            .map_err(|error| format!("Failed to encode terminal watch statuses: {error}"))?;
         query_progress_rows(
             &self.connection,
             &format!(
@@ -372,12 +403,64 @@ impl ResumeStore {
                     WHERE d.media_type = watch_progress.media_type
                       AND d.media_id = watch_progress.media_id
                       AND ({EFFECTIVE_DISMISSAL})
+                    UNION ALL
+                    SELECT 1 FROM watch_status_dismissals AS d
+                    WHERE d.media_type = watch_progress.media_type
+                      AND d.media_id = watch_progress.media_id
+                      AND d.media_id IN (SELECT value FROM json_each(?1))
+                      AND ({EFFECTIVE_DISMISSAL})
                  )
                  ORDER BY last_watched DESC, history_key DESC"
             ),
-            [],
+            params![terminal_status_ids],
             "",
         )
+    }
+
+    pub(crate) fn set_watch_status_dismissals(
+        &mut self,
+        targets: &[(String, String)],
+        dismissed: bool,
+    ) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let targets = serde_json::to_string(targets).map_err(|error| error.to_string())?;
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        if dismissed {
+            transaction
+                .execute(
+                    "INSERT INTO watch_status_dismissals (media_type, media_id, dismissed_through)
+                     SELECT w.media_type, w.media_id, MAX(w.last_watched)
+                     FROM json_each(?1) AS target JOIN watch_progress AS w
+                       ON w.media_type = target.value ->> 0 AND w.media_id = target.value ->> 1
+                     WHERE typeof(w.last_watched) = 'integer'
+                     GROUP BY w.media_type, w.media_id
+                     ON CONFLICT(media_type, media_id)
+                     DO UPDATE SET dismissed_through = excluded.dismissed_through",
+                    params![targets],
+                )
+                .and_then(|_| {
+                    transaction.execute(
+                        &format!("DELETE FROM watch_status_dismissals AS d WHERE NOT ({EFFECTIVE_DISMISSAL})"),
+                        [],
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+        } else {
+            transaction
+                .execute(
+                    "DELETE FROM watch_status_dismissals WHERE (media_type, media_id) IN (
+                         SELECT value ->> 0, value ->> 1 FROM json_each(?1)
+                     )",
+                    params![targets],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     /// Hides a title from Continue Watching and Up Next until it gains a row newer
@@ -770,17 +853,20 @@ impl ResumeStore {
             // progress must remain visible. Existing local markers always win.
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO continue_watching_dismissals
+                    &format!(
+                        "INSERT OR IGNORE INTO {table}
                      (media_type, media_id, dismissed_through)
                      SELECT ?1, ?2, ?3
                      WHERE EXISTS(SELECT 1 FROM watch_progress
                          WHERE media_type = ?1 AND media_id = ?2)
-                       AND (SELECT COUNT(*) FROM continue_watching_dismissals) < ?4",
+                       AND (SELECT COUNT(*) FROM {table}) < ?4",
+                        table = dismissal.source.table()
+                    ),
                     params![
                         dismissal.media_type,
                         dismissal.media_id,
                         dismissal.dismissed_through,
-                        MAX_CONTINUE_WATCHING_DISMISSALS
+                        dismissal.source.capacity(),
                     ],
                 )
                 .map_err(|error| {
@@ -843,7 +929,8 @@ impl ResumeStore {
         transaction
             .execute_batch(
                 "DELETE FROM watch_progress;
-                 DELETE FROM continue_watching_dismissals;",
+                 DELETE FROM continue_watching_dismissals;
+                 DELETE FROM watch_status_dismissals;",
             )
             .map_err(|error| format!("Failed to clear playback resume database: {}", error))?;
         transaction
@@ -856,6 +943,12 @@ impl ResumeStore {
 /// `dismissed_through` is the title's newest `last_watched` when dismissed.
 const CONTINUE_WATCHING_DISMISSALS_SQL: &str = "
     CREATE TABLE IF NOT EXISTS continue_watching_dismissals (
+        media_type TEXT NOT NULL,
+        media_id TEXT NOT NULL,
+        dismissed_through INTEGER NOT NULL,
+        PRIMARY KEY (media_type, media_id)
+    );
+    CREATE TABLE IF NOT EXISTS watch_status_dismissals (
         media_type TEXT NOT NULL,
         media_id TEXT NOT NULL,
         dismissed_through INTEGER NOT NULL,
@@ -963,17 +1056,33 @@ fn query_progress_rows(
         .map_err(|error| format!("Failed to query playback resume{op} rows: {}", error))?;
 
     let mut entries = Vec::new();
+    let mut dropped_rows = 0usize;
+    let mut first_decode_error = None;
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("Failed to query playback resume{op} rows: {}", error))?
     {
         match read_watch_progress_row(row) {
             Ok(entry) => entries.push(entry),
-            Err(_error) => {
-                #[cfg(debug_assertions)]
-                eprintln!("[resume_store] dropping undecodable row: {_error}");
+            Err(error) => {
+                dropped_rows += 1;
+                if first_decode_error.is_none() {
+                    first_decode_error = Some(error.to_string());
+                }
             }
         }
+    }
+    if dropped_rows > 0 {
+        crate::operational_log::log_warn(
+            "resume-store",
+            "decode-row",
+            "dropped",
+            &[
+                crate::operational_log::field("op", op),
+                crate::operational_log::field("count", dropped_rows),
+                crate::operational_log::field("error", first_decode_error.unwrap_or_default()),
+            ],
+        );
     }
     Ok(entries)
 }

@@ -5,34 +5,22 @@ use super::{
     media_normalization::{normalize_media_details, with_requested_media_id},
     normalize_media_id, normalize_stream_media_type,
     playback_state::{PlaybackEpisodeMappingSnapshot, PlaybackStateService},
-    streaming_helpers::{build_stream_query_ids, push_bounded_error},
+    streaming_helpers::build_stream_query_ids,
     watch_history_commands::{
         build_title_watch_progress_with_priorities, load_entries_with_source_health,
         TitleWatchProgress,
     },
     JS_WHITESPACE,
 };
-use crate::operational_log::{field, log_warn};
 use crate::providers::{
     addon_resource::{meta_for_shape, AddonResourceClient},
-    push_unique, Episode, MediaDetails,
+    Episode, MediaDetails,
 };
-use futures_util::stream::{self, StreamExt};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 use tauri::{command, AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
-
-const MEDIA_SCHEDULE_FETCH_CONCURRENCY_LIMIT: usize = 6;
-// Per-burst bound on schedule fetches — every item fans out to a full meta fetch.
-// Requests past the bound are served by sequential bursts; nothing is dropped.
-const MEDIA_SCHEDULE_MAX_ITEMS: usize = 200;
-// Overall batch deadline — uncapped, stalled hosts serialize into minutes.
-// On expiry the collected results return instead of failing the page.
-const MEDIA_SCHEDULE_FETCH_DEADLINE: Duration = Duration::from_secs(90);
 
 const EPISODE_SEARCH_MAX_EPISODES: usize = 2_000;
 const EPISODE_SEARCH_MAX_CHARS: usize = 4_096;
@@ -125,84 +113,6 @@ pub fn search_episodes(
         return Err("Episode search query is too long.".to_string());
     }
     Ok(episode_search_indices(&query, &episodes))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MediaScheduleEpisode {
-    pub id: String,
-    pub title: Option<String>,
-    pub season: u32,
-    pub episode: u32,
-    /// None for undated or invalid dates: the calendar skips them, but Up
-    /// Next must still see the episode so it never skips past it.
-    pub release_date: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MediaSchedule {
-    pub id: String,
-    pub type_: String,
-    pub title: String,
-    pub poster: Option<String>,
-    pub release_date: Option<String>,
-    pub episodes: Vec<MediaScheduleEpisode>,
-}
-
-#[derive(Debug)]
-pub(crate) struct MediaScheduleRequest {
-    pub media_type: String,
-    pub id: String,
-}
-
-pub(crate) fn build_media_schedule(
-    details: &MediaDetails,
-    requested_id: &str,
-    include_episodes: bool,
-) -> MediaSchedule {
-    let mut episodes = details
-        .episodes
-        .as_deref()
-        .filter(|_| include_episodes)
-        .into_iter()
-        .flatten()
-        .map(|episode| MediaScheduleEpisode {
-            release_date: episode.release_date.clone(),
-            id: episode.id.clone(),
-            title: episode.title.clone(),
-            season: episode.season,
-            episode: episode.episode,
-        })
-        .collect::<Vec<_>>();
-
-    // Dated episodes first so duplicate ids resolve to a dated claimant.
-    episodes.sort_by(|left, right| {
-        (left.release_date.is_none(), &left.release_date)
-            .cmp(&(right.release_date.is_none(), &right.release_date))
-            .then_with(|| left.season.cmp(&right.season))
-            .then_with(|| left.episode.cmp(&right.episode))
-            .then_with(|| left.id.cmp(&right.id))
-    });
-
-    MediaSchedule {
-        id: requested_id.to_string(),
-        type_: details.type_.clone(),
-        title: details.title.clone(),
-        poster: details.poster.clone(),
-        release_date: details.release_date.clone(),
-        episodes,
-    }
-}
-
-async fn fetch_media_schedule_inner(
-    app: &AppHandle,
-    client: &AddonResourceClient,
-    media_type: &str,
-    id: &str,
-) -> Result<MediaSchedule, String> {
-    let include_episodes = matches!(media_type, "series" | "anime");
-
-    let details = fetch_media_details_shared_inner(app, client, media_type, id).await?;
-    Ok(build_media_schedule(&details, id, include_episodes))
 }
 
 fn enrich_episode_targets(
@@ -467,191 +377,6 @@ fn subtitle_lookup_ids(
         build_stream_query_ids(&media_type, &id, season, episode, absolute_episode)
     };
     Ok((media_type, query_ids))
-}
-
-fn append_media_schedule_echoes(
-    schedules: &mut Vec<MediaSchedule>,
-    mut schedule: MediaSchedule,
-    mut request_types: Vec<String>,
-) {
-    if let Some(last_type) = request_types.pop() {
-        for request_type in request_types {
-            let mut echo = schedule.clone();
-            echo.type_ = request_type;
-            schedules.push(echo);
-        }
-        schedule.type_ = last_type;
-        schedules.push(schedule);
-    }
-}
-
-pub(crate) async fn fetch_media_schedules(
-    app: &AppHandle,
-    client: &AddonResourceClient,
-    items: Vec<MediaScheduleRequest>,
-    on_progress: impl FnMut(Vec<MediaSchedule>),
-) -> Result<Vec<MediaSchedule>, String> {
-    fetch_media_schedules_inner(app, client, items, None, Some(on_progress)).await
-}
-
-pub(crate) async fn fetch_media_schedules_with_response_timeout(
-    app: &AppHandle,
-    client: &AddonResourceClient,
-    items: Vec<MediaScheduleRequest>,
-    response_timeout: Option<Duration>,
-) -> Result<Vec<MediaSchedule>, String> {
-    fetch_media_schedules_inner(
-        app,
-        client,
-        items,
-        response_timeout,
-        None::<fn(Vec<MediaSchedule>)>,
-    )
-    .await
-}
-
-async fn fetch_media_schedules_inner(
-    app: &AppHandle,
-    client: &AddonResourceClient,
-    items: Vec<MediaScheduleRequest>,
-    response_timeout: Option<Duration>,
-    mut on_progress: Option<impl FnMut(Vec<MediaSchedule>)>,
-) -> Result<Vec<MediaSchedule>, String> {
-    // Dedupe fetches on the canonical key, but remember every caller's raw type —
-    // the frontend indexes by its own request pair and a `series`+kitsu request
-    // normalizes to `anime`, so one fetch must echo a schedule per raw requester.
-    let mut fetch_index_by_key: HashMap<String, usize> = HashMap::new();
-    let mut normalized_requests: Vec<(Vec<String>, String, String)> =
-        Vec::with_capacity(items.len());
-
-    for item in items {
-        // A single malformed id in the library/history batch must not blank the
-        // whole schedule view — drop the row and keep the rest.
-        let Some(id) = normalize_media_id(&item.id) else {
-            continue;
-        };
-        let Some(media_type) = normalize_stream_media_type(&item.media_type, Some(&id)) else {
-            continue;
-        };
-        let request_key = format!("{media_type}:{id}");
-        let request_type = item.media_type.trim().to_string();
-
-        if let Some(&index) = fetch_index_by_key.get(&request_key) {
-            // One echo per distinct raw spelling — identical repeats of the
-            // same request pair would only clone+push a duplicate row.
-            push_unique(&mut normalized_requests[index].0, &request_type);
-            continue;
-        }
-
-        fetch_index_by_key.insert(request_key, normalized_requests.len());
-        normalized_requests.push((vec![request_type], media_type, id));
-    }
-
-    if normalized_requests.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut schedules = Vec::new();
-    let mut has_progress = false;
-    let mut errors = Vec::new();
-    let deadline_at =
-        tokio::time::Instant::now() + response_timeout.unwrap_or(MEDIA_SCHEDULE_FETCH_DEADLINE);
-    let deadline = tokio::time::sleep_until(deadline_at);
-    tokio::pin!(deadline);
-
-    // Sequential bursts keep instantaneous fan-out bounded — constants above own the rationale.
-    for chunk in normalized_requests.chunks_mut(MEDIA_SCHEDULE_MAX_ITEMS) {
-        if tokio::time::Instant::now() >= deadline_at {
-            break;
-        }
-        let mut pending = stream::iter(chunk.iter_mut().map(std::mem::take).enumerate().map(
-            |(index, (request_types, media_type, id))| async move {
-                let outcome = if response_timeout.is_some() {
-                    // Dropping the join handle at the response cutoff keeps only started
-                    // fetches alive to warm the generation-checked metadata cache.
-                    let app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let client = app.state::<AddonResourceClient>();
-                        tokio::time::timeout(
-                            MEDIA_SCHEDULE_FETCH_DEADLINE,
-                            fetch_media_schedule_inner(&app, client.inner(), &media_type, &id),
-                        )
-                        .await
-                        .unwrap_or_else(|_| Err("Schedule metadata request timed out.".to_string()))
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        log_warn(
-                            "media-schedule",
-                            "fetch_media_schedules",
-                            "task-failed",
-                            &[field("error", error)],
-                        );
-                        Err("Schedule metadata task failed.".to_string())
-                    })
-                } else {
-                    fetch_media_schedule_inner(app, client, &media_type, &id).await
-                };
-
-                (index, request_types, outcome)
-            },
-        ))
-        .buffer_unordered(MEDIA_SCHEDULE_FETCH_CONCURRENCY_LIMIT)
-        .ready_chunks(MEDIA_SCHEDULE_FETCH_CONCURRENCY_LIMIT);
-
-        let mut outcomes = Vec::new();
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut deadline => {
-                    push_bounded_error(
-                        &mut errors,
-                        "Schedule metadata requests timed out. Please try again.",
-                    );
-                    break;
-                },
-                next = pending.next() => {
-                    let Some(batch) = next else { break };
-                    if let Some(on_progress) = on_progress.as_mut() {
-                        let mut completed = Vec::new();
-                        for (_, request_types, outcome) in batch {
-                            match outcome {
-                                Ok(schedule) => {
-                                    append_media_schedule_echoes(&mut completed, schedule, request_types);
-                                }
-                                Err(error) => push_bounded_error(&mut errors, error),
-                            }
-                        }
-                        if !completed.is_empty() {
-                            has_progress = true;
-                            on_progress(completed);
-                        }
-                    } else {
-                        outcomes.extend(batch);
-                    }
-                }
-            }
-        }
-        outcomes.sort_by_key(|(index, _, _)| *index);
-
-        for (_, request_types, outcome) in outcomes {
-            match outcome {
-                Ok(schedule) => {
-                    // Echo each caller's raw type, not the normalized fetch type.
-                    append_media_schedule_echoes(&mut schedules, schedule, request_types);
-                }
-                Err(error) => {
-                    push_bounded_error(&mut errors, error);
-                }
-            }
-        }
-    }
-
-    if !has_progress && schedules.is_empty() && !errors.is_empty() {
-        return Err(errors.join(" | "));
-    }
-
-    Ok(schedules)
 }
 
 pub(crate) async fn resolve_episode_stream_mapping_inner(

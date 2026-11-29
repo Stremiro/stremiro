@@ -73,20 +73,27 @@ const { MemoryRouter, Route, Routes } = router;
 const { Search } = await import('../src/pages/search');
 const { Details } = await import('../src/pages/details');
 const { Calendar } = await import('../src/pages/calendar');
-const { Home, homeTrendingQueryOptions } = await import('../src/pages/home');
+const { homeTrendingQueryOptions } = await import('../src/lib/search-catalog');
+const { Home } = await import('../src/pages/home');
 const { api, DEFAULT_APP_UI_PREFERENCES } = await import('../src/lib/api');
+const { withIpcProgress } = await import('../src/lib/api-core');
 const { queryClient } = await import('../src/lib/query-client');
 const {
+  ADDON_CONFIGS_QUERY_KEY,
   APP_UI_PREFERENCES_QUERY_KEY,
   CALENDAR_EVENTS_STALE_TIME_MS,
   CALENDAR_PARTIAL_STALE_TIME_MS,
   DEFAULT_PLAYER_KEYBINDINGS_QUERY_KEY,
   DETAILS_QUERY_KEY,
+  LIBRARY_QUERY_KEY,
+  LISTS_QUERY_KEY,
   RECENT_WATCH_SEED_QUERY_KEY,
   addonSubtitlesQueryKey,
   calendarEventsQueryKey,
   detailsCardQueryKey,
+  effectivePlaybackLanguagePreferencesQueryKey,
   invalidateDiscoveryQueries,
+  invalidateStoredDataQueries,
   listSummariesQueryKey,
   profileLibraryQueryKey,
   resumeRailQueryKey,
@@ -96,7 +103,7 @@ const {
   STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
   titleWatchProgressQueryKey,
 } = await import('../src/lib/query-invalidation');
-const { pendingDetailsPrefetch, prefetchDetailsRouteData } =
+const { pendingDetailsPrefetch, prefetchDetailsOnOpen, prefetchDetailsRouteData } =
   await import('../src/lib/details-prefetch');
 const { applyResolvedStreamToSession, playerStreamRankingOptions } =
   await import('../src/lib/resolve-player-stream');
@@ -113,8 +120,13 @@ const detailsSelector = await import('../src/hooks/use-details-stream-selector')
 const detailsPane = await import('../src/hooks/use-details-episode-pane');
 const { useWindowRelease } = await import('../src/hooks/use-window-release');
 const { usePlayerKeymap, useRecentSearches } = await import('../src/hooks/use-app-ui-preferences');
-const { useBulkAddToList, useMarkSeasonWatched, useMediaCollectionActions } =
-  await import('../src/hooks/use-media-library');
+const {
+  reconcileCollectionQueries,
+  useBulkAddToList,
+  useMarkSeasonWatched,
+  useMediaCollectionActions,
+} = await import('../src/hooks/use-media-library');
+const { useDetailsWatchStatus } = await import('../src/hooks/use-details-watch-status');
 const { flushPendingAppWrites } = await import('../src/lib/pending-app-writes');
 const playerMpv = await import('../src/lib/player-mpv');
 const tauriCore = await import('@tauri-apps/api/core');
@@ -134,6 +146,7 @@ const { usePlayerResumeController } = await import('../src/hooks/use-player-resu
 const { useMpvSetScheduler } = await import('../src/hooks/use-mpv-set-scheduler');
 const { useSubtitleAdjustments } = await import('../src/hooks/use-subtitle-adjustments');
 const { PlayerUpNextCard } = await import('../src/components/player-state-overlays');
+const { isActiveResumeRow } = await import('../src/components/resume-section');
 const { useTitleSearch } = await import('../src/hooks/use-item-search');
 const { useSearchPageState } = await import('../src/hooks/use-search-page-state');
 const { searchCatalogQueryOptions } = await import('../src/lib/search-catalog');
@@ -497,6 +510,96 @@ function BrowseHotkeysFixture() {
   useBrowseHotkeys();
   return null;
 }
+
+test('App anchors prefetch and navigate once while preserving modified clicks', () => {
+  const restoreWindow = stubGlobal('window', {
+    history: { state: { idx: 0 } },
+    location: { pathname: '/' },
+  });
+  const navigate = mock(() => undefined);
+  const prefetch = mock(() => undefined);
+  const preventDefault = mock(() => {});
+  appNavigation.bindAppNavigate(navigate as never);
+  const click = (detail: number, ctrlKey = false) =>
+    ({
+      altKey: false,
+      button: 0,
+      ctrlKey,
+      defaultPrevented: false,
+      detail,
+      metaKey: false,
+      preventDefault,
+      shiftKey: false,
+    }) as never;
+  try {
+    const open = (detail: number, ctrlKey = false) =>
+      appNavigation.navigateOnAnchorClick(click(detail, ctrlKey), '/details/movie/a', {}, prefetch);
+    expect(open(1, true)).toBe(false);
+    expect(prefetch).not.toHaveBeenCalled();
+    expect(open(1)).toBe(true);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(open(2)).toBe(true);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+  } finally {
+    appNavigation.bindAppNavigate(null);
+    restoreWindow();
+  }
+});
+
+test('Opening Details starts the full metadata read before navigation and shares it with the route', async () => {
+  const client = createClient();
+  const options = api.detailsQueryOptions('series', 'tt1');
+  const details = { id: 'tt1', type: 'series', title: 'Full title', episodes: [] };
+  const response = Promise.withResolvers<typeof details>();
+  const restoreWindow = stubGlobal('window', {
+    history: { state: { idx: 0 } },
+    location: { pathname: '/' },
+  });
+  spyOn(appUpdater, 'isTauriDesktopRuntime').mockReturnValue(true);
+  const invoke = spyOn(tauriCore, 'invoke').mockImplementation(() => response.promise);
+  const navigate = mock(() => {
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(options.queryKey)?.fetchStatus).toBe('fetching');
+  });
+  appNavigation.bindAppNavigate(navigate as never);
+  const prefetch = () => prefetchDetailsOnOpen(client, { mediaType: 'series', mediaId: 'tt1' });
+  const open = (detail: number, ctrlKey = false) =>
+    appNavigation.navigateToDetailsMorph(
+      { button: 0, detail, ctrlKey, preventDefault() {} } as never,
+      '/details/series/tt1',
+      {},
+      null,
+      prefetch,
+    );
+  try {
+    expect(open(1, true)).toBe(false);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(open(1)).toBe(true);
+    expect(open(2)).toBe(true);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith(
+      'get_media_details',
+      { mediaType: 'series', id: 'tt1', includeEpisodes: true },
+      undefined,
+    );
+
+    const observer = new QueryObserver(client, options);
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      response.resolve(details);
+      expect(await client.fetchQuery(options)).toEqual(details);
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    response.resolve(details);
+    appNavigation.bindAppNavigate(null);
+    restoreWindow();
+  }
+});
 
 test('Browse hotkeys map Alt sections/history and yield to owned contexts', async () => {
   class ElementStub {
@@ -1411,8 +1514,8 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
   });
   const loadAck = Promise.withResolvers<void>();
   const recover = mock(async () => false);
-  const command = spyOn(playerMpv, 'mpvCommand').mockImplementation(async (name) => {
-    if (name === 'loadfile' && startup) {
+  const command = spyOn(playerMpv, 'mpvCommand').mockImplementation(async ({ kind }) => {
+    if (kind === 'load' && startup) {
       expect(recover).not.toHaveBeenCalled();
       emit?.({ event: 'start-file', playlist_entry_id: 1 });
       emit?.({ event: 'property-change', name: 'idle-active', data: false });
@@ -1560,7 +1663,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       expect(unlisten).toHaveBeenCalledTimes(1);
       property('duration', 240);
       expect(durationRef.current).toBe(0);
-      expect(command).not.toHaveBeenCalledWith('loadfile', ['https://example.com/seek', 'replace']);
+      expect(command).not.toHaveBeenCalled();
       return;
     }
     expect(mpvInitializedRef.current).toBe(true);
@@ -1597,7 +1700,11 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       return;
     }
     if (startup) {
-      expect(command).toHaveBeenCalledWith('loadfile', ['https://example.com/seek', 'replace']);
+      expect(command).toHaveBeenCalledWith({
+        kind: 'load',
+        url: 'https://example.com/seek',
+        headers: undefined,
+      });
       if (mode === 'failed-load') {
         expect(recover).toHaveBeenCalledTimes(1);
         expect(setStreamError).toHaveBeenCalledWith('Stream failed to load. Try another stream.');
@@ -1691,6 +1798,45 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
   }
 });
 
+test.each([false, true])(
+  'Terminal statuses update Continue Watching optimistically (success=%s)',
+  async (success) => {
+    const client = createClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const item: MediaItem = { id: 'status-cw', type: 'series', title: 'Resume me' };
+    const railKey = resumeRailQueryKey('2024-01-01');
+    const railEntry = {
+      row: {
+        id: item.id,
+        type_: 'series',
+        season: 1,
+        episode: 1,
+        position: 10,
+        duration: 100,
+        last_watched: 1,
+        title: item.title,
+      },
+    };
+    client.setQueryData(railKey, [railEntry]);
+    client.setQueryData(['library'], new Set(['unrelated']));
+    const request = Promise.withResolvers<MediaItem | null>();
+    const setStatus = spyOn(api, 'setWatchStatus').mockImplementation(() => request.promise);
+    const controller = captureWithClient(client, () => useDetailsWatchStatus(item, item.id));
+    const pending = controller.watchStatusMutation.mutateAsync({ item, status: 'watched' });
+    await Bun.sleep(0);
+    expect(client.getQueryData(railKey)).toEqual([]);
+    expect(client.getQueryData(['library'])).toEqual(new Set(['unrelated', item.id]));
+    if (success) request.resolve(item);
+    else request.reject(new Error('write failed'));
+    if (success) await pending;
+    else await expect(pending).rejects.toThrow('write failed');
+    expect(setStatus).toHaveBeenCalledWith(item, 'watched');
+    expect(client.getQueryData(railKey)).toEqual(success ? [] : [railEntry]);
+    expect(client.getQueryData(['library'])).toEqual(
+      new Set(success ? ['unrelated', item.id] : ['unrelated']),
+    );
+  },
+);
+
 test.each([null, 'watched'] as const)(
   'Season completion refreshes library relations and Undo restores status %s',
   async (previousStatus) => {
@@ -1714,18 +1860,31 @@ test.each([null, 'watched'] as const)(
       return null;
     });
     const notice = spyOn(toast, 'success').mockReturnValue('season-notice');
-    const keys = [
-      ['library'],
-      ['watch-statuses'],
-      ['profile-library'],
-      ['lists'],
-      ['list-summaries'],
-    ];
-    for (const key of keys) client.setQueryData(key, []);
+    const keys = [['library'], ['watch-statuses'], ['profile-library']];
+    const listKeys = [['lists'], ['list-summaries']];
+    for (const key of [...keys, ...listKeys]) client.setQueryData(key, []);
+    const railKey = resumeRailQueryKey('2024-01-01');
+    client.setQueryData(railKey, [
+      {
+        row: {
+          id: item.id,
+          type_: 'series',
+          season: 1,
+          episode: 1,
+          position: 10,
+          duration: 100,
+          last_watched: 1,
+          title: item.title,
+        },
+      },
+    ]);
     const controller = captureWithClient(client, () => useMarkSeasonWatched({ item }));
     await controller.mutateAsync({ episodes: item.episodes!, watched: true });
     expect(mark).toHaveBeenCalledWith(item, item.episodes, true);
+    expect(client.getQueryData(railKey)).toEqual([]);
     for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    // Custom lists do not derive from library membership or watch status.
+    for (const key of listKeys) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
     const action = notice.mock.calls[0]?.[1]?.action;
     if (!action || typeof action !== 'object' || !('onClick' in action))
       throw new Error('Missing season Undo');
@@ -1911,7 +2070,13 @@ function renderPage(Page: ComponentType, route: string, client = testClient()) {
   client.setQueryData(homeTrendingQueryOptions.queryKey, []);
   renderDialogPortal = true;
   try {
-    return markupWithClient(client, <Page />, route);
+    return markupWithClient(
+      client,
+      <PlayerSessionProvider>
+        <Page />
+      </PlayerSessionProvider>,
+      route,
+    );
   } finally {
     renderDialogPortal = false;
     client.clear();
@@ -1967,6 +2132,36 @@ test.each(['empty', 'resume', 'offline'] as const)(
     }
   },
 );
+
+test('Continue Watching hides only the actively playing row', () => {
+  const row = {
+    id: 'tt1',
+    type_: 'series',
+    season: 1,
+    episode: 2,
+    absolute_season: 1,
+    absolute_episode: 2,
+    position: 100,
+    duration: 1000,
+    last_watched: 1,
+    title: 'Series',
+  };
+  expect(isActiveResumeRow(row, { id: 'tt1', type: 'anime', season: '1', episode: '2' })).toBe(
+    true,
+  );
+  expect(isActiveResumeRow(row, { id: 'tt1', type: 'series', season: '1', episode: '3' })).toBe(
+    false,
+  );
+  expect(isActiveResumeRow(row, { id: 'tt2', type: 'series', season: '1', episode: '2' })).toBe(
+    false,
+  );
+  expect(
+    isActiveResumeRow(
+      { ...row, type_: 'movie', season: undefined, episode: undefined },
+      { id: 'tt1', type: 'movie' },
+    ),
+  ).toBe(true);
+});
 
 // Details renders through its route so nested player-session context resolves like the app's.
 function renderDetails(client: QueryClient, route: string) {
@@ -2113,7 +2308,7 @@ test.each([
         ),
       },
     ],
-    { initialEntries: [route] },
+    { initialEntries: [{ pathname: route, state: { from: '/calendar' } }] },
   );
   const restoreWindow = stubLocation(route);
   const originalPane = detailsPane.useDetailsEpisodePane;
@@ -2169,6 +2364,7 @@ test.each([
       runEffects(effects, []);
       await replacing;
       expect(memory.state.location.key).not.toBe(originalKey);
+      expect(memory.state.location.state?.from).toBe('/calendar');
       render();
       expect(pane.episodeSearch).toBe(expectedSearch);
       expect(pane.activeEpisodePageIndex).toBe(expectedPage);
@@ -2268,6 +2464,37 @@ test('Leaving a calendar range cancels its native request', async () => {
     stop();
     response.resolve({ trackedCount: 0, missingCount: 0, days: [], upcoming: [] });
     restore();
+  }
+});
+
+test('IPC progress skips channels in preview and ignores late desktop snapshots', async () => {
+  const progress = mock((_snapshot: number) => {});
+  const restorePreview = stubGlobal('window', {});
+  try {
+    await expect(
+      withIpcProgress(progress, async (channel) => {
+        expect(channel).toBeUndefined();
+        return 1;
+      }),
+    ).resolves.toBe(1);
+  } finally {
+    restorePreview();
+  }
+
+  const restoreDesktop = stubGlobal('window', {
+    __TAURI_INTERNALS__: { transformCallback: () => 1 },
+  });
+  try {
+    let publish: ((snapshot: number) => void) | undefined;
+    await withIpcProgress(progress, async (channel) => {
+      publish = channel?.onmessage;
+      expect(publish).toBeDefined();
+      publish?.(1);
+    });
+    publish?.(2);
+    expect(progress.mock.calls).toEqual([[1]]);
+  } finally {
+    restoreDesktop();
   }
 });
 
@@ -2372,17 +2599,15 @@ test('Discover additions keep failed titles selected for retry', async () => {
     }
     return originalState(initial === 'library' ? 'discover' : initial);
   });
-  const summary = {
-    id: 'test-list',
-    name: 'Test list',
-    icon: 'list',
-    item_count: 1,
-    contains_item: true,
-  };
-  const add = spyOn(api, 'addToList')
-    .mockResolvedValueOnce(summary)
-    .mockRejectedValueOnce({ kind: 'list_full', message: 'List is full.' })
-    .mockResolvedValue(summary);
+  const summary = { ...ADD_TITLES_PROPS.list, item_count: 1, contains_item: true };
+  const add = spyOn(api, 'addTitlesToList')
+    .mockResolvedValueOnce({
+      summary,
+      added: 1,
+      acceptedIndices: [0],
+      failure: { kind: 'list_full', message: 'List is full.' },
+    })
+    .mockResolvedValue({ summary, added: 1, acceptedIndices: [0], failure: null });
   let notified = Promise.withResolvers<void>();
   const notice = spyOn(toast, 'custom').mockImplementation(() => {
     notified.resolve();
@@ -2407,7 +2632,10 @@ test('Discover additions keep failed titles selected for retry', async () => {
   notified = Promise.withResolvers<void>();
   submit()();
   await notified.promise;
-  expect(add.mock.calls.map(([, item]) => item.id)).toEqual(['added', 'retry', 'retry']);
+  expect(add.mock.calls.map(([, submitted]) => submitted.map((item) => item.id))).toEqual([
+    ['added', 'retry'],
+    ['retry'],
+  ]);
   expect(close).toHaveBeenCalledTimes(1);
   expect(selected.size).toBe(0);
 });
@@ -2725,9 +2953,6 @@ test.each([
 test.each([false, true])(
   'Selector retries share the source request (cached=%s)',
   async (cached) => {
-    const restoreWindow = stubGlobal('window', {
-      __TAURI_INTERNALS__: { transformCallback: () => 1 },
-    });
     const client = testClient(false);
     const target = { type: 'movie' as const, id: 'selector-retry-test' };
     const key = selectorSourceKey(target);
@@ -2747,7 +2972,7 @@ test.each([false, true])(
         expect(progress).toBeUndefined();
       } else {
         expect(progress).toBeDefined();
-        progress!.onmessage(data);
+        progress!(data);
       }
       expect(client.getQueryData<StreamSelectorData>(key)?.streams).toEqual(data.streams);
       const settled = streamSelectorFixture(false);
@@ -2757,7 +2982,6 @@ test.each([false, true])(
     } finally {
       pending.resolve(data);
       fetch.mockRestore();
-      restoreWindow();
     }
   },
 );
@@ -3501,7 +3725,8 @@ test.each([false, true])(
     const client = testClient();
     const original = bulkListItem('saved');
     const refreshed = { ...bulkListItem('b'), title: 'Refreshed B' };
-    client.setQueryData(['library'], [bulkListItem('a'), bulkListItem('b')]);
+    const selectedItems = new Map(['a', 'b'].map((id) => [id, bulkListItem(id)]));
+    client.setQueryData(['library'], new Set(['a', 'b', 'c']));
     client.setQueryData(profileLibraryQueryKey({}), {
       items: [refreshed, bulkListItem('c')],
       allIds: ['a', 'b', 'c'],
@@ -3525,7 +3750,7 @@ test.each([false, true])(
     try {
       const mutation = captureWithClient(client, useBulkAddToList);
       pending = mutation
-        .mutateAsync({ listId: list.id, itemIds: ['b', 'c', 'a', 'b', 'missing'] })
+        .mutateAsync({ listId: list.id, itemIds: ['b', 'c', 'a', 'b', 'missing'], selectedItems })
         .catch((error: unknown) => {
           if (!fails) throw error;
           return undefined;
@@ -3685,6 +3910,16 @@ test('Calendar applies shorter freshness to partial schedules than complete sche
   ).toBe(CALENDAR_EVENTS_STALE_TIME_MS);
 });
 
+test('Overlapping library and list edits reconcile both caches', async () => {
+  const client = createClient();
+  const keys = [LIBRARY_QUERY_KEY, LISTS_QUERY_KEY, listSummariesQueryKey('tt1')];
+  for (const key of keys) client.setQueryData(key, []);
+  reconcileCollectionQueries(client, 'list-membership');
+  reconcileCollectionQueries(client, 'library-membership', true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(keys.map((key) => client.getQueryState(key)?.isInvalidated)).toEqual([true, true, true]);
+});
+
 test('Background manifest routing refresh invalidates details, calendar, and addon subtitles', async () => {
   const client = testClient();
   const detailsKey = [...DETAILS_QUERY_KEY, 'series', 'tt123'];
@@ -3708,4 +3943,18 @@ test('Background manifest routing refresh invalidates details, calendar, and add
   for (const key of [detailsKey, calendarKey, subtitlesKey]) {
     expect(client.getQueryState(key)?.isInvalidated).toBe(true);
   }
+});
+
+test('Addon-only restores refresh discovery and leave cached preferences usable', async () => {
+  const client = testClient();
+  const languageKey = effectivePlaybackLanguagePreferencesQueryKey('series', 'tt123');
+  client.setQueryData(ADDON_CONFIGS_QUERY_KEY, []);
+  for (const key of [DETAILS_QUERY_KEY, APP_UI_PREFERENCES_QUERY_KEY, languageKey]) {
+    client.setQueryData(key, { ready: true });
+  }
+  await invalidateStoredDataQueries(client, { settingsChanged: false, addonsChanged: true });
+  expect(client.getQueryData(ADDON_CONFIGS_QUERY_KEY)).toBeUndefined();
+  expect(client.getQueryState(DETAILS_QUERY_KEY)?.isInvalidated).toBe(true);
+  expect(client.getQueryState(APP_UI_PREFERENCES_QUERY_KEY)?.isInvalidated).toBe(false);
+  expect(client.getQueryState(languageKey)?.isInvalidated).toBe(false);
 });

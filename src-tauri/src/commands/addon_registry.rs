@@ -1,3 +1,4 @@
+use super::addon_settings::schedule_capability_classification;
 use super::config_store::{
     addon_configs_generation, is_default_cinemeta_url, load_addon_configs, AddonConfig,
 };
@@ -13,9 +14,8 @@ use crate::providers::{lock_or_recover, MediaDetails, MediaItem};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::AppHandle;
 
 const ADDON_RESOURCE_CONCURRENCY: usize = 4;
@@ -34,11 +34,6 @@ const META_HEDGE_DELAY: Duration = Duration::from_millis(400);
 const META_FALLBACK_GRACE: Duration = Duration::from_millis(2_500);
 pub(super) const CATALOG_STRAGGLER_GRACE: Duration = Duration::from_millis(1_500);
 const SUBTITLE_STRAGGLER_GRACE: Duration = Duration::from_secs(10);
-/// Failed install-time manifest fetches leave an addon unclassified; the
-/// background retry is throttled so a permanently down addon costs one
-/// bounded manifest request per cooldown window, not one per resource call.
-const CLASSIFY_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
-
 /// Parsed enabled-registry memo, tagged with the addon-config generation.
 /// `save_addon_configs_to_store` bumps the generation on every write, so a
 /// memo entry tagged with a superseded generation is never served.
@@ -59,13 +54,8 @@ pub enum AddonResourceErrorKind {
     Failed,
 }
 
-/// Command error for addon-resource reads; `no_capable_addon` points the UI
-/// at Settings → Addons instead of a network retry.
-#[derive(Debug, Serialize)]
-pub struct AddonResourceError {
-    pub kind: AddonResourceErrorKind,
-    pub message: String,
-}
+/// A capability gap directs the UI to Settings instead of offering a retry.
+pub type AddonResourceError = super::CommandError<AddonResourceErrorKind>;
 
 impl From<String> for AddonResourceError {
     fn from(message: String) -> Self {
@@ -74,69 +64,8 @@ impl From<String> for AddonResourceError {
         } else {
             AddonResourceErrorKind::Failed
         };
-        Self { kind, message }
+        Self::new(kind, message)
     }
-}
-
-static CLASSIFY_RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
-static CLASSIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-struct CapabilityClassificationGuard<'a>(&'a AtomicBool);
-
-impl<'a> CapabilityClassificationGuard<'a> {
-    fn try_acquire(in_flight: &'a AtomicBool) -> Option<Self> {
-        if in_flight.swap(true, Ordering::SeqCst) {
-            None
-        } else {
-            Some(Self(in_flight))
-        }
-    }
-}
-
-impl Drop for CapabilityClassificationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-pub(crate) fn schedule_capability_classification(
-    app: &AppHandle,
-    on_error: impl FnOnce(String) + Send + 'static,
-) {
-    let Some(guard) = CapabilityClassificationGuard::try_acquire(&CLASSIFY_IN_FLIGHT) else {
-        return;
-    };
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // Captured before spawning so cancellation before the first poll also releases it.
-        let _guard = guard;
-        if let Err(error) = super::config_commands::classify_installed_addon_capabilities(app).await
-        {
-            on_error(error);
-        }
-    });
-}
-
-/// Self-heal for addons whose manifest fetch failed at install time: an
-/// unclassified (`capabilities: None`) addon is queried for every resource
-/// under fail-open routing, so a subtitles-only addon would eat stream
-/// requests (404 noise, false "offline" marks) until the next save/restart.
-/// Every resource path funnels through `load_enabled_addons_snapshot`, so
-/// one throttled spawn here reclassifies in the background and the next
-/// request picks up the capability snapshot.
-fn maybe_schedule_capability_classification(app: &AppHandle, addons: &[AddonConfig]) {
-    if !addons.iter().any(AddonConfig::needs_classification) {
-        return;
-    }
-
-    {
-        let mut retry_at = lock_or_recover(&CLASSIFY_RETRY_AT);
-        if retry_at.is_some_and(|instant| instant.elapsed() < CLASSIFY_RETRY_COOLDOWN) {
-            return;
-        }
-        *retry_at = Some(Instant::now());
-    }
-    schedule_capability_classification(app, |_| {});
 }
 
 fn cached_enabled_addons(generation: u64) -> Option<Arc<Vec<AddonConfig>>> {
@@ -180,14 +109,17 @@ fn load_enabled_addons(app: &AppHandle) -> Result<Arc<Vec<AddonConfig>>, String>
 pub async fn load_enabled_addons_snapshot(
     app: &AppHandle,
 ) -> Result<Arc<Vec<AddonConfig>>, String> {
-    let generation = addon_configs_generation();
-    if let Some(addons) = cached_enabled_addons(generation) {
-        maybe_schedule_capability_classification(app, &addons);
-        return Ok(addons);
+    let addons = match cached_enabled_addons(addon_configs_generation()) {
+        Some(addons) => addons,
+        None => {
+            let app = app.clone();
+            super::run_blocking_store_op(move || load_enabled_addons(&app)).await?
+        }
+    };
+    // Reclassify missing snapshots after outages so fail-open routing stays temporary.
+    if addons.iter().any(AddonConfig::needs_classification) {
+        schedule_capability_classification(app, |_| {});
     }
-    let app_owned = app.clone();
-    let addons = super::run_blocking_store_op(move || load_enabled_addons(&app_owned)).await?;
-    maybe_schedule_capability_classification(app, &addons);
     Ok(addons)
 }
 
@@ -971,33 +903,40 @@ async fn fetch_ranked_meta(
         .fetch_meta(url, type_, id, normalize_media_details)
         .await
         .and_then(|details| {
-            use crate::providers::skip_times::normalize_imdb_id;
-            if let Some(requested) = normalize_imdb_id(id) {
-                let actual = details
-                    .imdb_id
-                    .as_deref()
-                    .and_then(normalize_imdb_id)
-                    .or_else(|| {
-                        details
-                            .imdb_id
-                            .is_none()
-                            .then(|| normalize_imdb_id(&details.id))
-                            .flatten()
-                    });
-                if actual.is_some_and(|actual| actual != requested) {
-                    return Err("Metadata IMDb ID does not match the requested title.".to_string());
-                }
-            }
-            let response_type = super::normalize_watch_progress_type(&details.type_);
-            if response_type.is_some()
-                && response_type == super::normalize_watch_progress_type(type_)
-            {
-                Ok(details)
-            } else {
-                Err("Metadata type does not match the requested media type.".to_string())
-            }
+            validate_meta_identity(&details, type_, id)?;
+            Ok(details)
         });
     (rank, result)
+}
+
+fn validate_meta_identity(
+    details: &MediaDetails,
+    type_: &str,
+    id: &str,
+) -> Result<(), &'static str> {
+    use crate::providers::skip_times::normalize_imdb_id;
+    if let Some(requested) = normalize_imdb_id(id) {
+        let actual = details
+            .imdb_id
+            .as_deref()
+            .and_then(normalize_imdb_id)
+            .or_else(|| {
+                details
+                    .imdb_id
+                    .is_none()
+                    .then(|| normalize_imdb_id(&details.id))
+                    .flatten()
+            });
+        if actual.is_some_and(|actual| actual != requested) {
+            return Err("Metadata IMDb ID does not match the requested title.");
+        }
+    }
+    let response_type = super::normalize_watch_progress_type(&details.type_);
+    if response_type.is_some() && response_type == super::normalize_watch_progress_type(type_) {
+        Ok(())
+    } else {
+        Err("Metadata type does not match the requested media type.")
+    }
 }
 
 pub(super) async fn fetch_meta_details_from_addons(
@@ -1036,6 +975,22 @@ pub(super) async fn fetch_meta_details_from_addons(
     let generation = client.cache_generation();
     let mut recent_stragglers = [false; MAX_METADATA_SOURCES];
     recent_stragglers[0] = client.meta_is_recent_straggler(&first.url, first_type, id);
+    if recent_stragglers[0] {
+        // A cached fallback can win without reopening the same stalled endpoint.
+        // Stop at the first healthy source so cold higher-priority sources still get a turn.
+        for (addon, request_type) in &targets {
+            if let Some(details) = client.cached_meta(&addon.url, request_type, id) {
+                if (!require_genres || details.genres.is_some())
+                    && validate_meta_identity(&details, request_type, id).is_ok()
+                {
+                    return Ok(details);
+                }
+            }
+            if !client.meta_missed_grace(&addon.url, request_type, id) {
+                break;
+            }
+        }
+    }
     let mut first_fetch = Box::pin(fetch_ranked_meta(client, &first.url, first_type, id, 0));
     let hedge = tokio::time::sleep(if recent_stragglers[0] {
         Duration::ZERO

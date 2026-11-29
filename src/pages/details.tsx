@@ -64,6 +64,7 @@ import {
   type Episode,
   getErrorMessage,
   isNoCapableAddonError,
+  type MediaItem,
   WATCH_STATUSES,
   WATCH_STATUS_COLORS,
   WATCH_STATUS_LABELS,
@@ -71,6 +72,7 @@ import {
 import { buildEpisodeShareLink, buildTitleShareLink } from '@/lib/app-links';
 import { getDetailsEpisodeState } from '@/lib/details-episode-state';
 import { PLAYER_RESTART_START_TIME } from '@/lib/player-navigation';
+import { warmPlayerChunk } from '@/lib/route-chunks';
 import { episodeMatchesCoordinates, isEpisodeSpoiler } from '@/lib/episode-stream-target';
 import { claimDetailsHero } from '@/lib/navigation';
 import { copyText } from '@/lib/notify';
@@ -91,6 +93,7 @@ import {
   createObjectIdentity,
   formatSeasonEpisode,
   GENRE_LINK_CLASS,
+  isHttpUrl,
   isSeriesLikeMediaType,
   mediaTypeLabel,
   pluralize,
@@ -110,10 +113,11 @@ const EPISODE_SKELETON_TILES = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((index) => (
 ));
 
 const ICON_ACTION_CLASS =
-  'group/action flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.06] text-white/75 shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] transition-[background-color,border-color,color] duration-150 ease-out hover:border-white/[0.18] hover:bg-white/[0.1] hover:text-white not-aria-disabled:active:bg-white/[0.14] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/50 aria-disabled:cursor-default motion-reduce:transition-none';
+  'group/action flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-white/75 transition-[background-color,color,transform] duration-150 ease-out hover:bg-white/[0.09] hover:text-white not-aria-disabled:active:scale-95 not-aria-disabled:active:bg-white/[0.14] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/50 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100';
 
 const DETAILS_COLUMN_CLASS = `mx-auto w-full max-w-[1440px] ${SIDEBAR_PAGE_COLUMN_INSETS}`;
-const DETAILS_HERO_CLASS = 'relative -mt-8 w-full pb-7 pt-16 sm:pb-9 sm:pt-20 lg:pt-24';
+const DETAILS_HERO_CLASS =
+  'relative -mt-8 w-full overflow-hidden pb-7 pt-16 sm:pb-9 sm:pt-20 lg:pt-24';
 const DETAILS_STATUS_STRIP_CLASS = 'inline-flex max-w-full flex-wrap items-center gap-1';
 const HERO_META_GROUP_CLASS = 'inline-flex items-center gap-3 whitespace-nowrap';
 const HERO_META_DOT = (
@@ -133,7 +137,12 @@ export function Details() {
   const { type, id } = useParams<{ type: string; id: string }>();
 
   return (
-    <div className='min-h-[calc(100vh-2rem)] bg-background'>
+    <div className='relative z-0 min-h-[calc(100vh-2rem)]'>
+      <div
+        aria-hidden='true'
+        data-mini-mask
+        className='pointer-events-none fixed inset-0 -z-10 bg-background'
+      />
       <DetailsContent key={`${type}-${id}`} />
     </div>
   );
@@ -166,6 +175,13 @@ function DetailsContent() {
     ...api.cardDetailsQueryOptions(baseRouteType, baseRouteId),
     enabled: false,
   });
+  const previewState = (location.state as { previewItem?: MediaItem } | null)?.previewItem;
+  const previewItem =
+    previewState &&
+    typeof previewState.id === 'string' &&
+    previewState.id.trim() === baseRouteId.trim()
+      ? previewState
+      : undefined;
   const {
     data: item,
     isLoading,
@@ -178,9 +194,9 @@ function DetailsContent() {
   } = useQuery({
     ...api.detailsQueryOptions(baseRouteType, baseRouteId),
     enabled: !!baseRouteId,
-    // Card-prefetch bridge: paint the hero from hover intent's metadata-only
-    // payload while the full episode payload lands.
-    placeholderData: cardDetails,
+    // Card-prefetch / clicked-item bridge: paint the hero immediately on frame 1 so the
+    // shared-element expansion runs smoothly while full metadata & episodes load underneath.
+    placeholderData: cardDetails ?? previewItem,
   });
   // Keep the first offline notice mounted through manual and reconnect retries.
   const [hasPausedDetails, setHasPausedDetails] = useState(false);
@@ -247,6 +263,8 @@ function DetailsContent() {
   const locationEpisode = locationCoordinate(location.state, 'episode');
 
   const heroBackdropSrc = item?.backdrop || item?.poster;
+  const previewBackdropSrc = previewItem?.backdrop || previewItem?.poster;
+  const heroBackdropLayers = [...new Set([previewBackdropSrc, heroBackdropSrc].filter(isHttpUrl))];
   const [posterSrc, onPosterError] = useFailedSrc(item?.poster);
   // A painted logo stays put; an unpainted or failed one follows refetched metadata.
   const [loadedLogo, setLoadedLogo] = useState<string | null>(null);
@@ -786,9 +804,8 @@ function DetailsContent() {
   return (
     <div className='relative pb-20 page-enter'>
       <ScrollToTop />
-      <div className={DETAILS_HERO_CLASS}>
+      <div ref={claimDetailsHero} className={DETAILS_HERO_CLASS}>
         <div
-          ref={claimDetailsHero}
           className='absolute inset-0 z-0 overflow-hidden'
           aria-hidden='true'
           style={{
@@ -799,18 +816,19 @@ function DetailsContent() {
           <div className='absolute inset-0 bg-linear-to-t from-background via-background/75 to-background/20 z-10' />
           <div className='absolute inset-0 bg-linear-to-r from-background/90 via-background/55 to-background/10 z-10' />
           <div className='details-hero-vignette absolute inset-0 z-10' />
-          {heroBackdropSrc && (
+          {heroBackdropLayers.map((src, index) => (
             <RemoteImage
-              src={heroBackdropSrc}
-              fallbackSrc={item.poster}
+              key={src}
+              src={src}
+              fallbackSrc={index === 0 ? item.poster : undefined}
               alt=''
-              className='details-hero-drift w-full h-full object-cover'
-              fadeIn
+              className='details-hero-drift absolute inset-0 h-full w-full object-cover'
+              fadeIn={index > 0 || !previewBackdropSrc}
               loading='eager'
               fetchPriority='high'
               style={{ objectPosition: 'center 20%' }}
             />
-          )}
+          ))}
         </div>
 
         <div
@@ -1000,16 +1018,19 @@ function DetailsContent() {
               <div className='flex flex-wrap items-center gap-x-3 gap-y-1 pt-1'>
                 <span
                   id='details-watch-status-label'
-                  className='inline-flex items-center border-r border-white/15 pr-3 text-[12px] font-medium leading-none text-zinc-400'
+                  className='relative inline-flex items-center border-r border-white/15 pr-3 text-[12px] font-medium leading-none text-zinc-400'
                 >
                   My status
                   {watchStatusMutation.isPending && (
-                    <span
-                      role='status'
-                      className='delayed-fade-in ml-2 text-[11px] font-normal text-zinc-400 motion-reduce:animate-none'
-                    >
-                      Saving…
-                    </span>
+                    <>
+                      <Loader2
+                        aria-hidden='true'
+                        className='delayed-fade-in absolute right-0 top-1/2 size-3 -translate-y-1/2 animate-spin text-zinc-400 motion-reduce:animate-none'
+                      />
+                      <span role='status' className='sr-only'>
+                        Saving…
+                      </span>
+                    </>
                   )}
                 </span>
                 <div
@@ -1041,12 +1062,8 @@ function DetailsContent() {
                         className={cn(
                           'group/status flex min-h-9 min-w-0 shrink-0 items-center gap-1.5 rounded-md border px-2 py-1.5 text-[12px] font-medium transition-colors duration-150 ease-out focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 aria-disabled:cursor-default motion-reduce:transition-none',
                           isActive
-                            ? cn(
-                                'text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.07)]',
-                                colors.bg,
-                                colors.border,
-                              )
-                            : 'border-transparent text-zinc-300 not-aria-disabled:hover:border-white/10 not-aria-disabled:hover:bg-white/[0.06] not-aria-disabled:hover:text-white',
+                            ? cn('text-white', colors.bg, colors.border)
+                            : 'border-transparent text-zinc-300 not-aria-disabled:hover:bg-white/[0.06] not-aria-disabled:hover:text-white',
                         )}
                       >
                         <WatchStatusIcon
@@ -1082,6 +1099,12 @@ function DetailsContent() {
               aria-controls={
                 primaryActionSelectsEpisode && !isPlaceholderData ? 'episodes-section' : undefined
               }
+              onPointerEnter={() => {
+                if (!primaryActionSelectsEpisode) warmPlayerChunk();
+              }}
+              onFocus={() => {
+                if (!primaryActionSelectsEpisode) warmPlayerChunk();
+              }}
               onClick={() => {
                 if (primaryActionPending) return;
                 if (historyUnavailable) void retryWatchHistory();
@@ -1121,35 +1144,24 @@ function DetailsContent() {
               </span>
             </button>
 
-            <div className='flex flex-wrap gap-2.5'>
-              <Popover
-                open={saveOpen}
-                onOpenChange={(open) => {
-                  if (!open || isWatchStateReady) setSaveOpen(open);
-                }}
-              >
+            <div className='flex flex-wrap gap-1.5'>
+              <Popover open={saveOpen} onOpenChange={setSaveOpen}>
                 <PopoverTrigger asChild>
                   <button
                     ref={saveTriggerRef}
                     type='button'
                     aria-label={
-                      !isWatchStateReady
-                        ? savePendingLabel
-                        : isInLibrary
-                          ? 'Saved — manage library and lists'
-                          : 'Save to library or list'
+                      isInLibrary ? 'Saved — manage library and lists' : 'Save to library or list'
                     }
-                    aria-disabled={!isWatchStateReady || undefined}
                     aria-busy={
                       watchActionsBusy || (!isWatchStateReady && !watchStateError) || undefined
                     }
                     title={!isWatchStateReady ? savePendingLabel : isInLibrary ? 'Saved' : 'Save'}
                     className={cn(
                       ICON_ACTION_CLASS,
-                      'group/save w-auto min-w-24 gap-2 px-3 data-[state=open]:border-white/30 data-[state=open]:bg-white/[0.1]',
+                      'group/save w-auto min-w-24 gap-2 px-3 data-[state=open]:bg-white/[0.1] data-[state=open]:text-white',
                       isWatchStateReady && 'details-save',
-                      isInLibrary &&
-                        'border-white/30 bg-white/15 text-white hover:border-white/40 hover:bg-white/20',
+                      isInLibrary && 'bg-white/[0.08] text-white hover:bg-white/[0.13]',
                     )}
                   >
                     <SaveIndicator saved={isInLibrary} className='size-5' />
@@ -1348,7 +1360,7 @@ function DetailsContent() {
                                 });
                               }
                             }}
-                            className='flex h-9 items-center gap-1.5 rounded-md border border-white/[0.09] bg-white/[0.035] px-2.5 text-[13px] font-medium text-zinc-300 shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] transition-colors duration-150 animate-in fade-in not-aria-disabled:hover:border-white/[0.16] not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/30 aria-disabled:cursor-default aria-disabled:opacity-60 motion-reduce:animate-none'
+                            className='flex h-8 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-zinc-400 transition-colors duration-150 animate-in fade-in not-aria-disabled:hover:bg-white/[0.07] not-aria-disabled:hover:text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/30 aria-disabled:cursor-default aria-disabled:opacity-50 motion-reduce:animate-none'
                           >
                             <Check aria-hidden='true' className='h-3.5 w-3.5' strokeWidth={2.5} />
                             {seasonActionMarksWatched
@@ -1363,12 +1375,12 @@ function DetailsContent() {
                       canScrollLeft ||
                       canScrollRight) && (
                       <div
-                        className='ml-auto flex min-w-0 max-w-full items-center gap-1.5 sm:gap-2'
+                        className='ml-auto flex min-w-0 max-w-full items-center gap-1'
                         role='group'
                         aria-label='Episode navigation'
                       >
                         {shouldShowEpisodeSearch && (
-                          <div className='min-w-20 w-36 flex-1 sm:w-44 sm:flex-none'>
+                          <div className='mr-1 min-w-20 w-36 flex-1 sm:w-44 sm:flex-none'>
                             <SearchInput
                               inputRef={episodeSearchInputRef}
                               placeholder='Find episode…'
@@ -1401,7 +1413,7 @@ function DetailsContent() {
                               className={DETAILS_RAIL_BUTTON_CLASS}
                               aria-label='Show previous episodes'
                             >
-                              <ChevronLeft className='h-4 w-4' />
+                              <ChevronLeft className='h-[18px] w-[18px]' />
                             </button>
                             {totalEpisodePages > 1 && (
                               <div className='min-w-10 text-center text-[12px] text-zinc-400 tabular-nums'>
@@ -1415,7 +1427,7 @@ function DetailsContent() {
                               className={DETAILS_RAIL_BUTTON_CLASS}
                               aria-label='Show next episodes'
                             >
-                              <ChevronRight className='h-4 w-4' />
+                              <ChevronRight className='h-[18px] w-[18px]' />
                             </button>
                           </>
                         )}

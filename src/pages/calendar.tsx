@@ -1,5 +1,4 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Channel } from '@tauri-apps/api/core';
 import {
   CalendarClock,
   CalendarDays,
@@ -10,7 +9,7 @@ import {
   EyeOff,
   WifiOff,
 } from 'lucide-react';
-import { Fragment, useEffect, useEffectEvent, useRef } from 'react';
+import { Fragment, type MouseEvent, useEffect, useEffectEvent, useRef } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router';
 import { PageCard, PageSection, PageSectionHeader } from '@/components/page-section';
 import { PosterThumb } from '@/components/poster-thumb';
@@ -24,20 +23,17 @@ import { useAppUiPreferences } from '@/hooks/use-app-ui-preferences';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useLocalDay } from '@/hooks/use-local-day';
 import { useOnlineStatus } from '@/hooks/use-online-status';
-import {
-  api,
-  type AppUiPreferences,
-  type CalendarSchedule,
-  type CalendarScheduleEvent,
-} from '@/lib/api';
-import { prefetchDetailsRouteData } from '@/lib/details-prefetch';
+import { api, type AppUiPreferences, type CalendarScheduleEvent } from '@/lib/api';
+import { prefetchDetailsOnOpen } from '@/lib/details-prefetch';
 import { isEditableTarget, OPEN_DIALOG_SELECTOR, RADIX_POPPER_CONTENT_SELECTOR } from '@/lib/dom';
+import { navigateOnAnchorClick } from '@/lib/navigation';
 import { buildDetailsRoute } from '@/lib/player-navigation';
 import {
   CALENDAR_EVENTS_STALE_TIME_MS,
   CALENDAR_PARTIAL_STALE_TIME_MS,
   calendarEventsQueryKey,
 } from '@/lib/query-invalidation';
+import { warmRouteChunk } from '@/lib/route-chunks';
 import { parseScheduleDay, SHORT_DATE_FORMATTER, toLocalDate } from '@/lib/schedule-dates';
 import {
   cn,
@@ -83,7 +79,7 @@ const WEEKDAY_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
   day: 'numeric',
 });
 const CALENDAR_POPOVER_CLASS =
-  'w-72 max-w-[calc(100vw-2rem)] bg-zinc-950/95 border-white/[0.1] text-white shadow-xl rounded-lg';
+  'w-72 max-w-[calc(100vw-2rem)] bg-[#09090b] border-white/[0.09] text-white shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)] rounded-md';
 
 function formatEventDayLabel(date: Temporal.PlainDate, today: Temporal.PlainDate): string {
   const diff = today.until(date).days;
@@ -125,12 +121,18 @@ function calendarEventLinkProps(
         ) || 'Episode'
       : 'Movie';
   const label = `${event.seriesTitle} — ${detail} — ${FULL_DATE_FORMATTER.format(event.date)}${event.watched ? ' — Watched' : ''}`;
+  const to = buildDetailsRoute(event.mediaType, event.mediaId);
+  const state =
+    event.type === 'episode' ? { from, season: event.season, episode: event.episode } : { from };
+  const warmChunk = () => warmRouteChunk(to);
   return {
-    to: buildDetailsRoute(event.mediaType, event.mediaId),
-    state:
-      event.type === 'episode' ? { from, season: event.season, episode: event.episode } : { from },
-    onPointerEnter: () => onPrefetch(event),
-    onFocus: () => onPrefetch(event),
+    to,
+    state,
+    onPointerEnter: warmChunk,
+    onFocus: warmChunk,
+    onClick: (click: MouseEvent<HTMLAnchorElement>) => {
+      navigateOnAnchorClick(click, to, { state }, () => onPrefetch(event));
+    },
     'aria-label': label,
     title: label,
   };
@@ -187,18 +189,14 @@ export function Calendar() {
   } = useQuery({
     queryKey: calendarEventsQueryKey(range),
     queryFn: ({ queryKey, signal }) => {
-      const channel = new Channel<CalendarSchedule>();
       const acceptSnapshots = queryClient.getQueryData(queryKey) === undefined;
-      let settled = false;
-      // eslint-disable-next-line unicorn/prefer-add-event-listener
-      channel.onmessage = (cached) => {
-        if (acceptSnapshots && !settled && !signal.aborted) {
-          queryClient.setQueryData(queryKey, cached);
-        }
-      };
-      return api.getCalendarEvents(range, channel, signal).finally(() => {
-        settled = true;
-      });
+      return api.getCalendarEvents(
+        range,
+        (cached) => {
+          if (acceptSnapshots && !signal.aborted) queryClient.setQueryData(queryKey, cached);
+        },
+        signal,
+      );
     },
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[3] === range.upcomingStart &&
@@ -241,7 +239,7 @@ export function Calendar() {
   }, [monthKey]);
 
   const prefetchEventDetails = (event: CalendarEvent) => {
-    prefetchDetailsRouteData(queryClient, {
+    prefetchDetailsOnOpen(queryClient, {
       mediaId: event.mediaId,
       mediaType: event.mediaType,
     });
@@ -309,14 +307,14 @@ export function Calendar() {
             strokeWidth={2}
           />
           <div>
-            <h1 className='text-[24px] font-semibold leading-none tracking-[-0.03em] text-white'>
+            <h1 className='page-heading-sheen text-[24px] font-semibold leading-[1.15] tracking-[-0.03em]'>
               Calendar
             </h1>
             <p className='mt-1.5 text-[13px] text-zinc-400'>Releases from your library and lists</p>
           </div>
         </div>
 
-        <div className='flex w-full md:w-auto items-stretch gap-2'>
+        <div className='flex w-full md:w-auto items-center gap-2'>
           <Button
             variant='ghost'
             size='sm'
@@ -324,23 +322,23 @@ export function Calendar() {
             onClick={() => updatePreferences({ calendarHideWatched: !hideWatched })}
             title={hideWatched ? 'Show watched releases' : 'Hide watched releases'}
             className={cn(
-              'h-auto min-h-11 shrink-0 gap-2 rounded-lg border px-3 text-[13px] font-medium',
+              'h-9 shrink-0 gap-2 rounded-md border px-3 text-[13px] font-medium',
               hideWatched
-                ? 'accent-lattice-soft hover:bg-(--accent-nav)/15 hover:text-(--accent-nav)'
-                : 'border-white/[0.12] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08] hover:text-white',
+                ? 'border-white/[0.2] bg-[#131317] text-white hover:border-white/[0.28] hover:bg-[#18181e]'
+                : 'border-white/[0.09] bg-[#0c0c0f] text-zinc-300 hover:border-white/[0.17] hover:bg-[#141418] hover:text-white',
             )}
           >
             {hideWatched ? (
-              <EyeOff aria-hidden='true' className='h-3.5 w-3.5' />
+              <EyeOff aria-hidden='true' className='size-4 text-(--accent-nav)' />
             ) : (
-              <Eye aria-hidden='true' className='h-3.5 w-3.5' />
+              <Eye aria-hidden='true' className='size-4 text-zinc-400' />
             )}
             Hide watched
           </Button>
           <div
             role='group'
             aria-label='Calendar navigation'
-            className='flex flex-1 md:flex-none items-center gap-0.5 rounded-lg border border-white/[0.12] bg-white/[0.04] p-1'
+            className='flex flex-1 md:flex-none items-center gap-0.5 rounded-md border border-white/[0.09] bg-[#0c0c0f] p-0.5'
           >
             <Button
               variant='ghost'
@@ -349,15 +347,15 @@ export function Calendar() {
               aria-label='Previous month'
               aria-keyshortcuts='ArrowLeft'
               title='Previous month (←)'
-              className='group/month h-10 w-10 shrink-0 hover:bg-white/[0.08] rounded-md'
+              className='group/month h-8 w-8 shrink-0 rounded-[4px] text-zinc-400 hover:bg-white/[0.07] hover:text-white'
             >
               <ChevronLeft
                 aria-hidden='true'
-                className='w-3.5 h-3.5 transition-transform duration-150 motion-safe:group-hover/month:-translate-x-px motion-safe:group-focus-visible/month:-translate-x-px motion-reduce:transition-none'
+                className='size-4 transition-transform duration-150 motion-safe:group-hover/month:-translate-x-px motion-safe:group-focus-visible/month:-translate-x-px motion-reduce:transition-none'
               />
             </Button>
             <div
-              className='px-2 font-semibold text-[15px] flex-1 md:min-w-[156px] text-center text-zinc-100 tabular-nums'
+              className='px-2.5 font-medium text-[13.5px] flex-1 md:min-w-[146px] text-center text-zinc-100 tabular-nums'
               aria-live='polite'
             >
               {MONTH_YEAR_FORMATTER.format(currentMonth)}
@@ -369,13 +367,14 @@ export function Calendar() {
               aria-label='Next month'
               aria-keyshortcuts='ArrowRight'
               title='Next month (→)'
-              className='group/month h-10 w-10 shrink-0 hover:bg-white/[0.08] rounded-md'
+              className='group/month h-8 w-8 shrink-0 rounded-[4px] text-zinc-400 hover:bg-white/[0.07] hover:text-white'
             >
               <ChevronRight
                 aria-hidden='true'
-                className='w-3.5 h-3.5 transition-transform duration-150 motion-safe:group-hover/month:translate-x-px motion-safe:group-focus-visible/month:translate-x-px motion-reduce:transition-none'
+                className='size-4 transition-transform duration-150 motion-safe:group-hover/month:translate-x-px motion-safe:group-focus-visible/month:translate-x-px motion-reduce:transition-none'
               />
             </Button>
+            <span aria-hidden='true' className='mx-0.5 h-4 w-px bg-white/[0.08]' />
             <Button
               variant='ghost'
               size='sm'
@@ -384,10 +383,10 @@ export function Calendar() {
               onClick={handleToday}
               title='Jump to today (T)'
               className={cn(
-                'ml-1 text-[13px] font-medium rounded-md h-10 px-3 border',
+                'text-[12.5px] font-medium rounded-[4px] h-8 px-2.5',
                 isCurrentMonthView
-                  ? 'accent-lattice-soft hover:bg-(--accent-nav)/15 hover:text-(--accent-nav)'
-                  : 'border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.06]',
+                  ? 'text-(--accent-nav) hover:bg-white/[0.06] hover:text-(--accent-nav)'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/[0.07]',
               )}
             >
               Today

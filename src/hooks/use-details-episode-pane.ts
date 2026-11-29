@@ -22,8 +22,15 @@ interface EpisodePaneState {
 
 const episodePaneMemory = new Map<string, EpisodePaneState>();
 
-function episodesInSeason(item: MediaDetails | undefined, season: number) {
-  return (item?.episodes ?? EMPTY_EPISODES).filter((episode) => episode.season === season);
+function episodesInSeason(episodes: Episode[], season: number) {
+  return episodes.filter((episode) => episode.season === season);
+}
+
+function useSeasonEpisodes(episodes: Episode[], season: number | null) {
+  return useMemo(
+    () => (season === null ? EMPTY_EPISODES : episodesInSeason(episodes, season)),
+    [episodes, season],
+  );
 }
 
 interface UseDetailsEpisodePaneArgs {
@@ -101,10 +108,8 @@ export function useDetailsEpisodePane({
   const episodeSeasonKey = (season: number | 'none') =>
     `${effectiveRouteId || 'unknown'}:${season}`;
   const currentEpisodeSeasonKey = episodeSeasonKey(selectedSeason ?? 'none');
-  const seasonEpisodes = useMemo(
-    () => (selectedSeason === null ? EMPTY_EPISODES : episodesInSeason(item, selectedSeason)),
-    [item, selectedSeason],
-  );
+  const episodes = item?.episodes ?? EMPTY_EPISODES;
+  const seasonEpisodes = useSeasonEpisodes(episodes, selectedSeason);
   const shouldShowEpisodeSearch = seasonEpisodes.length > EPISODE_SEARCH_MIN_COUNT;
   const {
     effectiveSearch: effectiveEpisodeSearch,
@@ -190,9 +195,9 @@ export function useDetailsEpisodePane({
   };
 
   const jumpToEpisode = (seasonNumber: number, episodeNumber: number) => {
-    const index = episodesInSeason(item, seasonNumber).findIndex(
-      (episode) => episode.episode === episodeNumber,
-    );
+    const targetEpisodes =
+      seasonNumber === selectedSeason ? seasonEpisodes : episodesInSeason(episodes, seasonNumber);
+    const index = targetEpisodes.findIndex((episode) => episode.episode === episodeNumber);
     if (index < 0) return;
     const page = Math.floor(index / EPISODE_DISPLAY_PAGE_SIZE);
     const seasonKey = episodeSeasonKey(seasonNumber);

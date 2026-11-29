@@ -8,12 +8,12 @@ import {
   LayoutList,
   Library,
   Search,
-  X,
 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, type SetURLSearchParams, useLocation, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import {
+  MEDIA_CARD_GRID_CLASS_NAME,
   MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX,
   MediaCard,
   MediaCardSkeleton,
@@ -32,7 +32,7 @@ import {
 } from '@/components/profile-library-controls';
 import { SegmentedControl, SegmentPill, ViewToggle } from '@/components/ui/segmented-control';
 import { PageCard } from '@/components/page-section';
-import { ProfileAvatarEditor } from '@/components/profile-avatar';
+import { ProfileAvatarEditor } from '@/components/profile-avatar-editor';
 import { ProfileSettingsPopover } from '@/components/profile-settings-popover';
 import { RetryBanner } from '@/components/retry-banner';
 import { ScrollToTop } from '@/components/scroll-to-top';
@@ -43,7 +43,6 @@ import { SearchInput } from '@/components/ui/search-input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { WindowVirtualizedGrid } from '@/components/window-virtualized-grid';
-import { WatchStatusIcon } from '@/components/watch-status-icon';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useTitleSearch } from '@/hooks/use-item-search';
@@ -73,7 +72,6 @@ import {
   type MediaItem,
   type ProfileLibrary,
   type WatchProgress,
-  WATCH_STATUS_COLORS,
   WATCH_STATUS_LABELS,
   WATCH_STATUSES,
   type WatchStatus,
@@ -188,29 +186,16 @@ export function Profile() {
 
   // The open tab's own rows outrank the aggregate header counts.
   const libraryFilters = readLibraryFilters(searchParams);
-  const activeLibraryStatus =
-    activeTab === 'library' && libraryFilters.status !== 'all' && libraryFilters.status !== 'none'
-      ? libraryFilters.status
-      : undefined;
-  const toggleLibraryStatus = (status: WatchStatus) =>
-    patchSearchParams(setSearchParams, {
-      tab: null,
-      status: activeLibraryStatus === status ? null : status,
-    });
   const profileLibraryQuery = useProfileLibrary(libraryFilters, {
     enabled: activeTab === 'library',
   });
   const historyQuery = useWatchHistory({ enabled: activeTab === 'history' });
-  // A filter switch without placeholder rows keeps the last library totals.
-  const [heldLibrary, setHeldLibrary] = useState<Pick<ProfileLibrary, 'allIds' | 'statusCounts'>>();
+  // A filter switch without placeholder rows keeps the last library total.
+  const [heldLibrary, setHeldLibrary] = useState<Pick<ProfileLibrary, 'allIds'>>();
   const currentLibrary = activeTab === 'library' ? profileLibraryQuery.data : undefined;
   const tabLibrary = activeTab === 'library' ? (currentLibrary ?? heldLibrary) : undefined;
-  if (
-    currentLibrary &&
-    (currentLibrary.allIds !== heldLibrary?.allIds ||
-      currentLibrary.statusCounts !== heldLibrary?.statusCounts)
-  ) {
-    setHeldLibrary({ allIds: currentLibrary.allIds, statusCounts: currentLibrary.statusCounts });
+  if (currentLibrary && currentLibrary.allIds !== heldLibrary?.allIds) {
+    setHeldLibrary({ allIds: currentLibrary.allIds });
   } else if (activeTab !== 'library' && heldLibrary) {
     setHeldLibrary(undefined);
   }
@@ -220,8 +205,6 @@ export function Profile() {
     (activeTab === 'history' ? historyQuery.data?.length : undefined) ??
     dataStats?.history_title_count;
   const libraryCount = tabLibrary?.allIds.length ?? dataStats?.library_count;
-  const libraryStatusCounts =
-    tabLibrary?.statusCounts ?? dataStats?.library_status_counts ?? EMPTY_STATUS_COUNTS;
   const listsCount = dataStats?.lists_count ?? 0;
   // Per-tab counters for the pill labels — 0/loading reads as no badge.
   const tabCounts: Partial<Record<ProfileTabId, number>> = {
@@ -234,7 +217,7 @@ export function Profile() {
     <div className='relative min-h-[calc(100vh-2rem)] page-enter'>
       <ScrollToTop />
       <div
-        className={`mx-auto w-full max-w-7xl ${SIDEBAR_PAGE_COLUMN_INSETS} pt-6 pb-16 space-y-6 relative z-10`}
+        className={`mx-auto w-full max-w-[1440px] ${SIDEBAR_PAGE_COLUMN_INSETS} pt-6 pb-16 space-y-6 relative z-10`}
       >
         <ProfileHeader
           profile={profile}
@@ -268,12 +251,8 @@ export function Profile() {
           listsCount={dataStats?.lists_count}
           historyCount={historyCount}
           totalWatchTimeSecs={totalWatchTimeSecs}
-          statusCounts={libraryStatusCounts}
-          statusCountsLoading={tabLibrary === undefined && dataStatsQuery.isPending}
           activeTab={activeTab}
           onOpenTab={setActiveTab}
-          activeStatus={activeLibraryStatus}
-          onToggleStatus={toggleLibraryStatus}
         />
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className='space-y-4'>
@@ -1019,12 +998,8 @@ function ProfileHeader({
   listsCount,
   historyCount,
   totalWatchTimeSecs,
-  statusCounts,
-  statusCountsLoading,
   activeTab,
   onOpenTab,
-  activeStatus,
-  onToggleStatus,
 }: {
   profile: LocalProfile;
   onUpdateProfile: (updates: LocalProfileUpdate) => Promise<void>;
@@ -1043,12 +1018,8 @@ function ProfileHeader({
   listsCount: number | undefined;
   historyCount: number | undefined;
   totalWatchTimeSecs: number | undefined;
-  statusCounts: Record<WatchStatus, number>;
-  statusCountsLoading: boolean;
   activeTab: ProfileTabId;
   onOpenTab: (tab: ProfileTabId) => void;
-  activeStatus: WatchStatus | undefined;
-  onToggleStatus: (status: WatchStatus) => void;
 }) {
   return (
     <div className='relative'>
@@ -1101,7 +1072,7 @@ function ProfileHeader({
             )}
           </div>
 
-          <div className='grid w-full grid-cols-2 gap-1.5 rounded-lg border border-white/[0.07] bg-black/25 p-1.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)] sm:grid-cols-4 lg:w-auto lg:shrink-0 lg:gap-2'>
+          <div className='grid w-full grid-cols-2 gap-1 sm:grid-cols-4 lg:w-auto lg:shrink-0 lg:gap-1.5'>
             <StatChip
               value={libraryCount}
               isLoading={statsLoading}
@@ -1144,54 +1115,6 @@ function ProfileHeader({
             onRetry={onRetryHeader}
             isRetrying={headerRetrying}
           />
-        )}
-        {(statusCountsLoading || WATCH_STATUSES.some((status) => statusCounts[status] > 0)) && (
-          <div className='relative mt-3.5 flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] pt-2.5'>
-            {statusCountsLoading ? (
-              <div aria-hidden='true' className='flex flex-wrap items-center gap-1.5'>
-                <Skeleton className='h-9 w-24 rounded-md' />
-                <Skeleton className='h-9 w-24 rounded-md' />
-                <Skeleton className='h-9 w-28 rounded-md' />
-              </div>
-            ) : (
-              WATCH_STATUSES.map((s) => {
-                const count = statusCounts[s] ?? 0;
-                if (count === 0) return null;
-                const colors = WATCH_STATUS_COLORS[s];
-                const active = activeStatus === s;
-                return (
-                  <button
-                    key={s}
-                    type='button'
-                    aria-pressed={active}
-                    title={
-                      active
-                        ? 'Show all Library titles'
-                        : `Show ${WATCH_STATUS_LABELS[s]} in Library`
-                    }
-                    onClick={() => onToggleStatus(s)}
-                    className={cn(
-                      'flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 motion-reduce:transition-none',
-                      active
-                        ? cn(
-                            'text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.07)]',
-                            colors.bg,
-                            colors.border,
-                          )
-                        : 'border-transparent bg-transparent hover:border-white/10 hover:bg-white/[0.05]',
-                    )}
-                  >
-                    <WatchStatusIcon status={s} className='size-3.5' strokeWidth={2.1} />
-                    <span className={cn('font-medium tabular-nums', colors.text)}>{count}</span>
-                    <span className={active ? 'text-zinc-100' : 'text-zinc-400'}>
-                      {WATCH_STATUS_LABELS[s]}
-                    </span>
-                    {active && <X aria-hidden='true' className='ml-0.5 size-3 text-zinc-300' />}
-                  </button>
-                );
-              })
-            )}
-          </div>
         )}
       </PageCard>
       {/* Top-right accent ridge drawn over PageCard's 1px rounded-xl border, synced to the user's accent color. */}
@@ -1346,11 +1269,7 @@ function CollectionTabContent<T>({
         {skeletonCount > 0 && (
           <div
             aria-hidden='true'
-            className={
-              viewMode === 'grid'
-                ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4'
-                : 'flex flex-col gap-1.5'
-            }
+            className={viewMode === 'grid' ? MEDIA_CARD_GRID_CLASS_NAME : 'flex flex-col gap-1.5'}
           >
             {Array.from({ length: skeletonCount }, (_, index) =>
               viewMode === 'grid' ? (

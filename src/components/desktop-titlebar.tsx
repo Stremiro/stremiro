@@ -56,20 +56,18 @@ export function DesktopTitlebar({ className, historyControls = false }: DesktopT
     let resizeTimer: number | undefined;
     let syncGeneration = 0;
 
-    const syncWindowState = async () => {
+    const syncWindowState = () => {
       syncGeneration += 1;
       const generation = syncGeneration;
       const isCurrentSync = () => isActive && generation === syncGeneration;
-      try {
-        const nextValue = await appWindow.isMaximized();
-        if (isCurrentSync()) {
-          setIsMaximized(nextValue);
-        }
-      } catch {
-        if (isCurrentSync()) {
-          setIsMaximized(false);
-        }
-      }
+      void Promise.all([appWindow.isMaximized(), appWindow.isFullscreen()]).then(
+        ([nextValue, fullscreen]) => {
+          if (isCurrentSync() && !fullscreen) setIsMaximized(nextValue);
+        },
+        () => {
+          if (isCurrentSync()) setIsMaximized(false);
+        },
+      );
     };
 
     const scheduleWindowStateSync = () => {
@@ -77,11 +75,11 @@ export function DesktopTitlebar({ className, historyControls = false }: DesktopT
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         resizeTimer = undefined;
-        void syncWindowState();
+        syncWindowState();
       }, 150);
     };
 
-    void syncWindowState();
+    syncWindowState();
     void appWindow
       .onResized(scheduleWindowStateSync)
       .then((dispose) => {

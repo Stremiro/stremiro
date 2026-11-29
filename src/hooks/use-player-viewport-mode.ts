@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow, type Window as TauriWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
@@ -13,11 +14,11 @@ import {
 } from '@/lib/player-pip';
 import { prefersReducedMotion, sleep, withFinally, withTimeout } from '@/lib/utils';
 
-const FULLSCREEN_VERIFY_ATTEMPTS = 12;
-const FULLSCREEN_VERIFY_DELAY_MS = 50;
-// Paired with the curtain's and PiP chrome's duration-[90ms].
+const FULLSCREEN_VERIFY_ATTEMPTS = 36;
+const FULLSCREEN_VERIFY_DELAY_MS = 16;
+// Paired with the curtain's duration-[90ms] for PiP window geometry jumps.
 const VIEWPORT_CURTAIN_FADE_IN_MS = 90;
-const VIEWPORT_SETTLE_TIMEOUT_MS = 100;
+const VIEWPORT_SETTLE_TIMEOUT_MS = 180;
 
 function nextTwoFrames(): Promise<void> {
   return new Promise((resolve) => {
@@ -40,6 +41,7 @@ async function waitForFullscreenState(appWindow: TauriWindow, expected: boolean)
 
 interface UsePlayerViewportModeOptions {
   onBeforeEnterFullscreen?: () => Promise<void> | void;
+  onAfterViewportChange?: () => Promise<void> | void;
   /** Skip resize-driven IPC while the session is docked. */
   expanded?: boolean;
 }
@@ -59,7 +61,7 @@ interface UsePlayerViewportModeResult {
 export function usePlayerViewportMode(
   options: UsePlayerViewportModeOptions = {},
 ): UsePlayerViewportModeResult {
-  const { onBeforeEnterFullscreen } = options;
+  const { onBeforeEnterFullscreen, onAfterViewportChange } = options;
   const expanded = options.expanded === undefined ? true : options.expanded;
   const isDesktopRuntime = isTauriDesktopRuntime();
   const [appWindow] = useState(() => (isDesktopRuntime ? getCurrentWindow() : null));
@@ -75,6 +77,7 @@ export function usePlayerViewportMode(
   const viewportCleanupHandledRef = useRef(false);
   const expandedRef = useRef(expanded);
   const syncGenerationRef = useRef(0);
+  const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const syncFullscreenState = useCallback(
     async (withinTransition = false) => {
@@ -95,13 +98,15 @@ export function usePlayerViewportMode(
     if (document.fullscreenElement) await document.exitFullscreen();
     if (appWindow) {
       if (desktopFullscreen || (await appWindow.isFullscreen())) {
-        await appWindow.setFullscreen(false);
+        await invoke('set_player_fullscreen', {
+          enabled: false,
+          restoreMaximized,
+        });
         await waitForFullscreenState(appWindow, false);
-      }
-      if (restoreMaximized) {
+      } else if (restoreMaximized) {
         await appWindow.maximize();
-        restoreMaximized = false;
       }
+      restoreMaximized = false;
     }
     desktopFullscreen = false;
   }, [appWindow]);
@@ -127,7 +132,20 @@ export function usePlayerViewportMode(
     return cleanupViewportOnUnmount;
   }, [cleanupViewportOnUnmount]);
 
+  const settleAfterViewportChange = async () => {
+    await withTimeout(
+      (async () => {
+        if (!prefersReducedMotion()) await nextTwoFrames();
+        await onAfterViewportChange?.();
+      })(),
+      VIEWPORT_SETTLE_TIMEOUT_MS,
+      () => undefined,
+    );
+  };
+
   const withViewportMask = async (operation: () => Promise<void>) => {
+    clearTimeout(resizeTimerRef.current);
+    resizeTimerRef.current = undefined;
     const animate = !prefersReducedMotion();
     if (animate) {
       // The WebView keeps its PiP-sized layout briefly after the native window grows,
@@ -136,7 +154,7 @@ export function usePlayerViewportMode(
       await sleep(VIEWPORT_CURTAIN_FADE_IN_MS);
     }
     await withFinally(operation(), async () => {
-      if (animate) await withTimeout(nextTwoFrames(), VIEWPORT_SETTLE_TIMEOUT_MS, () => undefined);
+      await settleAfterViewportChange();
       if (!viewportCleanupHandledRef.current) setViewportTransition(null);
     });
   };
@@ -146,39 +164,49 @@ export function usePlayerViewportMode(
     transitionInFlightRef.current = true;
     await enqueueViewportTransition(async () => {
       if (viewportCleanupHandledRef.current) return;
+      clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = undefined;
       ++syncGenerationRef.current;
-      await withViewportMask(async () => {
-        const change = (async () => {
-          if (isPlayerPip()) await setPlayerPip(false);
-          let nativeFullscreen = false;
-          if (appWindow) nativeFullscreen = await appWindow.isFullscreen();
-          if (!expandedRef.current || nativeFullscreen || document.fullscreenElement) {
-            await exitFullscreenIfNeeded();
-          } else {
-            preserveViewportOnUnmountRef.current = false;
-            if (onBeforeEnterFullscreen) await onBeforeEnterFullscreen();
+      // Fullscreen stays seamless without blacking out the playing video; only PiP window
+      // geometry jumps mask the frame.
+      const change = (async () => {
+        if (isPlayerPip()) {
+          await withViewportMask(() => setPlayerPip(false));
+        }
+        let nativeFullscreen = false;
+        if (appWindow) nativeFullscreen = await appWindow.isFullscreen();
+        if (!expandedRef.current || nativeFullscreen || document.fullscreenElement) {
+          await exitFullscreenIfNeeded();
+        } else {
+          preserveViewportOnUnmountRef.current = false;
+          if (onBeforeEnterFullscreen) await onBeforeEnterFullscreen();
+          if (appWindow) {
+            if (!restoreMaximized) restoreMaximized = await appWindow.isMaximized();
             setIsFullscreen(true);
-            if (appWindow) {
-              if (!restoreMaximized) restoreMaximized = await appWindow.isMaximized();
-              await (async () => {
-                if (restoreMaximized) await appWindow.unmaximize();
-                // Native fullscreen drops the Windows frame so video covers the taskbar.
-                await appWindow.setFullscreen(true);
-                await waitForFullscreenState(appWindow, true);
-                desktopFullscreen = true;
-              })().catch(async (error) => {
-                await exitFullscreenIfNeeded();
-                throw error;
+            await (async () => {
+              // Native fullscreen drops the Windows frame so video covers the taskbar.
+              await invoke('set_player_fullscreen', {
+                enabled: true,
+                restoreMaximized,
               });
-            } else {
-              await document.documentElement.requestFullscreen();
-            }
+              await waitForFullscreenState(appWindow, true);
+              desktopFullscreen = true;
+            })().catch(async (error) => {
+              await exitFullscreenIfNeeded();
+              throw error;
+            });
+          } else {
+            setIsFullscreen(true);
+            await document.documentElement.requestFullscreen();
           }
-        })().catch((error) => {
-          toast.error('Could not change fullscreen. Please try again.');
-          throw error;
-        });
-        await withFinally(change, () => syncFullscreenState(true));
+        }
+      })().catch((error) => {
+        toast.error('Could not change fullscreen. Please try again.');
+        throw error;
+      });
+      await withFinally(change, async () => {
+        await syncFullscreenState(true);
+        await settleAfterViewportChange();
       });
     }).finally(() => {
       transitionInFlightRef.current = false;
@@ -233,7 +261,6 @@ export function usePlayerViewportMode(
     const syncGeneration = syncGenerationRef;
     let isActive = true;
     let disposeWindowListener: (() => void) | undefined;
-    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     if (appWindow)
       void waitForViewportTransition()
         .then(syncPlayerPip)
@@ -244,9 +271,9 @@ export function usePlayerViewportMode(
       if (appWindow) {
         void appWindow
           .onResized(() => {
-            if (!isActive || !expandedRef.current) return;
-            clearTimeout(resizeTimer);
-            resizeTimer = setTimeout(sync, 60);
+            if (!isActive || !expandedRef.current || transitionInFlightRef.current) return;
+            clearTimeout(resizeTimerRef.current);
+            resizeTimerRef.current = setTimeout(sync, 60);
           })
           .then((dispose) => {
             if (!isActive) dispose();
@@ -258,7 +285,8 @@ export function usePlayerViewportMode(
     return () => {
       isActive = false;
       ++syncGeneration.current;
-      clearTimeout(resizeTimer);
+      clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = undefined;
       disposeWindowListener?.();
       document.removeEventListener('fullscreenchange', sync);
     };

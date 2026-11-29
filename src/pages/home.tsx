@@ -1,6 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  type QueryFunction,
+  type QueryFunctionContext,
+  useQuery,
+} from '@tanstack/react-query';
 import {
   Bookmark,
+  ChevronRight,
   Clapperboard,
   Flame,
   type LucideIcon,
@@ -8,6 +14,8 @@ import {
   Tv,
   WifiOff,
 } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { Link } from 'react-router';
 import { Hero } from '@/components/hero';
 import {
   HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS,
@@ -15,14 +23,13 @@ import {
   RailSkeleton,
 } from '@/components/horizontal-media-rail';
 import { mediaCardRailKey, renderMediaCardRailItem } from '@/components/media-card';
-import { MediaRow, RailTitleLink } from '@/components/media-row';
 import { ResumeSection } from '@/components/resume-section';
 import { RetryBanner } from '@/components/retry-banner';
 import { ScrollToTop } from '@/components/scroll-to-top';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useNearViewport } from '@/hooks/use-near-viewport';
 import { useOnlineStatus } from '@/hooks/use-online-status';
-import { api } from '@/lib/api';
+import { api, getErrorMessage, isNoCapableAddonError, type MediaItem } from '@/lib/api';
 import { similarTitlesQueryKey } from '@/lib/api-discovery';
 import {
   MEDIA_ROW_STALE_TIME_MS,
@@ -31,16 +38,11 @@ import {
   WATCHLIST_QUERY_KEY,
   trendingRowQueryKey,
 } from '@/lib/query-invalidation';
+import { homeTrendingQueryOptions } from '@/lib/search-catalog';
 import { cn, PAGE_NOTICE_CLASS, queryNeedsRetry } from '@/lib/utils';
 
-const ALL_GENRES = 'All';
-
-// The 'all' catalog unions every type server-side — one mixed Trending feed.
-export const homeTrendingQueryOptions = {
-  queryKey: trendingRowQueryKey('all', ALL_GENRES),
-  queryFn: () => api.querySearchCatalogPage({}).then((page) => page.items),
-  staleTime: MEDIA_ROW_STALE_TIME_MS,
-};
+const EMPTY_ITEMS: MediaItem[] = [];
+const selectFeaturedItems = (items: MediaItem[]) => items.slice(0, 5);
 
 // Below-the-fold discovery rows; Trending already unions every type, so these go deeper per type.
 const discoveryRow = (mediaType: 'movie' | 'series', title: string, icon: LucideIcon) => ({
@@ -48,7 +50,8 @@ const discoveryRow = (mediaType: 'movie' | 'series', title: string, icon: Lucide
   title,
   icon,
   queryKey: trendingRowQueryKey('catalog', mediaType),
-  queryFn: () => api.querySearchCatalogPage({ mediaType }).then((page) => page.items),
+  queryFn: ({ signal }: QueryFunctionContext) =>
+    api.querySearchCatalogPage({ mediaType }, signal).then((page) => page.items),
 });
 const DISCOVERY_ROWS = [
   discoveryRow('movie', 'Popular Movies', Clapperboard),
@@ -125,7 +128,7 @@ function RecentWatchRecommendations() {
       {recentWatchSeed && (
         <div ref={anchorRef}>
           {nearViewport ? (
-            <MediaRow
+            <CatalogRail
               key={`${recentWatchSeed.type}:${recentWatchSeed.id}`}
               icon={Sparkles}
               title={`Because you watched ${recentWatchSeed.title}`}
@@ -149,18 +152,18 @@ export function Home() {
   const { anchorRef: discoveryRef, nearViewport: discoveryNear } = useNearViewport();
 
   // Same key/queryFn/staleTime as the Trending rail — hero and row share one fetch.
-  const { data: heroItems, isPending: isHeroPending } = useQuery({
+  const { data: heroItems = EMPTY_ITEMS, isPending: isHeroPending } = useQuery({
     ...homeTrendingQueryOptions,
     enabled: isOnline,
+    select: selectFeaturedItems,
   });
 
-  const heroSlice = (heroItems ?? []).slice(0, 5);
-  const showHero = heroSlice.length > 0 || (isOnline && isHeroPending);
+  const showHero = heroItems.length > 0 || (isOnline && isHeroPending);
 
   return (
     <div className='relative flex min-h-[calc(100vh-2rem)] flex-col page-enter'>
       <ScrollToTop />
-      {showHero && <Hero items={heroSlice} />}
+      {showHero && <Hero items={heroItems} />}
 
       {/* An opaque ramp across the hero overlap prevents an ambient band below the rails.
           Intermediate stops reduce banding on 8-bit panels. */}
@@ -191,7 +194,7 @@ export function Home() {
 
         <RecentWatchRecommendations />
 
-        <MediaRow
+        <CatalogRail
           icon={Flame}
           title='Trending'
           titleHref='/search'
@@ -204,7 +207,7 @@ export function Home() {
         <div ref={discoveryRef}>
           {discoveryNear ? (
             DISCOVERY_ROWS.map(({ mediaType, title, icon, queryKey, queryFn }) => (
-              <MediaRow
+              <CatalogRail
                 key={mediaType}
                 icon={icon}
                 title={title}
@@ -221,5 +224,120 @@ export function Home() {
         </div>
       </div>
     </div>
+  );
+}
+
+interface CatalogRailProps {
+  title: string;
+  titleHref?: string;
+  icon: LucideIcon;
+  queryKey: string[];
+  queryFn: QueryFunction<MediaItem[], string[]>;
+  enabled: boolean;
+  minItems?: number;
+  /** The page's primary rail owns error/empty notices; secondary rails stay silent. */
+  primary?: boolean;
+}
+
+function RailTitleLink({ to, title }: { to: string; title: string }) {
+  return (
+    <Link
+      to={to}
+      aria-label={`Browse ${title}`}
+      className='group/rail-title inline-flex max-w-full items-center gap-1.5 rounded-xs transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/60 motion-reduce:transition-none'
+    >
+      <span className='page-heading-sheen'>{title}</span>
+      <ChevronRight
+        aria-hidden='true'
+        className='size-3.5 shrink-0 text-zinc-500 transition-[color,translate] duration-150 motion-reduce:transition-none motion-safe:group-hover/rail-title:translate-x-0.5 motion-safe:group-focus-visible/rail-title:translate-x-0.5 group-hover/rail-title:text-zinc-100 group-focus-visible/rail-title:text-zinc-100'
+      />
+    </Link>
+  );
+}
+
+function CatalogRail({
+  title,
+  titleHref,
+  icon,
+  queryKey,
+  queryFn,
+  enabled,
+  minItems = 1,
+  primary = false,
+}: CatalogRailProps) {
+  const {
+    data = EMPTY_ITEMS,
+    isFetching,
+    isLoading,
+    isPlaceholderData,
+    error,
+    refetch,
+  } = useQuery({
+    queryKey,
+    queryFn,
+    staleTime: MEDIA_ROW_STALE_TIME_MS,
+    enabled,
+    // Updated recommendation inputs can keep their previous results while refreshing.
+    placeholderData: enabled ? keepPreviousData : undefined,
+  });
+
+  const retryBanner = (
+    <RetryBanner
+      className='w-full max-w-xl'
+      message={data.length > 0 ? "Couldn't refresh this row." : "Couldn't load this row."}
+      isRetrying={isFetching}
+      onRetry={() => void refetch()}
+    />
+  );
+
+  const manageAddonsLink = (
+    <Link
+      to='/settings?section=addons'
+      className='rounded-xs text-zinc-200 underline underline-offset-4 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40'
+    >
+      Manage addons
+    </Link>
+  );
+
+  let notice: ReactNode;
+  if (!enabled && data.length === 0) {
+    if (!primary) return null;
+    notice = <p>Reconnect to browse this catalog.</p>;
+  } else if (error && data.length === 0 && !isNoCapableAddonError(error)) {
+    notice = retryBanner;
+  } else if (data.length === 0 && (error || !isLoading)) {
+    if (!primary) return null;
+    notice = (
+      <>
+        <p>
+          {error
+            ? getErrorMessage(error)
+            : 'No titles available. Check your catalog addons or try again later.'}
+        </p>
+        {manageAddonsLink}
+      </>
+    );
+  } else if (!isLoading && data.length < minItems) {
+    return null;
+  }
+
+  return (
+    <HorizontalMediaRail
+      icon={icon}
+      title={titleHref ? <RailTitleLink to={titleHref} title={title} /> : title}
+      // Scroll memory keyed by the query — stable across remounts.
+      railId={`media-row:${queryKey.join(':')}`}
+      items={data}
+      isLoading={isLoading}
+      isPlaceholderData={isPlaceholderData}
+      notice={notice}
+      getItemKey={mediaCardRailKey}
+      renderItem={renderMediaCardRailItem}
+      headerContent={error && !notice && <div className='mt-3'>{retryBanner}</div>}
+      viewportClassName={cn(
+        'transition-opacity duration-200 motion-reduce:transition-none',
+        isPlaceholderData && 'opacity-60 delay-150',
+      )}
+    />
   );
 }

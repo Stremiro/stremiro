@@ -137,7 +137,7 @@ pub(super) const MAX_LIST_ICON_CHARS: usize = 16;
 /// live and restore paths agree on what fits.
 pub(super) const MAX_LIST_ID_CHARS: usize = 64;
 /// Live bounds on the lists domain — single owner for commands and backup import so
-/// a restore never exceeds what `create_list`/`add_to_list` accept.
+/// a restore never exceeds what `create_list`/`add_titles_to_list` accept.
 pub(super) const MAX_LISTS: usize = 128;
 pub(super) const MAX_LIST_ITEMS: usize = 2_000;
 
@@ -202,27 +202,6 @@ pub(super) fn load_lists_order(store: &DurableStore) -> Result<Vec<String>, Stri
         return Err(format!("Invalid {LISTS_ORDER_KEY} index."));
     }
     Ok(order)
-}
-
-/// Shared reorder merge for `reorder_list_items`/`reorder_lists`: the payload is a
-/// reorder, not a delete — omitted ids append in current order so a stale snapshot
-/// can't orphan stored keys. O(n+m) via hash sets.
-pub(super) fn reorder_known_ids(current: &[String], requested: Vec<String>) -> Vec<String> {
-    let mut remaining: HashSet<&str> = current.iter().map(String::as_str).collect();
-    let mut merged: Vec<String> = Vec::with_capacity(current.len());
-
-    for id in requested {
-        if remaining.remove(id.as_str()) {
-            merged.push(id);
-        }
-    }
-    for id in current {
-        if remaining.remove(id.as_str()) {
-            merged.push(id.clone());
-        }
-    }
-
-    merged
 }
 
 #[cfg(test)]

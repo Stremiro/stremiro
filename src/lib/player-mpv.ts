@@ -29,10 +29,12 @@ export async function listenMpvEvents(
 
 // mpv IPC goes through the allowlisted `player_mpv_*` commands — the webview only reaches backend-admitted verbs/properties.
 export function mpvCommand(
-  name: string,
-  args: readonly (string | number | boolean)[] = [],
+  command:
+    | { kind: 'togglePause' }
+    | { kind: 'load'; url: string; headers?: string }
+    | { kind: 'seek'; seconds: number },
 ): Promise<void> {
-  return invoke('player_mpv_command', { name, args });
+  return invoke('player_mpv_command', { command });
 }
 
 /** Rust appends `alang`/`slang`/selection options from the canonical language table. */
@@ -104,7 +106,7 @@ export function addSubtitleTrack(url: string, title: string, lang?: string): Pro
 }
 
 export function seekAbsoluteSeconds(seconds: number): Promise<void> {
-  return mpvCommand('seek', [seconds.toString(), 'absolute']);
+  return mpvCommand({ kind: 'seek', seconds });
 }
 
 export interface PlayerSeekTarget {

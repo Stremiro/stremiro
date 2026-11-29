@@ -202,14 +202,16 @@ export function usePlayerMpvLifecycle({
   const refreshPositionRef = useRef<(() => void) | null>(null);
   const requestPositionRefresh = useCallback(() => refreshPositionRef.current?.(), []);
   const applyAudioSettings = useEffectEvent(
-    (settings: Parameters<typeof setMpvAudioSettings>[0] = { audioDelay, nightMode }) =>
-      setMpvAudioSettings(settings).catch((error: unknown) => {
+    (settings?: Parameters<typeof setMpvAudioSettings>[0]) => {
+      if (!settings && audioDelay === 0 && !nightMode) return;
+      return setMpvAudioSettings(settings ?? { audioDelay, nightMode }).catch((error: unknown) => {
         if (!mountedRef.current || isDestroyedRef.current) return;
         notifyAction("Couldn't apply audio settings", {
           detail: getErrorMessage(error),
           tone: 'error',
         });
-      }),
+      });
+    },
   );
 
   // Per-key partial patches: a combined write would re-set `af` on every delay nudge, rebuilding mpv's filter chain.
@@ -589,7 +591,7 @@ export function usePlayerMpvLifecycle({
       const eofReadGeneration = eofGeneration;
       const streamError = recoverableStreamErrorRef.current;
       const seekTarget = getCallbacks().getSeekTarget();
-      try {
+      return (async () => {
         const {
           timePos,
           bufferedAhead,
@@ -653,7 +655,7 @@ export function usePlayerMpvLifecycle({
           // resolve) without benching an innocent source. Gates match the idle-dead verdict's.
           setError('The player stopped responding. Try again.');
         }
-      } finally {
+      })().finally(() => {
         positionPollInFlight = false;
         const requested = positionPollRequested;
         positionPollRequested = false;
@@ -663,7 +665,7 @@ export function usePlayerMpvLifecycle({
           // Keep the normal cadence while leaving no timer running during a slow native read.
           schedulePositionPoll(Math.max(0, nextPollDelay() - (performance.now() - startedAt)));
         }
-      }
+      });
     };
 
     refreshPositionRef.current = () => {
@@ -702,158 +704,146 @@ export function usePlayerMpvLifecycle({
         });
         if (cancelled) return;
 
-        // One parallel batch before loadfile — headers and listener registration are independent;
-        // allSettled so a listener rejection can't strand still-pending property writes.
-        const startupResults = await Promise.allSettled([
-          listenMpvEvents((event) => {
-            if (streamGone()) return;
+        const registeredUnlisten = await listenMpvEvents((event) => {
+          if (streamGone()) return;
 
-            if (event.event !== 'property-change') {
-              if (event.event === 'start-file') {
-                loadfileSent = true;
-              } else if (event.event === 'seek') {
+          if (event.event !== 'property-change') {
+            if (event.event === 'start-file') {
+              loadfileSent = true;
+            } else if (event.event === 'seek') {
+              previousNativePosition = null;
+              positionGeneration += 1;
+              seeking = true;
+              pendingEof = false;
+              eofGeneration += 1;
+              refreshPositionRef.current?.();
+            } else if (event.event === 'playback-restart') {
+              previousNativePosition = null;
+              positionGeneration += 1;
+              seeking = false;
+              playbackRestarted = true;
+              refreshPositionRef.current?.();
+              scheduleSurfaceRefresh();
+            } else if (
+              event.event === 'file-loaded' ||
+              event.event === 'audio-reconfig' ||
+              event.event === 'video-reconfig'
+            ) {
+              scheduleTrackRefresh();
+              scheduleSurfaceRefresh();
+            }
+            return;
+          }
+
+          const { name, data } = event;
+          if (!name) return;
+
+          if (name === 'current-tracks/audio/id' || name === 'current-tracks/sub/id') {
+            const switchWillRefresh = getCallbacks().onObservedTrackSelection(
+              name === 'current-tracks/audio/id' ? 'audio' : 'sub',
+              typeof data === 'number' ? data : null,
+            );
+            if (!switchWillRefresh) scheduleTrackRefresh();
+            return;
+          }
+
+          switch (name) {
+            case 'duration':
+              if (typeof data === 'number') {
+                setDuration(data);
+                durationRef.current = data;
+                void getCallbacks().applyResumeIfReady();
+              }
+              break;
+            case 'pause':
+              if (typeof data === 'boolean') {
                 previousNativePosition = null;
                 positionGeneration += 1;
-                seeking = true;
+                isPlayingRef.current = !data;
+                setIsPlaying(!data);
+                refreshPositionRef.current?.();
+              }
+              break;
+            case 'paused-for-cache':
+              if (typeof data === 'boolean') {
+                previousNativePosition = null;
+                positionGeneration += 1;
+                isBufferingRef.current = data;
+                setIsBuffering(data);
+                refreshPositionRef.current?.();
+              }
+              break;
+            case 'volume':
+              if (typeof data === 'number') applyNativeVolume(data);
+              break;
+            case 'mute':
+              if (typeof data === 'boolean') applyNativeMute(data);
+              break;
+            case 'speed':
+              if (typeof data === 'number') setPlaybackSpeed(data);
+              break;
+            case 'eof-reached':
+              if (data === false) {
                 pendingEof = false;
                 eofGeneration += 1;
-                refreshPositionRef.current?.();
-              } else if (event.event === 'playback-restart') {
-                previousNativePosition = null;
-                positionGeneration += 1;
-                seeking = false;
-                playbackRestarted = true;
-                refreshPositionRef.current?.();
-                scheduleSurfaceRefresh();
-              } else if (
-                event.event === 'file-loaded' ||
-                event.event === 'audio-reconfig' ||
-                event.event === 'video-reconfig'
-              ) {
-                scheduleTrackRefresh();
-                scheduleSurfaceRefresh();
+                getCallbacks().onEndedChange(false);
+                break;
               }
-              return;
-            }
-
-            const { name, data } = event;
-            if (!name) return;
-
-            if (name === 'current-tracks/audio/id' || name === 'current-tracks/sub/id') {
-              const switchWillRefresh = getCallbacks().onObservedTrackSelection(
-                name === 'current-tracks/audio/id' ? 'audio' : 'sub',
-                typeof data === 'number' ? data : null,
-              );
-              if (!switchWillRefresh) scheduleTrackRefresh();
-              return;
-            }
-
-            switch (name) {
-              case 'duration':
-                if (typeof data === 'number') {
-                  setDuration(data);
-                  durationRef.current = data;
-                  void getCallbacks().applyResumeIfReady();
+              if (data === true) {
+                pendingEof = true;
+                eofGeneration += 1;
+                refreshPositionRef.current?.();
+              }
+              break;
+            case 'idle-active':
+              if (data === true) {
+                idleActive = true;
+                handleIdleActive();
+              } else if (data === false) {
+                idleActive = false;
+                if (idleGraceTimer !== null) {
+                  clearTimeout(idleGraceTimer);
+                  idleGraceTimer = null;
                 }
-                break;
-              case 'pause':
-                if (typeof data === 'boolean') {
-                  previousNativePosition = null;
-                  positionGeneration += 1;
-                  isPlayingRef.current = !data;
-                  setIsPlaying(!data);
-                  refreshPositionRef.current?.();
+                if (idleDeadTimer !== null) {
+                  clearTimeout(idleDeadTimer);
+                  idleDeadTimer = null;
                 }
-                break;
-              case 'paused-for-cache':
-                if (typeof data === 'boolean') {
-                  previousNativePosition = null;
-                  positionGeneration += 1;
-                  isBufferingRef.current = data;
-                  setIsBuffering(data);
-                  refreshPositionRef.current?.();
-                }
-                break;
-              case 'volume':
-                if (typeof data === 'number') applyNativeVolume(data);
-                break;
-              case 'mute':
-                if (typeof data === 'boolean') applyNativeMute(data);
-                break;
-              case 'speed':
-                if (typeof data === 'number') setPlaybackSpeed(data);
-                break;
-              case 'eof-reached':
-                if (data === false) {
-                  pendingEof = false;
-                  eofGeneration += 1;
-                  getCallbacks().onEndedChange(false);
-                  break;
-                }
-                if (data === true) {
-                  pendingEof = true;
-                  eofGeneration += 1;
-                  refreshPositionRef.current?.();
-                }
-                break;
-              case 'idle-active':
-                if (data === true) {
-                  idleActive = true;
-                  handleIdleActive();
-                } else if (data === false) {
-                  idleActive = false;
-                  if (idleGraceTimer !== null) {
-                    clearTimeout(idleGraceTimer);
-                    idleGraceTimer = null;
-                  }
-                  if (idleDeadTimer !== null) {
-                    clearTimeout(idleDeadTimer);
-                    idleDeadTimer = null;
-                  }
-                }
-                break;
-              case 'core-idle':
-                if (data === false) {
-                  void getCallbacks().applyResumeIfReady();
-                }
-                break;
-            }
-          }).then((registeredUnlisten) => {
-            // Attach the moment registration resolves: a batch rejection or already-ran cleanup must not strand the subscription.
-            if (cancelled) {
-              registeredUnlisten();
-            } else {
-              unlisten = registeredUnlisten;
-            }
-          }),
-          setMpvProperties([
-            // Headers apply before loadfile; empty clears so secrets never leak — never log header values.
-            ['http-header-fields', activeStreamMpvHttpHeaderFields ?? ''],
-          ]),
-        ]);
-        for (const result of startupResults) {
-          if (result.status === 'rejected') throw result.reason;
+              }
+              break;
+            case 'core-idle':
+              if (data === false) {
+                void getCallbacks().applyResumeIfReady();
+              }
+              break;
+          }
+        });
+        if (cancelled) {
+          registeredUnlisten();
+          return;
         }
-        if (cancelled) return;
+        unlisten = registeredUnlisten;
 
         mpvInitializedRef.current = true;
-        setMpvSurfaceReady(true);
 
-        // Live refs after the init awaits — the `mpvInitializedRef` gate skips mid-init changes, so write the newest values.
-        const liveProperties: [string, number | boolean][] = [
-          ['sub-delay', subtitleSettingsRef.current.delay],
-          ['sub-pos', subtitleSettingsRef.current.pos],
-          ['sub-scale', subtitleSettingsRef.current.scale],
-        ];
+        // Live refs after the init awaits — only override mpv stock defaults (0, 100, 1, audioDelay=0, nightMode=false)
+        // or values that changed mid-init, and batch independent writes in one roundtrip before loadfile.
+        const liveProperties: [string, number | boolean][] = [];
+        if (subtitleSettingsRef.current.delay !== 0)
+          liveProperties.push(['sub-delay', subtitleSettingsRef.current.delay]);
+        if (subtitleSettingsRef.current.pos !== 100)
+          liveProperties.push(['sub-pos', subtitleSettingsRef.current.pos]);
+        if (subtitleSettingsRef.current.scale !== 1)
+          liveProperties.push(['sub-scale', subtitleSettingsRef.current.scale]);
         if (playbackSpeedRef.current !== 1.0)
           liveProperties.push(['speed', playbackSpeedRef.current]);
         if (volumeRef.current !== initialVolume) liveProperties.push(['volume', volumeRef.current]);
         if (isMutedRef.current !== initialMuted) liveProperties.push(['mute', isMutedRef.current]);
-        await setMpvPropertiesBestEffort(liveProperties);
-        if (cancelled) return;
-        await applyAudioSettings();
-        if (cancelled) return;
-        await applySubtitleAppearance();
+        await Promise.all([
+          liveProperties.length > 0 ? setMpvPropertiesBestEffort(liveProperties) : undefined,
+          applyAudioSettings(),
+          applySubtitleAppearance(),
+        ]);
         if (cancelled) return;
 
         // A tray hide during init may have paused an instance that did not exist yet.
@@ -865,9 +855,15 @@ export function usePlayerMpvLifecycle({
           if (cancelled) return;
         }
         getCallbacks().clearUiTimers();
-        await mpvCommand('loadfile', [activeStreamUrl, 'replace']);
+        await mpvCommand({
+          kind: 'load',
+          url: activeStreamUrl,
+          headers: activeStreamMpvHttpHeaderFields,
+        });
         loadfileSent = true;
         if (cancelled) return;
+        // Reveal surface layout after loadfile queues so margin/sub-visibility IPCs don't delay stream open.
+        setMpvSurfaceReady(true);
         schedulePositionPoll();
         void getCallbacks().applyResumeIfReady();
 

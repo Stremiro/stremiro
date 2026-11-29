@@ -1,12 +1,12 @@
 import {
+  Blocks,
   ChevronRight,
+  CirclePlay,
   Database,
   Keyboard,
   type LucideIcon,
   Palette,
-  Puzzle,
   RefreshCw,
-  Settings2,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
@@ -29,7 +29,7 @@ import { useAppUpdater } from '@/hooks/use-app-updater';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { usePlayerKeymap } from '@/hooks/use-app-ui-preferences';
-import { SLIDING_ACCENT_BAR_CLASS, useSlidingIndicator } from '@/hooks/use-sliding-indicator';
+import { useSlidingIndicator } from '@/hooks/use-sliding-indicator';
 import { ariaKeyShortcuts, formatBindingKey, PLAYER_ACTIONS } from '@/lib/player-keybindings';
 import {
   SUBTITLE_COLOR_OPTIONS,
@@ -48,6 +48,10 @@ import { UpdatesSection } from './updates';
 const loadAddonSettings = () =>
   import('./streaming').then((module) => ({ default: module.AddonSettings }));
 const AddonSettings = lazy(loadAddonSettings);
+
+function warmAddonSettings() {
+  void loadAddonSettings().catch(() => undefined);
+}
 
 interface SearchControl {
   label: string;
@@ -103,12 +107,8 @@ const NAV_GROUPS = [
         component: AppearanceSettings,
         label: 'Appearance',
         icon: Palette,
-        description: 'Profile, accent color, glow and tint targets.',
+        description: 'Accent color, glow and tint targets.',
         controls: [
-          {
-            label: 'Display name',
-            keywords: 'Profile username identity photo avatar picture',
-          },
           {
             label: 'Accent',
             keywords: `Reset Soft Vivid Custom accent color hex Pick a custom color ${ACCENT_PRESET_LABELS.join(' ')}`,
@@ -135,7 +135,7 @@ const NAV_GROUPS = [
         id: 'playback',
         component: PlaybackSettings,
         label: 'Playback',
-        icon: Settings2,
+        icon: CirclePlay,
         description: 'Languages, audio, spoilers, auto-play and auto-skip.',
         controls: [
           {
@@ -227,7 +227,7 @@ const NAV_GROUPS = [
         id: 'addons',
         component: AddonSettings,
         label: 'Addons',
-        icon: Puzzle,
+        icon: Blocks,
         description: 'Install, enable and reorder addons.',
         controls: [
           {
@@ -389,7 +389,7 @@ function SettingsSectionContent({
     target.dataset.settingHighlighted = '';
     target.focus({ preventScroll: true });
     if (document.activeElement !== target) contentRef.current.focus({ preventScroll: true });
-    target.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+    target.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
     const clearHighlight = () => delete target.dataset.settingHighlighted;
     const timer = window.setTimeout(clearHighlight, SEARCH_HIGHLIGHT_MS);
     return () => {
@@ -517,11 +517,11 @@ export function Settings() {
     // Desktop pins the shell to the viewport: the nav never moves on scroll or
     // section swaps, and only the section column scrolls.
     <div className='pl-[60px] lg:h-[calc(100dvh-2rem)] lg:overflow-hidden'>
-      <div className='mx-auto w-full max-w-[1480px] px-4 pb-12 pt-5 sm:px-6 lg:h-full lg:pt-7 xl:px-8'>
-        <div className='space-y-5 lg:grid lg:h-full lg:grid-cols-[204px_minmax(0,1fr)] lg:gap-7 lg:space-y-0 xl:gap-9'>
-          <div className='sticky top-8 z-30 -mx-4 min-w-0 space-y-3 border-b border-white/[0.07] bg-zinc-950/95 px-4 py-3 backdrop-blur-xl sm:-mx-6 sm:px-6 lg:static lg:mx-0 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-5 lg:space-y-0 lg:border-0 lg:border-r lg:border-white/[0.06] lg:bg-transparent lg:py-1 lg:pl-0 lg:pr-5 lg:backdrop-blur-none'>
+      <div className='mx-auto w-full max-w-[1480px] px-4 pb-12 pt-5 sm:px-6 lg:h-full lg:pb-5 xl:px-8'>
+        <div className='space-y-5 lg:grid lg:h-full lg:grid-cols-[196px_minmax(0,1fr)] lg:gap-6 lg:space-y-0 xl:gap-8'>
+          <div className='sticky top-8 z-30 -mx-4 min-w-0 space-y-3 border-b border-white/[0.07] bg-zinc-950/95 px-4 py-3 backdrop-blur-xl sm:-mx-6 sm:px-6 lg:static lg:mx-0 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:gap-4 lg:space-y-0 lg:border-0 lg:border-r lg:border-white/[0.06] lg:bg-transparent lg:py-1 lg:pl-0 lg:pr-5 lg:backdrop-blur-none'>
             <header className='flex shrink-0 items-baseline justify-between gap-3'>
-              <h1 className='text-[22px] font-semibold leading-none tracking-[-0.03em] text-white'>
+              <h1 className='page-heading-sheen text-[22px] font-semibold leading-[1.15] tracking-[-0.03em]'>
                 Settings
               </h1>
               {currentVersion ? (
@@ -548,45 +548,36 @@ export function Settings() {
               aria-label='Search settings'
               clearLabel='Clear settings search'
               wrapperClassName='w-full shrink-0'
-              className='h-10 rounded-lg border-white/[0.08] bg-white/[0.03] text-[14px] text-white shadow-none placeholder:text-zinc-500 focus-visible:border-(--accent-nav)/35 focus-visible:ring-(--accent-nav)/25'
+              className='h-10 rounded-md border-white/[0.09] bg-[#0c0c0f] text-[14px] text-white shadow-none placeholder:text-zinc-500 focus-visible:border-white/[0.22] focus-visible:ring-0'
             />
 
             <nav
               ref={navRef}
               aria-label='Settings sections'
-              className='relative isolate scrollbar-hide -mx-1 flex gap-2 overflow-x-auto overscroll-x-contain px-1 py-1 lg:mx-0 lg:min-h-0 lg:flex-1 lg:flex-col lg:gap-6 lg:overflow-x-clip lg:overflow-y-auto lg:overscroll-contain lg:px-0'
+              className='relative isolate scrollbar-hide -mx-1 flex gap-2 overflow-x-auto overscroll-x-contain px-1 py-1 lg:mx-0 lg:min-h-0 lg:flex-1 lg:flex-col lg:gap-4 lg:overflow-x-clip lg:overflow-y-auto lg:overscroll-contain lg:px-0'
             >
               {indicator && (
-                <>
-                  <span
-                    aria-hidden='true'
-                    className='nav-sliding-pill pointer-events-none absolute left-0 top-0 rounded-md bg-white/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
-                    style={{
-                      width: indicator.width,
-                      height: indicator.height,
-                      transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
-                    }}
-                  />
-                  <span
-                    aria-hidden='true'
-                    className={SLIDING_ACCENT_BAR_CLASS}
-                    style={{
-                      height: indicator.height - 20,
-                      transform: `translate3d(${indicator.left}px, ${indicator.top + 10}px, 0)`,
-                    }}
-                  />
-                </>
+                <span
+                  aria-hidden='true'
+                  className='nav-sliding-pill pointer-events-none absolute left-0 top-0 rounded-md bg-linear-to-r from-[rgb(var(--accent-nav-rgb)/0.16)] via-[rgb(var(--accent-nav-rgb)/0.05)] to-transparent'
+                  style={{
+                    width: indicator.width,
+                    height: indicator.height,
+                    transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+                  }}
+                />
               )}
               {/* Group wrappers stay unpositioned so item offsets keep resolving
                   against the nav for the sliding indicator. */}
               {NAV_GROUPS.map((group) => (
                 <div key={group.id} className='flex shrink-0 gap-1 lg:block'>
-                  <p className='hidden px-3 pb-2 pt-0.5 text-[12px] font-semibold uppercase tracking-[0.1em] text-zinc-400 lg:block'>
+                  <p className='hidden px-3 pb-1.5 pt-0.5 text-[11.5px] font-semibold uppercase tracking-[0.1em] text-zinc-400 lg:block'>
                     {group.caption}
                   </p>
                   <div className='flex gap-1 lg:flex-col lg:gap-0.5'>
                     {group.items.map((item) => {
                       const isActive = active === item.id;
+                      const preload = item.id === 'addons' ? warmAddonSettings : undefined;
                       return (
                         <button
                           key={item.id}
@@ -596,12 +587,8 @@ export function Settings() {
                           }}
                           type='button'
                           onClick={() => handleSectionChange(item.id)}
-                          onPointerEnter={
-                            item.id === 'addons' ? () => void loadAddonSettings() : undefined
-                          }
-                          onFocus={
-                            item.id === 'addons' ? () => void loadAddonSettings() : undefined
-                          }
+                          onPointerEnter={preload}
+                          onFocus={preload}
                           onKeyDown={handleNavKeyDown}
                           aria-current={isActive ? 'page' : undefined}
                           aria-label={
@@ -615,22 +602,24 @@ export function Settings() {
                               ? cn(
                                   'text-white',
                                   !indicator &&
-                                    'bg-white/[0.07] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]',
+                                    'bg-linear-to-r from-[rgb(var(--accent-nav-rgb)/0.16)] via-[rgb(var(--accent-nav-rgb)/0.05)] to-transparent',
                                 )
-                              : 'text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100 active:bg-white/[0.07]',
+                              : 'nav-accent-hover text-zinc-400 hover:text-zinc-100',
                           )}
                         >
                           <item.icon
                             aria-hidden='true'
                             className={cn(
-                              'size-4 shrink-0 transition-colors duration-150 motion-reduce:transition-none',
+                              'size-[18px] shrink-0 transition-colors duration-150 motion-reduce:transition-none',
                               isActive
                                 ? 'text-(--accent-nav)'
                                 : 'text-zinc-400 group-hover:text-zinc-100',
                             )}
-                            strokeWidth={1.75}
+                            strokeWidth={1.8}
                           />
-                          <span className='text-[15px] font-medium leading-none'>{item.label}</span>
+                          <span className='text-[14.5px] font-medium leading-none'>
+                            {item.label}
+                          </span>
                           {item.id === 'updates' && isUpdateAvailable ? (
                             <span
                               aria-hidden='true'
@@ -677,7 +666,7 @@ export function Settings() {
                         key={`${item.section.id}-${item.target ?? 'section'}`}
                         type='button'
                         onClick={() => openSearchResult(item)}
-                        className='group flex w-full items-center gap-3.5 px-4 py-4 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
+                        className='group flex w-full items-center gap-3.5 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
                       >
                         <span className='flex size-9 shrink-0 items-center justify-center'>
                           <item.section.icon

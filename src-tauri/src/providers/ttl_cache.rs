@@ -392,12 +392,20 @@ impl FetchFailureCooldown {
 }
 
 /// Transport failures retry and cool down the addon; deterministic failures only cache this request.
+#[derive(Debug)]
 pub(crate) enum FetchFailure {
     Retryable(String),
     Fatal(String),
+    Deferred(String),
 }
 
 impl FetchFailure {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::Retryable(message) | Self::Fatal(message) | Self::Deferred(message) => message,
+        }
+    }
+
     pub(crate) fn from_send_error(error: &reqwest::Error, message: String) -> Self {
         if error.is_redirect() || error.is_builder() {
             Self::Fatal(message)
@@ -517,6 +525,7 @@ impl FetchContract<'_> {
                     });
                     return Ok(value);
                 }
+                Err(FetchFailure::Deferred(error)) => return Err(error),
                 Err(FetchFailure::Fatal(error)) => {
                     self.cache_failure(key, &error, generation);
                     self.fetch_failures
@@ -628,6 +637,7 @@ mod tests {
                 assert!(match failure {
                     FetchFailure::Retryable(text) => retryable && text == message,
                     FetchFailure::Fatal(text) => !retryable && text == message,
+                    FetchFailure::Deferred(_) => false,
                 });
             }
         }

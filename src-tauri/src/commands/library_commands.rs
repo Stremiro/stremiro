@@ -188,14 +188,11 @@ pub async fn bulk_remove_from_library(app: AppHandle, ids: Vec<String>) -> Resul
 }
 
 #[command]
-pub async fn get_library(app: AppHandle) -> Result<Vec<MediaItem>, String> {
-    with_store(app, LIBRARY_STORE_FILE, |store| read_library_items(&store)).await
-}
-
-fn read_library_items(store: &DurableStore) -> Result<Vec<MediaItem>, String> {
-    let mut items: Vec<MediaItem> = load_library_map(store)?.into_values().collect();
-    items.sort_by_cached_key(|item| (item.title.to_lowercase(), item.id.clone()));
-    Ok(items)
+pub async fn get_library_ids(app: AppHandle) -> Result<Vec<String>, String> {
+    with_store(app, LIBRARY_STORE_FILE, |store| {
+        Ok(load_library_map(&store)?.into_keys().collect())
+    })
+    .await
 }
 
 #[derive(Default, Deserialize)]

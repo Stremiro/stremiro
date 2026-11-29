@@ -120,7 +120,8 @@ async fn resource_grace_waits_for_success_after_fast_failure() {
     let collected = collect_with_deadline(outcomes, Duration::from_millis(10), Result::is_ok).await;
     assert_eq!(collected, vec![Err(()), Ok(())]);
 
-    let (_stalled, stalled_url) = stalled_listener();
+    let (stalled, stalled_url) = stalled_listener();
+    stalled.set_nonblocking(true).unwrap();
     let server = TestHttpServer::new(vec![(
         200,
         r#"{"meta":{"id":"tt1","name":"Fallback","type":"movie"}}"#,
@@ -140,8 +141,14 @@ async fn resource_grace_waits_for_success_after_fast_failure() {
         assert_eq!(details.title, "Fallback");
         if attempt == 0 {
             assert!(elapsed >= super::META_HEDGE_DELAY + super::META_FALLBACK_GRACE);
+            assert!(stalled.accept().is_ok(), "the cold primary gets a request");
         } else {
             assert!(elapsed < super::META_HEDGE_DELAY);
+            assert_eq!(
+                stalled.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "a warm fallback must not reopen the stalled addon",
+            );
         }
     }
     assert!(client.meta_is_recent_straggler(&addons[0].url, "movie", "tt1"));
@@ -159,6 +166,48 @@ async fn resource_grace_waits_for_success_after_fast_failure() {
     );
     assert!(started.elapsed() < super::META_HEDGE_DELAY);
     assert_eq!(server.finish(), ["/meta/movie/tt1.json"]);
+}
+
+#[tokio::test]
+async fn genre_lookup_still_uses_primary_when_cached_fallback_has_no_genres() {
+    let primary = TestHttpServer::new(vec![(
+        200,
+        r#"{"meta":{"id":"tt1","name":"Primary","type":"movie","genres":["Drama"]}}"#,
+        None,
+    )]);
+    let fallback = TestHttpServer::new(vec![(
+        200,
+        r#"{"meta":{"id":"tt1","name":"Fallback","type":"movie"}}"#,
+        None,
+    )]);
+    let addons = [
+        addon_at(&primary.url, "primary", "Primary"),
+        addon_at(&fallback.url, "fallback", "Fallback"),
+    ];
+    let client = AddonResourceClient::new();
+    client
+        .fetch_meta(
+            &fallback.url,
+            "movie",
+            "tt1",
+            super::normalize_media_details,
+        )
+        .await
+        .unwrap();
+    client.note_meta_straggler(&primary.url, "movie", "tt1", client.cache_generation());
+
+    let details = super::fetch_meta_details_from_addons(
+        &client,
+        &addons,
+        "movie",
+        "tt1",
+        Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(details.title, "Primary");
+    assert_eq!(primary.finish(), ["/meta/movie/tt1.json"]);
+    assert_eq!(fallback.finish(), ["/meta/movie/tt1.json"]);
 }
 
 #[tokio::test]

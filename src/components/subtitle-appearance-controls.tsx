@@ -1,5 +1,11 @@
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, ChevronsUpDown } from 'lucide-react';
 import { type CSSProperties, useRef, useState } from 'react';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuTrigger,
+  RadioDropdownItem,
+} from '@/components/ui/dropdown-menu';
 import type { SubtitleColor, SubtitleEdge, SubtitleFont } from '@/lib/api';
 import {
   SUBTITLE_COLOR_OPTIONS,
@@ -19,7 +25,6 @@ interface SubtitleAppearancePatch {
 // One geometry for the two pickers and the B/I toggles — the row reads as a single strip.
 const CONTROL_CLASS =
   'flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.03] text-zinc-400 shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-colors duration-150 hover:border-white/[0.15] hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:cursor-wait disabled:opacity-35 motion-reduce:transition-none';
-const FIELD_LABEL_CLASS = 'mb-1.5 text-[12px] font-medium text-zinc-400';
 const CONTROL_OPEN_CLASS = 'border-white/[0.16] bg-white/[0.08] text-white hover:bg-white/[0.08]';
 const CONTROL_PRESSED_CLASS =
   'border-white/[0.18] bg-white/[0.12] text-white hover:bg-white/[0.15] hover:text-white';
@@ -63,13 +68,11 @@ function previewStyle(
  * unstyleable) or a nested popper (which would dismiss the player popover it sits in).
  */
 function OptionList<Value extends string>({
-  compact,
   label,
   onChange,
   options,
   value,
 }: {
-  compact: boolean;
   label: string;
   onChange: (value: Value) => void;
   options: readonly { value: Value; label: string; fontFamily?: string }[];
@@ -79,10 +82,7 @@ function OptionList<Value extends string>({
     <div
       role='group'
       aria-label={label}
-      className={cn(
-        'player-menu-swap scrollbar-hide grid gap-0.5 rounded-lg border border-white/[0.07] bg-black/25 p-1',
-        compact ? 'max-h-32 grid-cols-2 overflow-y-auto' : 'max-h-44 grid-cols-3 overflow-y-auto',
-      )}
+      className='player-menu-swap scrollbar-hide grid max-h-32 grid-cols-2 gap-0.5 overflow-y-auto rounded-lg border border-white/[0.07] bg-black/25 p-1'
     >
       {options.map((option) => {
         const isSelected = option.value === value;
@@ -95,7 +95,7 @@ function OptionList<Value extends string>({
             onClick={() => onChange(option.value)}
             className={cn(
               LIST_ITEM_CLASS,
-              compact ? 'h-8 text-[13px]' : 'h-9 text-[14px]',
+              'h-8 text-[13px]',
               isSelected ? 'bg-white/[0.1] text-white' : 'text-zinc-300',
             )}
           >
@@ -108,6 +108,76 @@ function OptionList<Value extends string>({
           </button>
         );
       })}
+    </div>
+  );
+}
+
+function SubtitleSelect<Value extends string>({
+  label,
+  ariaLabel,
+  value,
+  options,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  ariaLabel: string;
+  value: Value;
+  options: readonly { value: Value; label: string; fontFamily?: string; hex?: string }[];
+  disabled: boolean;
+  onChange: (value: Value) => void;
+}) {
+  const selected = options.find((option) => option.value === value);
+  const valueLabel = selected?.label ?? value;
+  return (
+    <div className='min-w-0 space-y-1.5'>
+      <span className='block text-[12px] font-medium text-zinc-400'>{label}</span>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button
+            type='button'
+            aria-label={`${ariaLabel}: ${valueLabel}`}
+            title={valueLabel}
+            disabled={disabled}
+            className='flex h-10 w-full min-w-0 items-center gap-2 rounded-md border border-white/[0.09] bg-[#0c0c0f] px-3 text-left text-[13.5px] font-medium text-zinc-200 transition-colors hover:border-white/[0.17] hover:bg-[#141418] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:opacity-40 data-[state=open]:border-white/[0.2] data-[state=open]:bg-[#141418] motion-reduce:transition-none'
+          >
+            {selected?.hex && (
+              <span
+                aria-hidden='true'
+                className='size-2.5 shrink-0 rounded-full ring-1 ring-white/20'
+                style={{ backgroundColor: selected.hex }}
+              />
+            )}
+            <span className='min-w-0 flex-1 truncate'>{valueLabel}</span>
+            <ChevronsUpDown aria-hidden='true' className='size-4 shrink-0 text-zinc-500' />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align='start'
+          className='max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] min-w-36'
+        >
+          {options.map((option) => (
+            <RadioDropdownItem
+              key={option.value}
+              checked={option.value === value}
+              style={{ fontFamily: option.fontFamily }}
+              onSelect={() => {
+                if (option.value !== value) onChange(option.value);
+              }}
+              className='gap-2 rounded-sm text-[13px]'
+            >
+              {option.hex && (
+                <span
+                  aria-hidden='true'
+                  className='size-3 shrink-0 rounded-full ring-1 ring-white/20'
+                  style={{ backgroundColor: option.hex }}
+                />
+              )}
+              {option.label}
+            </RadioDropdownItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }
@@ -156,10 +226,7 @@ export function SubtitleAppearanceControls({
       onClick={() => toggle(target)}
       className={cn(
         CONTROL_CLASS,
-        'min-w-0 justify-between pl-3 text-zinc-100',
-        compact
-          ? 'h-8 border-transparent bg-white/[0.06] pr-1.5 text-[13px]'
-          : 'h-10 pr-2.5 text-[14px]',
+        'h-8 min-w-0 justify-between border-transparent bg-white/[0.06] pl-3 pr-1.5 text-[13px] text-zinc-100',
         menuOpen && menu === target && CONTROL_OPEN_CLASS,
       )}
     >
@@ -196,13 +263,18 @@ export function SubtitleAppearanceControls({
       aria-label={label}
       disabled={disabled}
       onClick={() => onPatch(patch)}
-      className={cn(
-        CONTROL_CLASS,
+      className={
         compact
-          ? 'h-8 w-8 border-transparent bg-white/[0.06] text-[13px]'
-          : 'h-10 w-10 text-[14px]',
-        pressed && CONTROL_PRESSED_CLASS,
-      )}
+          ? cn(
+              CONTROL_CLASS,
+              'size-8 border-transparent bg-white/[0.06] text-[13px]',
+              pressed && CONTROL_PRESSED_CLASS,
+            )
+          : cn(
+              'flex size-10 items-center justify-center text-[14px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-(--accent-nav) disabled:opacity-40 motion-reduce:transition-none',
+              pressed && 'bg-(--accent-nav)/16 text-white',
+            )
+      }
     >
       <span aria-hidden='true' className={glyphClass}>
         {glyph}
@@ -211,84 +283,105 @@ export function SubtitleAppearanceControls({
   ));
   const fontPicker = picker('font', 'Subtitle font', selectedFont?.label ?? subtitleFont);
   const edgePicker = picker('edge', 'Subtitle edge style', selectedEdge?.label ?? subtitleEdge);
+  const sampleStyle = previewStyle(
+    subtitleFont,
+    subtitleColor,
+    subtitleEdge,
+    subtitleBold,
+    subtitleItalic,
+  );
+
+  if (!compact) {
+    return (
+      <div className='space-y-2.5'>
+        <div
+          aria-hidden='true'
+          className='relative flex h-14 w-full items-center justify-center overflow-hidden rounded-md border border-white/[0.08] bg-linear-to-b from-[#13151c] to-[#07080b] px-4'
+        >
+          <span
+            className='relative truncate text-center text-[15px] leading-snug'
+            style={sampleStyle}
+          >
+            We are running out of time.
+          </span>
+        </div>
+        <div className='grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2'>
+          <SubtitleSelect
+            label='Font'
+            ariaLabel='Subtitle font'
+            value={subtitleFont}
+            options={SUBTITLE_FONT_OPTIONS}
+            disabled={disabled}
+            onChange={(value) => onPatch({ subtitleFont: value })}
+          />
+          <SubtitleSelect
+            label='Edge'
+            ariaLabel='Subtitle edge style'
+            value={subtitleEdge}
+            options={SUBTITLE_EDGE_OPTIONS}
+            disabled={disabled}
+            onChange={(value) => onPatch({ subtitleEdge: value })}
+          />
+          <SubtitleSelect
+            label='Color'
+            ariaLabel='Subtitle color'
+            value={subtitleColor}
+            options={SUBTITLE_COLOR_OPTIONS}
+            disabled={disabled}
+            onChange={(value) => onPatch({ subtitleColor: value })}
+          />
+          <div className='shrink-0 space-y-1.5'>
+            <span className='block text-[12px] font-medium text-zinc-400'>Style</span>
+            <div
+              role='group'
+              aria-label='Subtitle emphasis'
+              className='flex shrink-0 divide-x divide-white/[0.09] overflow-hidden rounded-md border border-white/[0.09] bg-[#0c0c0f]'
+            >
+              {emphasisButtons}
+            </div>
+          </div>
+        </div>
+        <p className='text-[12px] leading-snug text-zinc-500'>
+          Styled (ASS) subtitles keep their original appearance.
+        </p>
+      </div>
+    );
+  }
 
   return (
-    <div className={compact ? 'space-y-2' : 'space-y-4'}>
+    <div className='space-y-2'>
       <div
         aria-hidden='true'
-        className={cn(
-          // Cinematic dark frame with lower-third placement so edge, shadow, and box
-          // styles read the way they appear over real video.
-          'relative flex justify-center overflow-hidden bg-[#050608]',
-          compact
-            ? 'h-12 items-center rounded-lg border border-white/[0.06] px-3'
-            : 'h-28 items-end rounded-xl border border-white/[0.075] px-5 pb-4 shadow-[inset_0_1px_0_rgb(255_255_255/0.04)]',
-        )}
+        className='relative flex h-12 items-center justify-center overflow-hidden rounded-lg border border-white/[0.06] bg-[#050608] px-3'
       >
         <span
           className='pointer-events-none absolute inset-0'
           style={{
-            background: compact
-              ? 'linear-gradient(180deg, rgba(24,28,36,0.55) 0%, rgba(7,8,11,0.92) 100%)'
-              : 'linear-gradient(168deg, rgba(26,31,42,0.72) 0%, rgba(14,16,22,0.84) 52%, rgba(5,6,8,0.96) 100%)',
+            background: 'linear-gradient(180deg, rgba(24,28,36,0.55) 0%, rgba(7,8,11,0.92) 100%)',
           }}
         />
-        {!compact && (
-          <span className='pointer-events-none absolute inset-x-0 top-0 h-px bg-linear-to-r from-transparent via-white/[0.09] to-transparent' />
-        )}
         <span className='pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-linear-to-t from-black/75 via-black/25 to-transparent' />
         <span
-          className={cn(
-            'relative text-center leading-snug',
-            compact ? 'truncate text-[14.5px]' : 'max-w-[34ch] text-[18px]',
-          )}
-          style={previewStyle(
-            subtitleFont,
-            subtitleColor,
-            subtitleEdge,
-            subtitleBold,
-            subtitleItalic,
-          )}
+          className='relative truncate text-center text-[14.5px] leading-snug'
+          style={sampleStyle}
         >
-          {compact ? 'We are running out of time.' : 'The signal came from beyond the horizon.'}
+          We are running out of time.
         </span>
       </div>
-      {compact ? (
-        <div className='grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.85fr)_auto_auto] items-center gap-1.5'>
-          {fontPicker}
-          {edgePicker}
-          {emphasisButtons}
-        </div>
-      ) : (
-        <div className='grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-3'>
-          <div className='min-w-0'>
-            <p className={FIELD_LABEL_CLASS}>Font</p>
-            {fontPicker}
-          </div>
-          <div className='min-w-0'>
-            <p className={FIELD_LABEL_CLASS}>Edge</p>
-            {edgePicker}
-          </div>
-          <div>
-            <p className={FIELD_LABEL_CLASS}>Style</p>
-            <div className='flex gap-2'>{emphasisButtons}</div>
-          </div>
-        </div>
-      )}
+      <div className='grid grid-cols-[minmax(0,1.25fr)_minmax(0,0.85fr)_auto_auto] items-center gap-1.5'>
+        {fontPicker}
+        {edgePicker}
+        {emphasisButtons}
+      </div>
       <div
         className={cn(
           'grid transition-[grid-template-rows,margin-top] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
-          menuOpen
-            ? compact
-              ? 'mt-2 grid-rows-[1fr]'
-              : 'mt-2.5 grid-rows-[1fr]'
-            : 'mt-0 grid-rows-[0fr]',
+          menuOpen ? 'mt-2 grid-rows-[1fr]' : 'mt-0 grid-rows-[0fr]',
         )}
       >
         <div className='min-h-0 overflow-hidden' inert={!menuOpen || disabled}>
           {menu === 'font' ? (
             <OptionList
-              compact={compact}
               label='Subtitle font'
               value={subtitleFont}
               options={SUBTITLE_FONT_OPTIONS}
@@ -299,7 +392,6 @@ export function SubtitleAppearanceControls({
             />
           ) : (
             <OptionList
-              compact={compact}
               label='Subtitle edge style'
               value={subtitleEdge}
               options={SUBTITLE_EDGE_OPTIONS}
@@ -312,11 +404,10 @@ export function SubtitleAppearanceControls({
         </div>
       </div>
       <div>
-        {!compact && <p className={FIELD_LABEL_CLASS}>Color</p>}
         <div
           role='group'
           aria-label='Subtitle color'
-          className={cn('flex flex-wrap items-center', compact ? 'gap-1.5' : 'gap-2.5')}
+          className='flex flex-wrap items-center gap-1.5'
         >
           {SUBTITLE_COLOR_OPTIONS.map((option) => {
             const isSelected = subtitleColor === option.value;
@@ -330,8 +421,7 @@ export function SubtitleAppearanceControls({
                 disabled={disabled}
                 onClick={() => onPatch({ subtitleColor: option.value })}
                 className={cn(
-                  'cursor-pointer rounded-full shadow-[inset_0_0_0_1px_rgba(0,0,0,0.35)] transition-[filter,box-shadow] duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:cursor-wait disabled:opacity-35 motion-reduce:transition-none',
-                  compact ? 'size-4' : 'size-6',
+                  'size-4 cursor-pointer rounded-full shadow-[inset_0_0_0_1px_rgba(0,0,0,0.35)] transition-[filter,box-shadow] duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:cursor-wait disabled:opacity-35 motion-reduce:transition-none',
                   isSelected
                     ? 'ring-2 ring-white/85 ring-offset-2 ring-offset-zinc-950'
                     : 'hover:brightness-125',
@@ -342,14 +432,7 @@ export function SubtitleAppearanceControls({
           })}
         </div>
       </div>
-      <p
-        className={cn(
-          'leading-snug',
-          compact
-            ? 'text-[11px] text-zinc-500'
-            : 'border-t border-white/[0.06] pt-3 text-[12px] text-zinc-400',
-        )}
-      >
+      <p className='text-[11px] leading-snug text-zinc-500'>
         Plain-text subtitles only. Styled (ASS) subtitles keep their own look.
       </p>
     </div>

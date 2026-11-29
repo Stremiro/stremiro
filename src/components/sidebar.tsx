@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Calendar, Home, type LucideIcon, Search, Settings, User } from 'lucide-react';
+import { CalendarDays, House, type LucideIcon, Search, Settings, UserRound } from 'lucide-react';
 import { type MouseEvent, type ReactNode, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router';
 import { ProfileAvatar } from '@/components/profile-avatar';
@@ -7,11 +7,11 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useAppUpdater } from '@/hooks/use-app-updater';
 import { useProfileAvatar } from '@/hooks/use-local-profile';
-import { SLIDING_ACCENT_BAR_CLASS, useSlidingIndicator } from '@/hooks/use-sliding-indicator';
+import { useSlidingIndicator } from '@/hooks/use-sliding-indicator';
 import { api } from '@/lib/api';
 import { focusSearchInput } from '@/lib/dom';
 import { currentPathWithSearch } from '@/lib/navigation';
-import { routeChunks } from '@/lib/route-chunks';
+import { warmRouteChunk } from '@/lib/route-chunks';
 import { prefetchSearchCatalog } from '@/lib/search-catalog';
 import { lastSearchFacets, lastSearchPath } from '@/lib/search-page-state';
 import { cn, scrollBehavior } from '@/lib/utils';
@@ -34,37 +34,24 @@ const SETTINGS_HREF = '/settings';
 const PROFILE_HREF = '/profile';
 const SEARCH_HREF = '/search';
 const NAV_ACTIVE_SURFACE_CLASS =
-  'bg-white/[0.07] ring-1 ring-inset ring-white/[0.08] shadow-[inset_0_1px_0_rgb(255_255_255/0.1)]';
+  'bg-linear-to-r from-[rgb(var(--accent-nav-rgb)/0.16)] via-[rgb(var(--accent-nav-rgb)/0.05)] to-transparent';
 
 const PRIMARY_NAV_ITEMS: SidebarNavItem[] = [
-  { icon: Home, label: 'Home', href: '/', shortcut: 'Alt+1' },
+  { icon: House, label: 'Home', href: '/', shortcut: 'Alt+1' },
   { icon: Search, label: 'Search', href: SEARCH_HREF, shortcut: 'Alt+2' },
-  { icon: Calendar, label: 'Calendar', href: '/calendar', shortcut: 'Alt+3' },
+  { icon: CalendarDays, label: 'Calendar', href: '/calendar', shortcut: 'Alt+3' },
 ];
 
 const SECONDARY_NAV_ITEMS: SidebarNavItem[] = [
   { icon: Settings, label: 'Settings', href: SETTINGS_HREF, shortcut: 'Alt+5' },
   {
-    icon: User,
+    icon: UserRound,
     label: 'Profile',
     href: PROFILE_HREF,
     matches: (pathname) => pathname === PROFILE_HREF || pathname === '/library',
     shortcut: 'Alt+4',
   },
 ];
-
-// Warm the target's lazy chunk on hover/focus; loaders are shared with App's
-// lazy() routes via routeChunks so they hit the same chunks.
-const ROUTE_CHUNK_WARMERS: Record<string, () => Promise<unknown>> = {
-  [SEARCH_HREF]: routeChunks.search,
-  '/calendar': routeChunks.calendar,
-  [SETTINGS_HREF]: routeChunks.settings,
-  [PROFILE_HREF]: routeChunks.profile,
-};
-
-function warmRouteChunk(href: string): void {
-  void ROUTE_CHUNK_WARMERS[href]?.().catch(() => undefined);
-}
 
 function isNavItemActive(item: SidebarNavItem, pathname: string) {
   const normalizedPathname = pathname.replace(/\/+$/, '') || '/';
@@ -86,30 +73,19 @@ function SidebarNavIndicator({
 }: Omit<ReturnType<typeof useNavIndicator>, 'navRef'>) {
   if (!indicator) return null;
   return (
-    <>
-      <span
-        aria-hidden='true'
-        className={cn(
-          'nav-sliding-pill pointer-events-none absolute left-0 top-0 rounded-lg',
-          NAV_ACTIVE_SURFACE_CLASS,
-        )}
-        style={{
-          width: indicator.width,
-          height: indicator.height,
-          transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
-          opacity: activeHref ? 1 : 0,
-        }}
-      />
-      <span
-        aria-hidden='true'
-        className={SLIDING_ACCENT_BAR_CLASS}
-        style={{
-          height: indicator.height - 20,
-          transform: `translate3d(0, ${indicator.top + 10}px, 0)`,
-          opacity: activeHref ? 1 : 0,
-        }}
-      />
-    </>
+    <span
+      aria-hidden='true'
+      className={cn(
+        'nav-sliding-pill pointer-events-none absolute left-0 top-0 rounded-md',
+        NAV_ACTIVE_SURFACE_CLASS,
+      )}
+      style={{
+        width: indicator.width,
+        height: indicator.height,
+        transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+        opacity: activeHref ? 1 : 0,
+      }}
+    />
   );
 }
 
@@ -166,7 +142,7 @@ export function Sidebar({ className }: SidebarProps) {
               : undefined
         }
         onIntent={() => {
-          warmRouteChunk(item.href);
+          if (item.href !== '/') warmRouteChunk(to);
           if (item.href === SETTINGS_HREF && !showUpdate) {
             void queryClient.prefetchQuery(api.launchAtLoginQueryOptions());
           }
@@ -195,7 +171,7 @@ export function Sidebar({ className }: SidebarProps) {
               name={identity.username}
               avatar={avatar}
               className={cn(
-                'h-[26px] w-[26px] ring-1 transition-shadow duration-150 motion-reduce:transition-none',
+                'h-[28px] w-[28px] ring-1 transition-shadow duration-150 motion-reduce:transition-none',
                 isActive ? 'ring-(--accent-nav)/70' : 'ring-white/15',
               )}
               fallbackClassName='bg-zinc-800 text-[11px] font-bold'
@@ -279,11 +255,6 @@ function SidebarNavButton({
 }: SidebarNavButtonProps) {
   return (
     <div ref={itemRef} className='relative flex w-full justify-center'>
-      <span
-        aria-hidden='true'
-        className='pointer-events-none absolute -left-2 top-[10px] h-6 w-[3px] rounded-r-full bg-(--accent-nav) transition-opacity duration-150'
-        style={{ opacity: isActive && !sharedIndicator ? 1 : 0 }}
-      />
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
@@ -291,11 +262,11 @@ function SidebarNavButton({
             variant='ghost'
             size='icon'
             className={cn(
-              'nav-switch-item group/nav relative h-11 w-full overflow-hidden rounded-lg [&_svg]:size-[22px] [&_svg]:transition-transform [&_svg]:duration-150 [&_svg]:ease-out active:[&_svg]:scale-[0.92] motion-reduce:active:[&_svg]:scale-100',
-              isActive && 'text-(--accent-nav) hover:bg-transparent hover:text-(--accent-nav)',
+              'nav-switch-item group/nav relative h-11 w-full overflow-hidden rounded-md hover:bg-transparent [&_svg]:size-[24px] [&_svg]:transition-transform [&_svg]:duration-150 [&_svg]:ease-out active:[&_svg]:scale-[0.94] motion-reduce:active:[&_svg]:scale-100',
+              isActive && 'text-(--accent-nav) hover:text-(--accent-nav)',
               isActive && !sharedIndicator && NAV_ACTIVE_SURFACE_CLASS,
               !isActive &&
-                'text-white/50 hover:bg-white/[0.05] hover:text-white/95 focus-visible:bg-white/[0.05] focus-visible:text-white',
+                'sidebar-accent-hover text-zinc-400 hover:text-zinc-100 focus-visible:text-white',
             )}
           >
             <Link

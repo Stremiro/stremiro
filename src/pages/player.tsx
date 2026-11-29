@@ -41,6 +41,7 @@ import {
   PlayerPauseResumeButton,
   PlayerUpNextCard,
 } from '@/components/player-state-overlays';
+import { RemoteImage } from '@/components/remote-image';
 import { Sidebar } from '@/components/sidebar';
 import { ContextMenu, ContextMenuTrigger } from '@/components/ui/context-menu';
 import { useAppUiPreferences, usePlayerKeymap } from '@/hooks/use-app-ui-preferences';
@@ -152,14 +153,89 @@ import {
   formatEpisodeHeading,
   formatSeasonEpisode,
   getEpisodeTitle,
+  isHttpUrl,
   isSeriesLikeMediaType,
   nonBlank,
+  prefersReducedMotion,
   type TimerHandle,
   withTimeout,
 } from '@/lib/utils';
 
 const PLAYBACK_READY_AUTO_HIDE_DELAY_MS = 2600;
 const POINTER_CONTROLS_IDLE_MS = 2400;
+const EXPAND_FLIP_MS = 215;
+const EXPAND_SPLASH_FADE_MS = 125;
+const EXPAND_FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+interface ExpandSplashOrigin {
+  key: number;
+  fromRect: MiniVideoRect;
+  exiting: boolean;
+}
+
+function ExpandHeroSplash({
+  fromRect,
+  backdropUrl,
+  fullscreen,
+  exiting,
+}: {
+  fromRect: MiniVideoRect;
+  backdropUrl?: string;
+  fullscreen: boolean;
+  exiting: boolean;
+}) {
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    if (!card || prefersReducedMotion()) return;
+    const targetRect = card.getBoundingClientRect();
+    if (targetRect.width <= 0 || targetRect.height <= 0) return;
+    const dx = Math.round(fromRect.x - targetRect.left);
+    const dy = Math.round(fromRect.y - targetRect.top);
+    const sx = fromRect.width / targetRect.width;
+    const sy = fromRect.height / targetRect.height;
+    const animation = card.animate(
+      [
+        {
+          transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`,
+        },
+        {
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+        },
+      ],
+      { duration: EXPAND_FLIP_MS, easing: EXPAND_FLIP_EASING, fill: 'none' },
+    );
+    return () => animation.cancel();
+  }, [fromRect]);
+
+  return (
+    <div
+      aria-hidden='true'
+      className={cn(
+        'pointer-events-none fixed bottom-0 right-0 z-30 overflow-hidden bg-black transition-opacity ease-out motion-reduce:transition-none',
+        fullscreen ? 'inset-0' : 'left-[60px] top-8',
+        exiting ? 'opacity-0' : 'opacity-100',
+      )}
+      style={{ transitionDuration: `${EXPAND_SPLASH_FADE_MS}ms` }}
+    >
+      <div
+        ref={cardRef}
+        className='relative h-full w-full origin-top-left overflow-hidden bg-[#0a0a0e]'
+      >
+        {backdropUrl && (
+          <RemoteImage
+            src={backdropUrl}
+            alt=''
+            loading='eager'
+            className='h-full w-full object-cover opacity-90'
+          />
+        )}
+        <div className='absolute inset-0 bg-linear-to-t from-black/55 via-black/15 to-black/25' />
+      </div>
+    </div>
+  );
+}
 // A cold addon resolve can take ~14s — past this the picker beats a blank loader.
 const NEXT_EPISODE_AUTO_RESOLVE_TIMEOUT_MS = 12_000;
 // Remaining seconds that count as credits when SkipDB has no tail segment.
@@ -346,6 +422,7 @@ export function Player() {
     setShowShortcuts(false);
   };
 
+  const settleVideoMarginsRef = useRef<(() => Promise<void>) | undefined>(undefined);
   const {
     isFullscreen,
     isPip,
@@ -357,6 +434,7 @@ export function Player() {
     toggleFullscreen,
   } = usePlayerViewportMode({
     onBeforeEnterFullscreen: handleBeforeEnterFullscreen,
+    onAfterViewportChange: () => settleVideoMarginsRef.current?.(),
     expanded: isExpanded,
   });
 
@@ -949,9 +1027,14 @@ export function Player() {
     // Reopen state: 0 stays valid, episode needs a season, start time positive.
     const safeFrom = resolveSafeInternalReturnPath(from);
     const safeOriginFrom = resolveSafeInternalReturnPath(originFrom);
-    const detailsTarget = safeFrom?.startsWith('/details/')
-      ? safeFrom
-      : buildDetailsRoute(effectiveResolveMediaType, id ?? '');
+    const detailsTarget = buildDetailsRoute(effectiveResolveMediaType, id ?? '');
+    const fromPathname = safeFrom?.split(/[?#]/, 1)[0];
+    const returnsToPlayingTitle =
+      !safeFrom ||
+      fromPathname === detailsTarget ||
+      (isSeriesLikeMediaType(effectiveResolveMediaType) &&
+        fromPathname ===
+          buildDetailsRoute(effectiveResolveMediaType === 'anime' ? 'series' : 'anime', id ?? ''));
     const reopenSelectorState: DetailsHistoryRouteState = {
       reopenStreamSelector: shouldReopenStreamSelector(),
     };
@@ -973,7 +1056,7 @@ export function Player() {
     // If the launch entry sits directly below the player, pop onto it — a replace
     // would stack a duplicate. History state can't ride a POP, so the reopen handoff uses the path-keyed stash.
     if (safeFrom && pathBelowTop() === safeFrom) {
-      if (safeFrom.startsWith('/details/')) {
+      if (returnsToPlayingTitle) {
         stashDetailsReturnState(safeFrom, reopenSelectorState);
       }
       navigateApp(-1);
@@ -982,7 +1065,7 @@ export function Player() {
 
     navigateApp(safeFrom ?? detailsTarget, {
       replace: true,
-      state: !safeFrom || safeFrom.startsWith('/details/') ? reopenSelectorState : undefined,
+      state: returnsToPlayingTitle ? reopenSelectorState : undefined,
     });
   }, [
     routeAbsoluteSeason,
@@ -1008,23 +1091,32 @@ export function Player() {
     }
   };
 
-  const { requestMarginApply: requestSurfaceRefresh, getExpandedVideoRect } =
-    usePlayerSurfaceLayout({
-      playerContainerRef,
-      activeStreamUrl,
-      mpvSurfaceReady,
-      isFullscreen,
-      isPip,
-      showErrorOverlay,
-      presentation: isExpanded ? 'expanded' : 'mini',
-    });
+  const {
+    requestMarginApply: requestSurfaceRefresh,
+    settleVideoMargins,
+    getExpandedVideoRect,
+  } = usePlayerSurfaceLayout({
+    playerContainerRef,
+    activeStreamUrl,
+    mpvSurfaceReady,
+    isFullscreen,
+    isPip,
+    showErrorOverlay,
+    presentation: isExpanded ? 'expanded' : 'mini',
+  });
+  useEffect(() => {
+    settleVideoMarginsRef.current = settleVideoMargins;
+  });
 
+  const expandHandoffRef = useRef(false);
   const applyMiniSurface = useMiniPlayerSurface({
     enabled: !isExpanded,
     videoRectRef: miniVideoRectRef,
     surfaceReady: mpvSurfaceReady,
     // The mini chrome unmounts a commit before the margin apply lands — hold the hole so a playing surface can't bleed desktop through.
-    holdHoleOnRelease: () => session !== null && window.location.pathname === session.playerPath,
+    holdHoleOnRelease: () =>
+      session !== null &&
+      (window.location.pathname === session.playerPath || expandHandoffRef.current),
   });
 
   const handleMiniVideoRectChange = (rect: MiniVideoRect | null) => {
@@ -1180,16 +1272,67 @@ export function Player() {
     prepareForPlayerNavigation();
   };
 
-  const expandPlayer = () => {
-    if (!session) return;
-    // Re-apply launch state (no remount); `from` rewrites to the expand origin so Back returns here.
-    navigateApp(session.playerPath, {
-      state: {
-        ...expandedSessionState(session, currentPathWithSearch()),
-        preserveTrayPause: true,
-      },
-    });
+  const expandFromMiniRef = useRef<(() => void) | null>(null);
+  const [expandSplash, setExpandSplash] = useState<ExpandSplashOrigin | null>(null);
+  const expandSplashIdRef = useRef(0);
+  const expandPlayer = useCallback(
+    (originRect?: MiniVideoRect) => {
+      if (!session) return;
+      const heroArt = backdrop ?? poster;
+      if (
+        !prefersReducedMotion() &&
+        originRect &&
+        originRect.width > 0 &&
+        originRect.height > 0 &&
+        isHttpUrl(heroArt)
+      ) {
+        expandSplashIdRef.current += 1;
+        setExpandSplash({ key: expandSplashIdRef.current, fromRect: originRect, exiting: false });
+      }
+      expandHandoffRef.current = true;
+      // Re-apply launch state (no remount); `from` rewrites to the expand origin so Back returns here.
+      navigateApp(session.playerPath, {
+        state: {
+          ...expandedSessionState(session, currentPathWithSearch()),
+          preserveTrayPause: true,
+        },
+      });
+    },
+    [backdrop, poster, session],
+  );
+  const triggerExpandFromMini = () => {
+    if (expandFromMiniRef.current) expandFromMiniRef.current();
+    else expandPlayer();
   };
+
+  const expandSplashKey = expandSplash?.key ?? null;
+  useEffect(() => {
+    if (!isExpanded || !expandHandoffRef.current) return;
+    let active = true;
+    let timer: number | undefined;
+    const startedAt = performance.now();
+    void Promise.resolve(settleVideoMarginsRef.current?.())
+      .catch(() => undefined)
+      .finally(() => {
+        if (!active) return;
+        expandHandoffRef.current = false;
+        if (expandSplashKey === null) return;
+        // Let the flight finish and the native surface land, then clear the artwork immediately.
+        const remaining = Math.max(0, EXPAND_FLIP_MS - (performance.now() - startedAt));
+        timer = window.setTimeout(() => {
+          setExpandSplash((current) =>
+            current?.key === expandSplashKey ? { ...current, exiting: true } : current,
+          );
+          timer = window.setTimeout(() => {
+            setExpandSplash((current) => (current?.key === expandSplashKey ? null : current));
+          }, EXPAND_SPLASH_FADE_MS);
+        }, remaining);
+      });
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [expandSplashKey, isExpanded]);
 
   // Minimize keeps the player mounted — save progress on the expanded→mini transition, not unmount.
   // Overlays close too: any route change docks, and a stale flag would reopen them on expand.
@@ -1200,6 +1343,8 @@ export function Player() {
     const wasExpanded = wasExpandedRef.current;
     wasExpandedRef.current = isExpanded;
     if (wasExpanded && !isExpanded) {
+      expandHandoffRef.current = false;
+      setExpandSplash(null);
       setShowEpisodes(false);
       setShowShortcuts(false);
       // Back abandons a pending next-episode resolve — its completion would navigate back into the expanded player.
@@ -1383,7 +1528,7 @@ export function Player() {
     if (isPlayingRef.current) seekWasPlayingRef.current = false;
     trayPause.publish(false);
     takeResumePause();
-    return isTerminalEof() ? restartPlayback() : mpvCommand('cycle', ['pause']);
+    return isTerminalEof() ? restartPlayback() : mpvCommand({ kind: 'togglePause' });
   };
 
   const openStreamSelectorForEpisode = (
@@ -1624,7 +1769,7 @@ export function Player() {
     // Expanded navigation retains the session; the docking effect owns its progress flush.
     prepareForPlayerNavigation(!isExpanded);
     navigateApp(buildDetailsRoute(type, id), {
-      replace: true,
+      replace: isExpanded,
       state:
         resolvedAbsoluteSeason !== undefined
           ? { from, season: resolvedAbsoluteSeason, episode: resolvedAbsoluteEpisode }
@@ -1924,7 +2069,7 @@ export function Player() {
     cycleAudioTrack,
     cycleSubtitles,
     durationRef,
-    expandPlayer,
+    expandPlayer: triggerExpandFromMini,
     stepVolume,
     hasEpisodes,
     isExpanded,
@@ -2239,16 +2384,20 @@ export function Player() {
   // PlayerHost renders the one loading screen from launch to first frame; the player only reports it.
   const loadingActionsRef = useRef<PlayerLoadingActions | null>(null);
   const sessionKey = session?.key ?? '';
+  const loadingCardMounted = !isPip && loadingOverlay.mounted && !error && !panelsOwnSurface;
   useLayoutEffect(() => {
+    if (!loadingCardMounted) return;
     loadingActionsRef.current = {
       chooseStream: openManualStreamFallback,
       back: () => void navigateBack(),
     };
+  });
+  useLayoutEffect(() => {
     publishPlayerLoading({
       sessionKey,
       backdropMounted: loadingBackdrop.mounted,
       backdropExiting: loadingBackdrop.exiting,
-      cardMounted: !isPip && loadingOverlay.mounted && !error && !panelsOwnSurface,
+      cardMounted: loadingCardMounted,
       cardExiting: loadingOverlay.exiting,
       headline: playerLoadingHeadline,
       detail: playerLoadingDetail,
@@ -2257,7 +2406,17 @@ export function Player() {
       context: playerLoadingContext,
       actions: loadingActionsRef,
     });
-  });
+  }, [
+    sessionKey,
+    loadingBackdrop.mounted,
+    loadingBackdrop.exiting,
+    loadingCardMounted,
+    loadingOverlay.exiting,
+    playerLoadingHeadline,
+    playerLoadingDetail,
+    playerLoadingStage,
+    playerLoadingContext,
+  ]);
   useEffect(() => () => clearPlayerLoading(sessionKey), [sessionKey]);
   // Same dissolve for the stall spinner.
   const bufferingOverlay = useDelayedUnmount(
@@ -2366,6 +2525,7 @@ export function Player() {
           dockOrigin={getExpandedVideoRect()}
           // Focus claims only on the dock transition — a docked session remount must not yank browse focus.
           claimFocusOnMount={hasExpanded}
+          expandTriggerRef={expandFromMiniRef}
           onVideoRectChange={handleMiniVideoRectChange}
           onPositionChange={setMiniPosition}
           onTogglePlay={() => void togglePlay().catch(() => undefined)}
@@ -2454,23 +2614,37 @@ export function Player() {
           onCopy={handleCopyStreamLink}
         />
       </ContextMenu>
-      {!isFullscreen && !isPip && (
+      {!isPip && (
         <div
           data-player-navigation
-          className='contents'
-          onPointerEnter={handleMouseLeave}
-          onMouseMove={(event) => event.stopPropagation()}
+          inert={isFullscreen || undefined}
+          aria-hidden={isFullscreen || undefined}
+          className={cn(
+            'fixed inset-x-0 top-0 z-85 transition-opacity duration-150 ease-out motion-reduce:transition-none',
+            isFullscreen ? 'pointer-events-none opacity-0' : 'pointer-events-auto opacity-100',
+          )}
+          onPointerEnter={isFullscreen ? undefined : handleMouseLeave}
+          onMouseMove={(event) => {
+            if (!isFullscreen) event.stopPropagation();
+          }}
         >
-          <DesktopTitlebar className='z-85 bg-linear-to-b from-black/70 via-black/35 to-transparent' />
+          <DesktopTitlebar className='bg-linear-to-b from-black/70 via-black/35 to-transparent' />
         </div>
       )}
-      {!isFullscreen && !isPip && (
+      {!isPip && (
         <div
           data-player-interactive
           data-player-navigation
-          className='fixed left-0 top-0 z-70 h-screen pointer-events-auto'
-          onPointerEnter={handleMouseLeave}
-          onMouseMove={(event) => event.stopPropagation()}
+          inert={isFullscreen || undefined}
+          aria-hidden={isFullscreen || undefined}
+          className={cn(
+            'fixed left-0 top-0 z-70 h-screen transition-opacity duration-150 ease-out motion-reduce:transition-none',
+            isFullscreen ? 'pointer-events-none opacity-0' : 'pointer-events-auto opacity-100',
+          )}
+          onPointerEnter={isFullscreen ? undefined : handleMouseLeave}
+          onMouseMove={(event) => {
+            if (!isFullscreen) event.stopPropagation();
+          }}
         >
           <Sidebar className='flex' />
         </div>
@@ -2517,11 +2691,12 @@ export function Player() {
         />
       )}
 
-      {!isFullscreen && !isPip && (
+      {!isPip && (
         <PlayerEdgeProgress
           clock={clock}
           duration={duration}
           visible={
+            !isFullscreen &&
             !chromeVisible &&
             hasPlaybackStarted &&
             duration > 0 &&
@@ -2529,6 +2704,17 @@ export function Player() {
             !hasEnded &&
             !idleOverlayVisible
           }
+        />
+      )}
+
+      {/* Brief hero splash when returning from mini player, gliding from the mini rect and dissolving once expanded margins settle. */}
+      {!isPip && expandSplash && !isLoading && !error && !panelsOwnSurface && (
+        <ExpandHeroSplash
+          key={expandSplash.key}
+          fromRect={expandSplash.fromRect}
+          backdropUrl={isHttpUrl(backdrop ?? poster) ? (backdrop ?? poster) : undefined}
+          fullscreen={isFullscreen}
+          exiting={expandSplash.exiting}
         />
       )}
 

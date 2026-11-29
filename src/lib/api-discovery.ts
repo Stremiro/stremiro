@@ -1,5 +1,4 @@
 import { queryOptions } from '@tanstack/react-query';
-import type { Channel } from '@tauri-apps/api/core';
 import type {
   BrowseGenres,
   CalendarRange,
@@ -14,7 +13,7 @@ import type {
   TitleCredits,
   UnairedEpisodesRequest,
 } from '@/lib/api';
-import { safeInvoke } from '@/lib/api-core';
+import { cancelStreamRequest, safeInvoke, withIpcProgress } from '@/lib/api-core';
 import {
   detailsCardQueryKey,
   detailsQueryKey,
@@ -37,7 +36,7 @@ async function invokeDiscoveryRequest<T>(
   signal.throwIfAborted();
   const requestId = crypto.randomUUID();
   const cancel = () => {
-    void safeInvoke<void>('cancel_stream_request', { requestId }).catch(() => {});
+    void cancelStreamRequest(requestId).catch(() => {});
   };
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -131,11 +130,20 @@ const getDetailsPrefetchBundle = (type: string, id: string) =>
     id,
   });
 
-const getCalendarEvents = (
+const getCalendarEvents = async (
   range: CalendarRange,
-  onCached: Channel<CalendarSchedule>,
+  onCached: (schedule: CalendarSchedule) => void,
   signal?: AbortSignal,
-) => invokeDiscoveryRequest<CalendarSchedule>('get_calendar_events', { range, onCached }, signal);
+) => {
+  signal?.throwIfAborted();
+  return withIpcProgress(onCached, (channel) =>
+    invokeDiscoveryRequest<CalendarSchedule>(
+      'get_calendar_events',
+      { range, onCached: channel },
+      signal,
+    ),
+  );
+};
 
 const getTitleCredits = (mediaType: string, id: string, imdbId?: string) =>
   safeInvoke<TitleCredits>('get_title_credits', { mediaType, id, imdbId });

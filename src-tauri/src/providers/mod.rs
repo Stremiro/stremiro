@@ -359,14 +359,20 @@ pub(crate) fn ensure_rustls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-pub(crate) fn build_provider_http_client(max_idle_per_host: Option<usize>) -> Client {
+pub(crate) fn provider_http_builder() -> reqwest::ClientBuilder {
     ensure_rustls_crypto_provider();
-    // Generic provider identity; the addon transport keeps its own Chrome version.
-    let mut builder = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+    Client::builder()
         .redirect(fetch_policy::ssrf_redirect_policy())
-        // Auto-Referer would carry credential-bearing addon paths/queries to redirect targets.
+        // Auto-Referer could carry a credential-bearing path or query to a redirect target.
         .referer(false)
+}
+
+pub(crate) fn build_provider_http_client(
+    max_idle_per_host: Option<usize>,
+) -> reqwest::Result<Client> {
+    // Generic provider identity; the addon transport keeps its own Chrome version.
+    let mut builder = provider_http_builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90));
@@ -375,8 +381,7 @@ pub(crate) fn build_provider_http_client(max_idle_per_host: Option<usize>) -> Cl
         builder = builder.pool_max_idle_per_host(max_idle_per_host);
     }
 
-    // Fail closed: a fallback client would silently drop the SSRF redirect policy.
-    builder.build().expect("provider HTTP client must build")
+    builder.build()
 }
 
 /// Shared disk-cache payload: `key` binds an enrichment file to its logical cache

@@ -74,7 +74,7 @@ export function SeasonProgressRail({
 }
 
 const SCROLL_BUTTON_CLASS =
-  'not-aria-disabled:pointer-events-auto flex h-9 w-9 items-center justify-center rounded-md border border-white/10 bg-black/50 text-white/70 backdrop-blur-xs transition-colors duration-150 not-aria-disabled:hover:bg-black/70 not-aria-disabled:hover:text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 aria-disabled:cursor-default aria-disabled:opacity-40';
+  'not-aria-disabled:pointer-events-auto flex h-8 w-8 items-center justify-center rounded-md text-zinc-300 transition-[color,background-color,transform,opacity] duration-150 ease-out not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white not-aria-disabled:active:scale-95 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 aria-disabled:cursor-default aria-disabled:opacity-25 motion-reduce:transition-none motion-reduce:active:scale-100';
 
 export function SeasonSwitcher({
   seasons,
@@ -277,7 +277,7 @@ export function SeasonSwitcher({
               aria-label={`Scroll seasons ${side}`}
               aria-disabled={!canScroll || undefined}
             >
-              <Icon className='h-4 w-4' />
+              <Icon className='h-[18px] w-[18px]' />
             </button>
           </div>
         ))}

@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bookmark,
   Check,
@@ -32,7 +32,6 @@ import {
 } from '@/lib/navigation';
 import { HoverTrailerPreview } from '@/components/hover-trailer-preview';
 import { InlineMenu, INLINE_MENU_EXIT_MS } from '@/components/inline-menu';
-import { CreateListDialog } from '@/components/list/list-editor-dialog';
 import { RemoteImage } from '@/components/remote-image';
 import { IndeterminateBar } from '@/components/ui/skeleton';
 import { WatchProgressStrip } from '@/components/watch-progress-strip';
@@ -51,16 +50,17 @@ import { useMediaPrimaryPlayback } from '@/hooks/use-media-primary-playback';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { usePointerIdle } from '@/hooks/use-pointer-idle';
 import { api, type MediaItem, WATCH_STATUS_LABELS, type WatchStatus } from '@/lib/api';
-import { pendingDetailsPrefetch, usePrefetchDetails } from '@/lib/details-prefetch';
+import { pendingDetailsPrefetch, prefetchDetailsOnOpen } from '@/lib/details-prefetch';
 import {
   buildDetailsRoute,
   resolvePlayerRouteMediaType,
   type PlayerRouteMediaType,
 } from '@/lib/player-navigation';
 import { usePlayerSession } from '@/lib/player-session';
-import { routeChunks, warmPlayerChunk } from '@/lib/route-chunks';
+import { warmDetailsChunk, warmPlayerChunk } from '@/lib/route-chunks';
 import { searchGenrePath } from '@/lib/search-page-state';
 import {
+  boundedMapSet,
   clearTimer,
   cn,
   isHttpUrl,
@@ -79,35 +79,69 @@ function warmSaveToCollectionPanel() {
   void loadSaveToCollectionPanel().catch(() => undefined);
 }
 
-function ratingToneClassName(score: number) {
-  if (score >= 70) return 'bg-emerald-400/[0.12] text-emerald-300 ring-emerald-300/20';
-  if (score >= 50) return 'bg-amber-400/[0.12] text-amber-200 ring-amber-300/20';
-  return 'bg-rose-400/[0.12] text-rose-300 ring-rose-300/20';
+const loadCreateListDialog = () => import('@/components/list/list-editor-dialog');
+const CreateListDialog = lazy(() =>
+  loadCreateListDialog().then((module) => ({ default: module.CreateListDialog })),
+);
+
+function warmCreateListDialog() {
+  void loadCreateListDialog().catch(() => undefined);
 }
 
-// Dwell gates addon requests; recently collapsed cards allow faster rail hops.
-const HOVER_EXPAND_DELAY_MS = 180;
-const HOVER_CHAIN_DELAY_MS = 70;
+function ratingToneClassName(score: number) {
+  if (score >= 70) return 'text-emerald-300';
+  if (score >= 50) return 'text-amber-200';
+  return 'text-rose-300';
+}
+
+const HOVER_EXPAND_DELAY_MS = 105;
+const HOVER_CHAIN_DELAY_MS = 24;
 const HOVER_CHAIN_WINDOW_MS = 1200;
+// Keep fast rail sweeps visual until the open card holds the pointer or focus.
+const HOVER_DATA_DWELL_MS = 120;
 // Module-scope by design: the chain window spans card instances and unmounts.
 let lastCardCollapseAt = 0;
 const MIN_PROGRESS_BAR_PERCENT = 2;
-const POPOUT_WIDTH_PX = 280;
-const POPOUT_EXIT_MS = 100;
+const POPOUT_WIDTH_PX = 296;
+const POPOUT_EXIT_MS = 65;
 // Bounds embeds spent on titles whose first trailers refuse embedding.
 const MAX_TRAILER_ATTEMPTS = 3;
 const TRAILER_ARM_MS = 100;
+const successfulHoverTrailers = new Map<string, { candidates: string; videoId: string }>();
 
-// Resting slot width shared by home rails and browse grids — cards render pixel-identical before hover.
-export const MEDIA_CARD_SLOT_CLASS_NAME = 'w-[170px] md:w-[190px]';
+// Universal resting card width shared across Home, Details ("More like this"), and browse rails.
+export const MEDIA_CARD_SLOT_CLASS_NAME = 'w-[174px] md:w-[192px]';
+export const MEDIA_CARD_SLOT_WIDTH_PX = 192;
 
-// Includes the 6px top margin; reserve room for status before its query resolves.
-export const MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX = 82;
-const MEDIA_CARD_TEXT_BLOCK_CLASS_NAME = 'mt-1.5 min-h-[76px] px-0.5 space-y-0.5';
+// Universal auto-fill grid sizing shared by Search, Profile Library/History, and Lists
+// so cards stay consistent with rails and leave clean breathing room for the 280px hover popout.
+export const MEDIA_CARD_GRID_GAP_PX = 16;
+export const MEDIA_CARD_GRID_ROW_GAP_PX = 28;
+const MEDIA_CARD_GRID_SM_BREAKPOINT_PX = 640;
+const MEDIA_CARD_GRID_MIN_WIDTH_PX = 176;
+const MEDIA_CARD_GRID_MIN_WIDTH_NARROW_PX = 150;
+export const MEDIA_CARD_GRID_CLASS_NAME =
+  'grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-4 gap-y-7 sm:grid-cols-[repeat(auto-fill,minmax(176px,1fr))]';
+
+export function getMediaCardGridColumnCount(viewportWidth: number, containerWidth: number): number {
+  const minItemWidth =
+    viewportWidth >= MEDIA_CARD_GRID_SM_BREAKPOINT_PX
+      ? MEDIA_CARD_GRID_MIN_WIDTH_PX
+      : MEDIA_CARD_GRID_MIN_WIDTH_NARROW_PX;
+  const width = containerWidth > 0 ? containerWidth : viewportWidth;
+  return Math.max(
+    1,
+    Math.floor((width + MEDIA_CARD_GRID_GAP_PX) / (minItemWidth + MEDIA_CARD_GRID_GAP_PX)),
+  );
+}
+
+// Includes the 10px top margin; reserve room for status before its query resolves.
+export const MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX = 88;
+const MEDIA_CARD_TEXT_BLOCK_CLASS_NAME = 'mt-2.5 min-h-[78px] px-0.5 space-y-1';
 const CARD_ICON_BUTTON_CLASS_NAME =
-  'group/collection flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 not-aria-disabled:hover:border-white/30 not-aria-disabled:active:bg-white/[0.14] motion-reduce:transition-none';
+  'group/collection flex h-9 w-9 shrink-0 items-center justify-center rounded-md transition-[color,background-color,transform] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 not-aria-disabled:active:scale-[0.94] not-aria-disabled:active:bg-white/[0.14] motion-reduce:transition-none motion-reduce:active:scale-100';
 const CARD_INACTIVE_ICON_BUTTON_CLASS_NAME =
-  'border-white/15 bg-white/[0.05] text-zinc-300 not-aria-disabled:hover:bg-white/[0.11] not-aria-disabled:hover:text-white';
+  'bg-transparent text-zinc-300 not-aria-disabled:hover:bg-white/[0.09] not-aria-disabled:hover:text-white';
 type CardPanel = 'details' | 'menu' | 'lists';
 
 // Shared rail callbacks for plain MediaCard rows — stable identities keep HorizontalMediaRail's memo from re-running.
@@ -238,7 +272,7 @@ interface MediaCardPosterProps {
   metaLine?: string;
   onPlay?: (event: ReactMouseEvent) => void | Promise<void>;
   playbackIntent: PlaybackIntent;
-  onPrefetchDetails?: () => void;
+  prefetchDetails: () => void;
   progress?: number;
   subtitle?: string;
   selectionMode?: boolean;
@@ -258,7 +292,7 @@ function MediaCardPoster({
   metaLine,
   onPlay,
   playbackIntent,
-  onPrefetchDetails,
+  prefetchDetails,
   progress,
   subtitle,
   selectionMode = false,
@@ -280,8 +314,9 @@ function MediaCardPoster({
   const poster = (
     <div
       className={cn(
-        'relative rounded-lg bg-zinc-900 ring-1 ring-white/[0.08] transition-shadow duration-150 motion-reduce:transition-none',
-        !selectionMode && 'group-hover/card:ring-white/20 group-focus-within/card:ring-white/20',
+        'relative rounded-md bg-zinc-900 shadow-[0_8px_20px_-12px_rgb(0_0_0/0.85)] ring-1 ring-white/[0.08] transition-[box-shadow] duration-100 ease-out motion-reduce:transition-none',
+        !selectionMode &&
+          'group-hover/card:shadow-[0_12px_26px_-12px_rgb(0_0_0/0.92)] group-hover/card:ring-white/[0.26] group-focus-within/card:ring-white/[0.26]',
         selectionMode &&
           isSelected &&
           'ring-2 ring-(--accent-nav) ring-offset-2 ring-offset-zinc-950',
@@ -289,11 +324,11 @@ function MediaCardPoster({
     >
       <div
         data-details-artwork
-        className='group/artwork relative aspect-2/3 overflow-hidden rounded-lg bg-zinc-900'
+        className='group/artwork relative aspect-2/3 overflow-hidden rounded-md bg-zinc-900 after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-md after:ring-1 after:ring-inset after:ring-white/[0.08] after:shadow-[inset_0_1px_0_rgb(255_255_255/0.12)]'
       >
         <div
           aria-hidden='true'
-          className='absolute inset-0 flex items-center justify-center px-4 text-center'
+          className='absolute inset-0 flex items-center justify-center bg-linear-to-b from-zinc-900 to-zinc-950 px-4 text-center'
         >
           <span
             dir='auto'
@@ -306,17 +341,21 @@ function MediaCardPoster({
           <RemoteImage
             src={item.poster}
             alt={item.title}
-            className='relative object-cover w-full h-full bg-zinc-900'
+            className='relative h-full w-full bg-zinc-900 object-cover'
             loading='lazy'
             fadeIn
           />
         ) : null}
+        <div
+          aria-hidden='true'
+          className='pointer-events-none absolute inset-x-0 bottom-0 h-1/4 bg-linear-to-t from-black/45 via-black/15 to-transparent'
+        />
         {isNewEpisode && <NewEpisodeBadge />}
         {selectionMode && (
           <SelectionCheck
             selected={isSelected}
             className={cn(
-              'absolute top-2.5 z-20 size-6 rounded-lg transition-[color,background-color,border-color,box-shadow,scale] duration-150 [&_svg]:size-3.5',
+              'absolute top-2.5 z-20 size-6 rounded-md transition-[color,background-color,border-color,box-shadow,scale] duration-150 [&_svg]:size-3.5',
               isNewEpisode ? 'right-2.5' : 'left-2.5',
               isSelected
                 ? 'shadow-md scale-100'
@@ -326,7 +365,7 @@ function MediaCardPoster({
         )}
 
         {subtitle && (
-          <div className='absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-md border border-white/15 bg-black/85 px-2 py-1.5 text-xs font-semibold leading-none tabular-nums text-white'>
+          <div className='absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[5px] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold leading-none tabular-nums text-white backdrop-blur-xs'>
             {onPlay && <Play aria-hidden='true' className='size-3 shrink-0 fill-current' />}
             {subtitle}
           </div>
@@ -343,38 +382,49 @@ function MediaCardPoster({
     </div>
   );
   // Fade-through: resting text never crossfades with the popout's differently sized text.
+  const typeLabel = mediaTypeLabel(item.type);
   const textBlock = (
     <div
       className={cn(
         MEDIA_CARD_TEXT_BLOCK_CLASS_NAME,
         'transition-opacity motion-reduce:transition-none',
-        expanded ? 'opacity-0 duration-0' : 'duration-150 delay-100 ease-out',
+        expanded ? 'opacity-0 duration-0' : 'duration-120 delay-50 ease-out',
       )}
     >
       <p
         dir='auto'
         title={item.title}
-        className='line-clamp-2 min-h-10 [overflow-wrap:anywhere] text-[14px] font-semibold leading-5 text-zinc-100'
+        className='line-clamp-2 [overflow-wrap:anywhere] text-[14.5px] font-semibold leading-[19.5px] tracking-[-0.015em] text-zinc-100/95 transition-colors duration-100 group-hover/card:text-white group-focus-within/card:text-white motion-reduce:transition-none'
       >
         {item.title}
       </p>
       {metaLine ? (
         <p
           title={metaLine}
-          className='truncate text-[13px] font-normal leading-4 tabular-nums text-zinc-400'
+          className='truncate text-[12.5px] font-medium leading-4 tabular-nums text-zinc-300/85'
         >
           {metaLine}
         </p>
-      ) : item.displayYear ? (
-        <p className='text-[13px] font-normal leading-4 text-zinc-400'>{item.displayYear}</p>
-      ) : null}
+      ) : (
+        <p className='flex items-center gap-1.5 truncate text-[12.5px] leading-4'>
+          {item.displayYear && (
+            <>
+              <span className='font-medium tabular-nums text-zinc-300/90'>{item.displayYear}</span>
+              <span aria-hidden='true' className='text-zinc-600'>
+                ·
+              </span>
+            </>
+          )}
+          <span className='font-normal text-zinc-400'>{typeLabel}</span>
+        </p>
+      )}
       {currentStatus ? (
-        <p className='flex items-center gap-1.5 text-[13px] leading-4 text-zinc-400'>
+        <p className='flex items-center gap-1.5 pt-0.5 text-[12px] font-medium leading-4 text-zinc-400'>
           <WatchStatusIcon status={currentStatus} className='size-3.5' strokeWidth={2.1} />
           {WATCH_STATUS_LABELS[currentStatus]}
         </p>
       ) : inLibrary ? (
-        <p className='flex items-center gap-1.5 text-[13px] leading-4 text-zinc-400'>
+        <p className='flex items-center gap-1.5 pt-0.5 text-[12px] font-medium leading-4 text-zinc-400'>
           <Library aria-hidden='true' className='size-3.5' strokeWidth={2.1} />
           In Library
         </p>
@@ -413,21 +463,18 @@ function MediaCardPoster({
         aria-busy={isPlayPending || undefined}
         className='block relative rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:ring-offset-2 focus-visible:ring-offset-background'
         onClick={(event) => {
-          if (event.detail === 0) onPrefetchDetails?.();
           void onPlay?.(event);
           navigateToDetailsMorph(
             event,
             detailsPath,
-            { state: { from: currentPathWithSearch() } },
+            { state: { from: currentPathWithSearch(), previewItem: item } },
             event.currentTarget.querySelector<HTMLElement>('[data-details-artwork]'),
+            prefetchDetails,
           );
         }}
-        onFocus={onPrefetchDetails}
         onPointerEnter={(event) => {
-          if (!onPlay && event.pointerType !== 'touch')
-            void routeChunks.details().catch(() => undefined);
+          if (!onPlay && event.pointerType !== 'touch') warmDetailsChunk();
         }}
-        onPointerDown={onPrefetchDetails}
       >
         {poster}
         {!onPlay && textBlock}
@@ -463,23 +510,26 @@ interface MediaCardActionOptions {
 }
 
 // Mounted with the overlay only, so resting cards stay free of the history/library observers and playback hook chain.
-function useMediaCardActions({
-  detailsRouteType,
-  isInLibraryOverride,
-  isPlayPending = false,
-  item,
-  launchOwnerMountedRef,
-  onLibraryRemove,
-  onPlay,
-  playbackIntent,
-  subtitle,
-}: MediaCardActionOptions) {
+function useMediaCardActions(
+  {
+    detailsRouteType,
+    isInLibraryOverride,
+    isPlayPending = false,
+    item,
+    launchOwnerMountedRef,
+    onLibraryRemove,
+    onPlay,
+    playbackIntent,
+    subtitle,
+  }: MediaCardActionOptions,
+  loadHoverData: boolean,
+) {
   // Where the user opened the surface — read once at mount so it holds no location subscription.
   const [from] = useState(currentPathWithSearch);
   const detailsPath = buildDetailsRoute(detailsRouteType, item.id);
 
   const historyQuery = useMediaResumeEntry(item.id, item.type, {
-    enabled: !onPlay,
+    enabled: !onPlay && loadHoverData,
   });
 
   const { isInLibrary, libraryActionLabel, libraryError, libraryReady } = useLibraryMembership(
@@ -568,6 +618,7 @@ interface MediaCardOverlayProps extends MediaCardActionOptions {
   onToggleListPicker: (event: ReactMouseEvent) => void;
   panel: CardPanel;
   popoverAlign: PopoverAlign;
+  prefetchDetails: () => void;
   progress?: number;
   removeFrom: string;
 }
@@ -588,11 +639,20 @@ function MediaCardOverlay({
   onToggleListPicker,
   panel,
   popoverAlign,
+  prefetchDetails,
   progress,
   removeFrom,
   ...actionOptions
 }: MediaCardOverlayProps) {
   const { detailsRouteType, item, onPlay } = actionOptions;
+  const [dwelled, setDwelled] = useState(false);
+  useEffect(() => {
+    if (exiting || dwelled) return;
+    const timer = window.setTimeout(() => setDwelled(true), HOVER_DATA_DWELL_MS);
+    return () => window.clearTimeout(timer);
+  }, [exiting, dwelled]);
+  const loadHoverData = dwelled && !exiting;
+
   const {
     collectionActions,
     detailsPath,
@@ -605,24 +665,24 @@ function MediaCardOverlay({
     libraryError,
     libraryReady,
     primaryActionLabel,
-  } = useMediaCardActions(actionOptions);
+  } = useMediaCardActions(actionOptions, loadHoverData);
   const { addItemToNewList, toggleLibrary } = collectionActions;
 
   // The id guard avoids a doomed IPC (Rust rejects empty ids); card payload only — hover never needs episodes.
   const cardDetailsOptions = api.cardDetailsQueryOptions(detailsRouteType, item.id);
-  const { data: details, isLoading: isDetailsLoading } = useQuery({
+  const { data: details, isPending: isDetailsPending } = useQuery({
     ...cardDetailsOptions,
     queryFn: async (context) =>
       (await pendingDetailsPrefetch(detailsRouteType, item.id))?.details ??
       cardDetailsOptions.queryFn!(context),
-    enabled: !!item.id.trim(),
+    enabled: loadHoverData && !!item.id.trim(),
   });
+  const popoutRef = useRef<HTMLDivElement>(null);
   const artworkRef = useRef<HTMLDivElement>(null);
 
-  const openDetails = (event: ReactMouseEvent<HTMLAnchorElement>) =>
-    navigateToDetailsMorph(event, detailsPath, { state: { from } }, artworkRef.current);
-
-  const { data: lists } = useListSummaries(item.id);
+  const { data: lists } = useListSummaries(item.id, {
+    enabled: !exiting && (dwelled || panel === 'lists'),
+  });
 
   const ratingScore = details?.ratingPercent;
   const runtime = details?.runtime;
@@ -632,40 +692,70 @@ function MediaCardOverlay({
   const lateGenrePills = genrePills.length > 0 && !item.genres?.length;
 
   const [trailerIndex, setTrailerIndex] = useState(0);
-  const skipTrailer = () => setTrailerIndex((index) => index + 1);
-  const trailerVideoId =
-    trailerIndex < MAX_TRAILER_ATTEMPTS ? details?.trailers?.[trailerIndex]?.id : undefined;
+  const skipTrailer = useCallback(() => setTrailerIndex((index) => index + 1), []);
+  const titleKey = `${item.type}:${item.id}`;
+  // Snapshot on open so recording a success cannot reorder the active preview.
+  const [successfulTrailer] = useState(() => successfulHoverTrailers.get(titleKey));
+  const candidates = details?.trailers?.slice(0, MAX_TRAILER_ATTEMPTS) ?? [];
+  const candidateKey = candidates.map((trailer) => trailer.id).join(':');
+  const firstTrailerId = candidates[0]?.id;
+  if (successfulTrailer?.candidates === candidateKey) {
+    const previousIndex = candidates.findIndex(
+      (trailer) => trailer.id === successfulTrailer.videoId,
+    );
+    if (previousIndex > 0) candidates.unshift(...candidates.splice(previousIndex, 1));
+  }
+  const trailerVideoId = candidates[trailerIndex]?.id;
   // Reduced-motion CSS cannot stop playback inside an iframe.
   const { session } = usePlayerSession();
   const reducedMotion = useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion);
-  const trailersEnabled = useTrailerPreviews() && !session && !reducedMotion;
+  const trailersEnabled =
+    useTrailerPreviews() && !session && !reducedMotion && !exiting && panel === 'details';
 
   // A still pointer over a playing trailer fades the remaining artwork chrome.
   const [trailerShowing, setTrailerShowing] = useState(false);
+  const onTrailerReveal = useCallback(
+    (revealed: boolean) => {
+      setTrailerShowing(revealed);
+      if (revealed && trailerVideoId) {
+        if (trailerVideoId === firstTrailerId) {
+          successfulHoverTrailers.delete(titleKey);
+        } else {
+          boundedMapSet(
+            successfulHoverTrailers,
+            titleKey,
+            { candidates: candidateKey, videoId: trailerVideoId },
+            128,
+          );
+        }
+      }
+    },
+    [candidateKey, firstTrailerId, titleKey, trailerVideoId],
+  );
   const { idle: pointerIdle, wake: wakePointer } = usePointerIdle();
-  const canPreview = trailersEnabled && Boolean(trailerVideoId);
+  const hideableTrailer = trailersEnabled && trailerShowing;
   useEffect(() => {
-    if (canPreview) wakePointer();
-  }, [canPreview, wakePointer]);
-  const hideArtworkChrome = trailersEnabled && trailerShowing && pointerIdle;
+    if (hideableTrailer) wakePointer();
+  }, [hideableTrailer, wakePointer]);
+  const hideArtworkChrome = hideableTrailer && pointerIdle;
   const menu = useDelayedUnmount(panel === 'menu', INLINE_MENU_EXIT_MS);
   const closeMenu = () => onPanelChange('details');
   const hasResumeActions = !!(onPlayNext || onMarkWatched);
 
   // A second dwell avoids mounting expensive embeds during quick card hops.
-  const [trailerArmed, setTrailerArmed] = useState(false);
+  const [armedVideoId, setArmedVideoId] = useState<string>();
   useEffect(() => {
-    setTrailerArmed(false);
+    setArmedVideoId(undefined);
     setTrailerShowing(false);
     if (!trailerVideoId || !trailersEnabled) return;
     let timer = 0;
     const syncVisibility = () => {
       window.clearTimeout(timer);
       if (document.hidden) {
-        setTrailerArmed(false);
+        setArmedVideoId(undefined);
         setTrailerShowing(false);
       } else {
-        timer = window.setTimeout(() => setTrailerArmed(true), TRAILER_ARM_MS);
+        timer = window.setTimeout(() => setArmedVideoId(trailerVideoId), TRAILER_ARM_MS);
       }
     };
     syncVisibility();
@@ -676,11 +766,33 @@ function MediaCardOverlay({
     };
   }, [trailerVideoId, trailersEnabled]);
 
-  // Metadata artwork fades in over the catalog artwork instead of swapping under the cursor.
-  const backdropLayers = [...new Set([item.backdrop, details?.backdrop].filter(isHttpUrl))];
-  if (!backdropLayers.length && !isDetailsLoading && isHttpUrl(item.poster)) {
-    backdropLayers.push(item.poster);
-  }
+  // Show catalog poster immediately when no catalog backdrop exists, then crossfade details backdrop over it.
+  const hasCatalogBackdrop = isHttpUrl(item.backdrop);
+  const backdropLayers = [
+    ...new Set(
+      [item.backdrop, !hasCatalogBackdrop ? item.poster : undefined, details?.backdrop].filter(
+        isHttpUrl,
+      ),
+    ),
+  ];
+
+  // Hand Details the exact backdrop already cached on this hover card so frame 1 paints at full opacity.
+  const openDetails = (event: ReactMouseEvent<HTMLAnchorElement>) =>
+    navigateToDetailsMorph(
+      event,
+      detailsPath,
+      {
+        state: {
+          from,
+          previewItem: {
+            ...item,
+            backdrop: backdropLayers[backdropLayers.length - 1] ?? item.backdrop,
+          },
+        },
+      },
+      popoutRef.current ?? artworkRef.current,
+      prefetchDetails,
+    );
 
   const isInAnyList = lists?.some((list) => list.contains_item) ?? false;
 
@@ -688,13 +800,14 @@ function MediaCardOverlay({
     <>
       {/* Center without transforming the text layer. */}
       <div
+        ref={popoutRef}
         id={expandedContentId}
         role='group'
         aria-label={`Actions for ${item.title}`}
         inert={exiting}
         className={cn(
-          'absolute top-0 z-20 flex max-h-full max-w-[86vw] select-none flex-col overflow-hidden rounded-xl border border-white/[0.12] bg-zinc-950 shadow-[0_14px_36px_-12px_rgb(0_0_0/0.8)] ring-1 ring-black/40 -outline-offset-2 group-has-[[data-media-card-poster]:focus-visible]/card:outline-2 group-has-[[data-media-card-poster]:focus-visible]/card:outline-white/40 motion-reduce:animate-none',
-          exiting ? 'pointer-events-none animate-surface-out' : 'animate-surface-in',
+          'absolute top-0 z-20 flex max-h-full max-w-[86vw] select-none flex-col overflow-hidden rounded-lg border border-white/[0.09] bg-[#101013] shadow-[0_24px_56px_-12px_rgb(0_0_0/0.94),0_6px_18px_-6px_rgb(0_0_0/0.75)] -outline-offset-2 group-has-[[data-media-card-poster]:focus-visible]/card:outline-2 group-has-[[data-media-card-poster]:focus-visible]/card:outline-white/40 motion-reduce:animate-none',
+          exiting ? 'pointer-events-none animate-card-popout-out' : 'animate-card-popout-in',
           popoverAlign === 'left' && 'left-0',
           popoverAlign === 'right' && 'right-0',
           popoverAlign === 'center' && 'left-1/2',
@@ -704,11 +817,14 @@ function MediaCardOverlay({
           marginLeft:
             popoverAlign === 'center' ? `calc(min(${POPOUT_WIDTH_PX}px, 86vw) / -2)` : undefined,
         }}
-        onPointerMove={canPreview ? wakePointer : undefined}
+        onPointerMove={hideableTrailer ? wakePointer : undefined}
       >
         <div
           ref={artworkRef}
-          className='group/artwork relative aspect-16/9 w-full shrink-0 overflow-hidden bg-zinc-900'
+          className={cn(
+            'group/artwork relative aspect-16/9 w-full shrink-0 overflow-hidden bg-zinc-900 transition-[max-height] duration-200 ease-out after:pointer-events-none after:absolute after:inset-0 after:z-10 after:shadow-[inset_0_1px_0_rgb(255_255_255/0.12)] motion-reduce:transition-none',
+            panel === 'lists' ? 'max-h-14 border-b border-white/[0.08]' : 'max-h-[166.5px]',
+          )}
         >
           {backdropLayers.map((src, index) => (
             <RemoteImage
@@ -717,25 +833,26 @@ function MediaCardOverlay({
               fallbackSrc={index === 0 && isHttpUrl(item.poster) ? item.poster : undefined}
               alt=''
               className='absolute inset-0 h-full w-full object-cover'
-              loading='lazy'
+              loading='eager'
               fadeIn
             />
           ))}
-          {trailerVideoId && trailerArmed && trailersEnabled && (
+          {trailerVideoId && armedVideoId === trailerVideoId && trailersEnabled && (
             <HoverTrailerPreview
+              key={trailerVideoId}
               videoId={trailerVideoId}
               onUnavailable={skipTrailer}
-              onRevealChange={setTrailerShowing}
+              onRevealChange={onTrailerReveal}
             />
           )}
           <div
             aria-hidden='true'
             className={cn(
-              'pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-linear-to-t from-zinc-950 via-zinc-950/30 to-transparent transition-opacity duration-300 motion-reduce:transition-none',
+              'pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-linear-to-t from-[#101013] via-[#101013]/65 to-transparent transition-opacity duration-500 ease-out motion-reduce:transition-none',
               hideArtworkChrome && 'opacity-0',
             )}
           />
-          {isNewEpisode && <NewEpisodeBadge hidden={hideArtworkChrome} />}
+          {isNewEpisode && panel !== 'lists' && <NewEpisodeBadge hidden={hideArtworkChrome} />}
           <a
             href={detailsPath}
             className='absolute inset-0'
@@ -746,20 +863,21 @@ function MediaCardOverlay({
               openDetails(event);
             }}
           />
-          {isPrimaryPending ? (
-            <PlaybackPendingOverlay />
-          ) : (
-            <ResumeProgressBar
-              progress={progress}
-              remaining={remainingLabel(metaLine, hideArtworkChrome)}
-            />
-          )}
-          {onRemoveFromContinue && !menu.mounted && (
+          {panel !== 'lists' &&
+            (isPrimaryPending ? (
+              <PlaybackPendingOverlay />
+            ) : (
+              <ResumeProgressBar
+                progress={progress}
+                remaining={remainingLabel(metaLine, hideArtworkChrome)}
+              />
+            ))}
+          {onRemoveFromContinue && !menu.mounted && panel !== 'lists' && (
             <button
               type='button'
               aria-label={`Remove ${item.title} from ${removeFrom}`}
               className={cn(
-                'absolute right-2 top-2 z-10 flex h-9 w-9 items-center justify-center rounded-lg bg-black/55 text-zinc-300 backdrop-blur-xs transition-[color,background-color,opacity] duration-300 hover:bg-black/75 hover:text-red-300 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 motion-reduce:transition-none',
+                'absolute right-2 top-2 z-10 flex h-9 w-9 items-center justify-center rounded-md bg-black/55 text-zinc-300 backdrop-blur-xs transition-[color,background-color,opacity] duration-300 hover:bg-black/75 hover:text-red-300 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 motion-reduce:transition-none',
                 hideArtworkChrome && 'opacity-0',
               )}
               onClick={onRemoveFromContinue}
@@ -769,17 +887,24 @@ function MediaCardOverlay({
           )}
         </div>
 
-        <div className='relative flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-gutter:stable_both-edges]'>
+        <div
+          className={cn(
+            'relative flex min-h-0 flex-1 flex-col',
+            panel === 'lists'
+              ? 'overflow-hidden'
+              : 'overflow-y-auto [scrollbar-gutter:stable_both-edges]',
+          )}
+        >
           {panel === 'lists' ? (
             <div
               data-media-card-picker
-              className='page-enter relative z-10 flex flex-1 flex-col p-3'
+              className='page-enter relative z-10 flex min-h-0 flex-1 flex-col px-2.5 pb-2.5 pt-2'
             >
-              <div className='mb-2 flex shrink-0 items-center gap-2'>
+              <div className='mb-1.5 flex shrink-0 items-center gap-1.5'>
                 <button
                   type='button'
                   aria-label='Back to actions'
-                  className='h-9 w-9 rounded-md flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30'
+                  className='flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30'
                   onClick={onToggleListPicker}
                 >
                   <ChevronLeft className='h-4 w-4' />
@@ -804,9 +929,9 @@ function MediaCardOverlay({
             </div>
           ) : (
             <>
-              <div className='sticky top-0 z-30 shrink-0 bg-zinc-950 px-3 pb-2.5 pt-3'>
+              <div className='sticky top-0 z-30 shrink-0 bg-[#101013] px-3.5 pb-2.5 pt-2'>
                 {/* Facts hug the title so a one-line title leaves no dead band above the actions. */}
-                <div className='flex flex-col gap-1.5'>
+                <div className='flex flex-col gap-1'>
                   <div className='flex items-start justify-between gap-2'>
                     {menu.mounted && (
                       <button
@@ -820,7 +945,7 @@ function MediaCardOverlay({
                     )}
                     <h3
                       dir='auto'
-                      className='min-w-0 flex-1 text-[15px] font-semibold leading-5 text-white line-clamp-2 [overflow-wrap:anywhere]'
+                      className='min-w-0 flex-1 text-[15px] font-semibold leading-5 tracking-[-0.015em] text-white line-clamp-2 [overflow-wrap:anywhere]'
                     >
                       {currentStatus && (
                         <WatchStatusIcon
@@ -839,35 +964,37 @@ function MediaCardOverlay({
                         {item.title}
                       </a>
                     </h3>
-                    {/* Reserve the badge width before metadata arrives so the title never rewraps. */}
-                    <div className='flex w-14 shrink-0 justify-end'>
-                      {ratingScore !== undefined && (
-                        <span
-                          className={cn(
-                            'flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] font-semibold leading-none tabular-nums ring-1 ring-inset animate-in fade-in duration-200 motion-reduce:animate-none',
-                            ratingToneClassName(ratingScore),
-                          )}
-                        >
-                          <Star aria-hidden='true' className='size-2.5 fill-current' />
-                          {ratingScore}%
-                        </span>
-                      )}
-                    </div>
+                    {/* Reserve the score width while metadata loads so titles don't rewrap, without leaving dead space when unrated. */}
+                    {(ratingScore !== undefined || (isDetailsPending && !!item.id.trim())) && (
+                      <div className='flex w-12 shrink-0 justify-end pt-0.5'>
+                        {ratingScore !== undefined && (
+                          <span
+                            className={cn(
+                              'flex items-center gap-1 text-[12px] font-semibold leading-none tabular-nums animate-in fade-in duration-200 motion-reduce:animate-none',
+                              ratingToneClassName(ratingScore),
+                            )}
+                          >
+                            <Star aria-hidden='true' className='size-3 fill-current' />
+                            {ratingScore}%
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* One fixed-height line: runtime/genres arrive async, so a growing row would shift
                     the actions out from under the cursor. A genre that doesn't fit wraps out of view whole. */}
-                  <div className='flex h-4 flex-wrap content-start items-center gap-x-1.5 overflow-hidden text-[13px] font-medium leading-4 whitespace-nowrap text-zinc-400'>
-                    <span className='text-zinc-200'>{mediaTypeLabel(item.type)}</span>
+                  <div className='flex h-[18px] flex-wrap content-start items-center gap-x-1.5 overflow-hidden text-[12.5px] font-normal leading-[18px] whitespace-nowrap text-zinc-400'>
+                    <span className='font-medium text-zinc-200'>{mediaTypeLabel(item.type)}</span>
                     {item.displayYear && (
                       <>
-                        <span className='text-zinc-700'>·</span>
-                        <span>{item.displayYear}</span>
+                        <span className='text-zinc-600'>·</span>
+                        <span className='tabular-nums text-zinc-300/90'>{item.displayYear}</span>
                       </>
                     )}
                     {runtime && (
                       <>
-                        <span className='text-zinc-700'>·</span>
+                        <span className='text-zinc-600'>·</span>
                         <span className='tabular-nums animate-in fade-in duration-300'>
                           {runtime}
                         </span>
@@ -875,8 +1002,10 @@ function MediaCardOverlay({
                     )}
                     {metaLine && (
                       <>
-                        <span className='text-zinc-700'>·</span>
-                        <span className='tabular-nums text-(--accent-prog)'>{metaLine}</span>
+                        <span className='text-zinc-600'>·</span>
+                        <span className='font-medium tabular-nums text-(--accent-prog)'>
+                          {metaLine}
+                        </span>
                       </>
                     )}
                     {genrePills.map((genre) => {
@@ -887,11 +1016,11 @@ function MediaCardOverlay({
                           href={genrePath}
                           onClick={(event) => navigateOnAnchorClick(event, genrePath)}
                           className={cn(
-                            'flex items-center gap-x-1.5 rounded-xs transition-colors hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40',
+                            'flex items-center gap-x-1.5 rounded-xs text-zinc-400 transition-colors duration-150 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40',
                             lateGenrePills && 'animate-in fade-in duration-300',
                           )}
                         >
-                          <span aria-hidden='true' className='text-zinc-700'>
+                          <span aria-hidden='true' className='text-zinc-600'>
                             ·
                           </span>
                           {genre}
@@ -905,7 +1034,7 @@ function MediaCardOverlay({
                 <div
                   inert={menu.mounted}
                   className={cn(
-                    'col-start-1 row-start-1 flex flex-col gap-2.5 px-3 pb-3 transition-opacity duration-150 ease-out motion-reduce:transition-none',
+                    'col-start-1 row-start-1 flex flex-col gap-2.5 px-3.5 pb-3.5 transition-opacity duration-150 ease-out motion-reduce:transition-none',
                     menu.mounted && 'invisible pointer-events-none opacity-0 duration-0',
                   )}
                 >
@@ -913,7 +1042,7 @@ function MediaCardOverlay({
                     <button
                       type='button'
                       data-media-card-primary
-                      className='accent-lattice flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-[14px] font-semibold tracking-[-0.005em] not-aria-disabled:hover:brightness-110 not-aria-disabled:active:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-act)/60 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950 aria-disabled:cursor-default aria-disabled:opacity-70 motion-reduce:transition-none'
+                      className='accent-lattice flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-[13.5px] font-semibold tracking-[-0.01em] transition-[filter,transform] duration-150 not-aria-disabled:hover:brightness-110 not-aria-disabled:active:scale-[0.98] not-aria-disabled:active:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-act)/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#101013] aria-disabled:cursor-default aria-disabled:opacity-70 motion-reduce:transition-none motion-reduce:active:scale-100'
                       onPointerEnter={warmPlayerChunk}
                       onFocus={warmPlayerChunk}
                       onClick={handlePrimaryAction}
@@ -959,7 +1088,7 @@ function MediaCardOverlay({
                       className={cn(
                         CARD_ICON_BUTTON_CLASS_NAME,
                         isInAnyList
-                          ? 'border-white/20 bg-white/[0.12] text-white hover:bg-white/[0.16]'
+                          ? 'bg-white/[0.1] text-white hover:bg-white/[0.15]'
                           : CARD_INACTIVE_ICON_BUTTON_CLASS_NAME,
                       )}
                       aria-label='Add to List'
@@ -981,22 +1110,21 @@ function MediaCardOverlay({
                     </button>
                   </div>
 
-                  <p
-                    dir='auto'
-                    className={cn(
-                      'min-h-10 text-[13px] leading-5 line-clamp-2',
-                      synopsis ? 'text-zinc-300' : 'text-zinc-500',
-                    )}
-                  >
-                    {synopsis || 'No synopsis available yet.'}
-                  </p>
+                  {synopsis && (
+                    <p
+                      dir='auto'
+                      className='text-[12.5px] leading-[18.5px] text-zinc-400 line-clamp-2'
+                    >
+                      {synopsis}
+                    </p>
+                  )}
                 </div>
                 {/* Both panels share a grid cell so actions can grow without squeezing into the synopsis. */}
                 <InlineMenu
                   presence={menu}
                   label={`More actions for ${item.title}`}
                   layout='flow'
-                  className='col-start-1 row-start-1 self-start bg-zinc-950 pt-0'
+                  className='col-start-1 row-start-1 self-start bg-[#101013] pt-0'
                   onAction={closeMenu}
                   actions={[
                     onPlayNext && {
@@ -1043,12 +1171,16 @@ function MediaCardOverlay({
         </div>
       </div>
 
-      {/* Create-list dialog lives in the overlay — the picker lock holds the card open until the dialog closes. */}
-      <CreateListDialog
-        open={createListOpen}
-        onOpenChange={onCreateListOpenChange}
-        onCreated={addItemToNewList}
-      />
+      {/* Create-list dialog mounts only when opened so hover overlays skip Radix Dialog + mutation setup. */}
+      {createListOpen && (
+        <Suspense fallback={null}>
+          <CreateListDialog
+            open={createListOpen}
+            onOpenChange={onCreateListOpenChange}
+            onCreated={addItemToNewList}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -1077,9 +1209,11 @@ export function MediaCard({
 }: MediaCardProps) {
   const expandedContentId = useId();
   const detailsRouteType = resolvePlayerRouteMediaType(item.type);
-  const prefetchDetails = usePrefetchDetails(item.id, item.type);
+  const queryClient = useQueryClient();
+  const prefetchDetails = () =>
+    prefetchDetailsOnOpen(queryClient, { mediaId: item.id, mediaType: detailsRouteType });
 
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded, expandedRef] = useSyncedState(false);
   const [popoverAlign, setPopoverAlign] = useState<PopoverAlign>('center');
   const [panel, setPanelState, panelRef] = useSyncedState<CardPanel>('details');
   const [createListOpen, setCreateListOpenState, createListOpenRef] = useSyncedState(false);
@@ -1097,10 +1231,10 @@ export function MediaCard({
 
   const collapseCard = useCallback(() => {
     clearExpandTimer();
-    lastCardCollapseAt = Date.now();
+    if (expandedRef.current) lastCardCollapseAt = Date.now();
     setExpanded(false);
     setPanelState('details');
-  }, [clearExpandTimer, setPanelState]);
+  }, [clearExpandTimer, expandedRef, setExpanded, setPanelState]);
 
   const prepareRemovalFocus = () => {
     const card = cardRef.current;
@@ -1120,9 +1254,9 @@ export function MediaCard({
     for (let scope: HTMLElement | null = section; !target && scope; scope = scope.parentElement) {
       target = scope.querySelector<HTMLElement>('h1, h2');
     }
-    target ??= section;
-    if (target.tabIndex < 0) target.tabIndex = -1;
-    target.focus({ preventScroll: true });
+    const focusTarget = target ?? section;
+    if (focusTarget.tabIndex < 0) focusTarget.tabIndex = -1;
+    focusTarget.focus({ preventScroll: true });
   };
 
   const handleRemoveFromHistory = (event: ReactMouseEvent) => {
@@ -1168,7 +1302,7 @@ export function MediaCard({
 
   const expandCard = () => {
     clearExpandTimer();
-    void routeChunks.details().catch(() => undefined);
+    warmDetailsChunk();
     setPopoverAlign(resolvePopoverAlign());
     setExpanded(true);
   };
@@ -1243,7 +1377,9 @@ export function MediaCard({
   const toggleListPicker = (e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    setPanelState(panelRef.current === 'lists' ? 'details' : 'lists');
+    const nextPanel = panelRef.current === 'lists' ? 'details' : 'lists';
+    if (nextPanel === 'lists') warmCreateListDialog();
+    setPanelState(nextPanel);
   };
 
   const handleCreateListOpenChange = (open: boolean) => {
@@ -1322,6 +1458,7 @@ export function MediaCard({
         if (event.pointerType !== 'touch') scheduleExpand();
       }}
       onPointerLeave={handleMouseLeave}
+      onPointerCancel={handleMouseLeave}
       onFocus={(event) => {
         if (event.target instanceof HTMLElement && event.target.matches(':focus-visible'))
           scheduleExpand();
@@ -1343,7 +1480,7 @@ export function MediaCard({
     >
       <div
         className={cn(
-          'transition-opacity duration-150 ease-out motion-reduce:transition-none',
+          'transition-opacity duration-75 ease-out motion-reduce:transition-none',
           !selectionMode && expanded && 'pointer-events-none opacity-0',
         )}
       >
@@ -1359,7 +1496,7 @@ export function MediaCard({
           metaLine={metaLine}
           onPlay={onPlay}
           playbackIntent={playbackIntent}
-          onPrefetchDetails={onPlay ? undefined : prefetchDetails}
+          prefetchDetails={prefetchDetails}
           progress={progress}
           subtitle={subtitle}
           selectionMode={selectionMode}
@@ -1392,6 +1529,7 @@ export function MediaCard({
           onRemoveFromContinue={onRemoveFromContinue ? handleRemoveFromHistory : undefined}
           onToggleListPicker={toggleListPicker}
           popoverAlign={popoverAlign}
+          prefetchDetails={prefetchDetails}
           progress={progress}
           removeFrom={removeFrom}
           subtitle={subtitle}
@@ -1404,13 +1542,10 @@ export function MediaCard({
 export function MediaCardSkeleton() {
   return (
     <div aria-hidden='true' className='animate-pulse motion-reduce:animate-none'>
-      <div className='aspect-2/3 rounded-lg border border-white/5 bg-zinc-900/50' />
+      <div className='aspect-2/3 rounded-md border border-white/5 bg-zinc-900/50' />
       <div className={MEDIA_CARD_TEXT_BLOCK_CLASS_NAME}>
-        <div className='h-10 space-y-1'>
-          <div className='h-4 w-3/4 rounded-md bg-zinc-900/40' />
-          <div className='h-4 w-1/2 rounded-md bg-zinc-900/30' />
-        </div>
-        <div className='h-4 w-1/3 rounded-md bg-zinc-900/30' />
+        <div className='h-4 w-3/4 rounded-md bg-zinc-900/45' />
+        <div className='h-3.5 w-1/2 rounded-md bg-zinc-900/30' />
       </div>
     </div>
   );

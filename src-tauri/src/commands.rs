@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{command, AppHandle, Manager, State};
 
 mod addon_registry;
+pub(crate) mod addon_settings;
 pub(crate) mod app_links;
 pub(crate) mod app_shell_commands;
 pub(crate) mod app_update_commands;
@@ -24,6 +25,7 @@ pub(crate) mod list_commands;
 mod list_helpers;
 pub(crate) mod media_commands;
 mod media_normalization;
+mod media_schedule;
 mod media_type;
 pub(crate) mod playback_preferences_commands;
 pub(crate) mod playback_state;
@@ -160,21 +162,37 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
+    run_blocking_until(deadline, operation)
+        .await
+        .map_err(|error| match error {
+            BlockingWorkerError::TimedOut => timeout_message.to_string(),
+            BlockingWorkerError::Join(error) => {
+                format!("Background persistence task failed: {error}")
+            }
+        })?
+}
+
+pub(crate) enum BlockingWorkerError {
+    TimedOut,
+    Join(tauri::Error),
+}
+
+/// Any gate or input captured by `operation` stays with the worker until it finishes.
+pub(crate) async fn run_blocking_until<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BlockingWorkerError> {
     let mut task = tauri::async_runtime::spawn_blocking(move || {
-        // Abort can race a queued worker starting; expired work must not mutate stores.
-        if tokio::time::Instant::now() >= deadline {
-            return Err(timeout_message.to_string());
-        }
-        operation()
+        (tokio::time::Instant::now() < deadline)
+            .then(operation)
+            .ok_or(BlockingWorkerError::TimedOut)
     });
     match tokio::time::timeout_at(deadline, &mut task).await {
-        Ok(result) => {
-            result.map_err(|error| format!("Background persistence task failed: {}", error))?
-        }
+        Ok(result) => result.map_err(BlockingWorkerError::Join)?,
         Err(_) => {
             // Abort cancels queued work; running blocking work cannot be cancelled.
             task.abort();
-            Err(timeout_message.to_string())
+            Err(BlockingWorkerError::TimedOut)
         }
     }
 }

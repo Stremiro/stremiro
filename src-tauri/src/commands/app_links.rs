@@ -1,7 +1,7 @@
 //! `stremiro://` links arrive from argv, browsers, and chat pastes, so every link is untrusted.
 //! A link can only open a details page or prefill the addon add box; adding stays a user click.
 
-use super::config_commands::MAX_ADDON_URL_INPUT_CHARS;
+use super::addon_settings::MAX_ADDON_URL_INPUT_CHARS;
 use super::config_store::{normalize_addon_url, strip_ascii_prefix_ignore_case};
 use crate::providers::fetch_policy::is_blocked_ip_literal;
 use serde::Serialize;
@@ -103,12 +103,14 @@ fn parse_link_coordinate(segment: &str) -> Option<u32> {
 fn parse_addon_link(link: &str) -> Option<AppLink> {
     let url = normalize_addon_url(link).ok().flatten()?;
     let parsed = reqwest::Url::parse(&url).ok()?;
-    (parsed.scheme() == "https" && parsed.host_str().is_some_and(is_public_host))
-        .then_some(AppLink::Addon { url })
+    (parsed.scheme() == "https" && is_public_host(&parsed)).then_some(AppLink::Addon { url })
 }
 
-fn is_public_host(host: &str) -> bool {
-    if is_blocked_ip_literal(host) {
+fn is_public_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_blocked_ip_literal(url) {
         return false;
     }
     if host.starts_with('[') {

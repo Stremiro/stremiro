@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api, type DetailsPrefetchBundle } from '@/lib/api';
 import { getWatchProgressEpoch, getWatchProgressSnapshotRevision } from '@/lib/api-cache';
 import { resolvePlayerRouteMediaType } from '@/lib/player-navigation';
-import { routeChunks } from '@/lib/route-chunks';
+import { warmDetailsChunk } from '@/lib/route-chunks';
 import {
   detailsCardQueryKey,
   detailsQueryKey,
@@ -50,7 +50,7 @@ export function prefetchDetailsRouteData(
 
   const routeType = resolvePlayerRouteMediaType(mediaType);
 
-  if (warmChunk) void routeChunks.details().catch(() => undefined);
+  if (warmChunk) warmDetailsChunk();
 
   // One IPC warms both reads: the episode-free card payload (hover stays cheap;
   // the route fetches the full payload on commit) plus the resume snapshot.
@@ -138,4 +138,17 @@ export function prefetchFullDetailsData(
   if (queryClient.getQueryData(options.queryKey) === undefined) {
     void queryClient.prefetchQuery(options);
   }
+}
+
+export function prefetchDetailsOnOpen(
+  queryClient: QueryClient,
+  { mediaId, mediaType }: PrefetchDetailsRouteDataOptions,
+) {
+  const id = mediaId.trim();
+  if (!id) return;
+
+  warmDetailsChunk();
+  void queryClient.prefetchQuery(
+    api.detailsQueryOptions(resolvePlayerRouteMediaType(mediaType), id),
+  );
 }

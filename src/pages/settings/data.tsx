@@ -21,16 +21,12 @@ import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { api, getBackupImportErrorMessage, getErrorMessage, type ImportResult } from '@/lib/api';
 import { flushPendingAppWrites } from '@/lib/pending-app-writes';
 import {
-  ADDON_CONFIGS_QUERY_KEY,
   invalidateLibraryQueries,
   invalidateListQueries,
   invalidatePlaybackHistoryQueries,
   invalidatePlaybackLanguageQueries,
   invalidateStoredDataQueries,
   invalidateWatchStatusQueries,
-  PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY,
-  PROFILE_PREFERENCES_QUERY_KEY,
-  STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
 } from '@/lib/query-invalidation';
 import { cn, pluralize } from '@/lib/utils';
 import {
@@ -85,28 +81,12 @@ function BackupRestore() {
       try {
         result = await api.importAppDataFromFile();
       } finally {
-        // Whole-snapshot writers (profile, selector prefs, addon list) compose
-        // writes from cached state — reset, not just invalidate, so a settings
-        // write can't re-persist pre-import values over the restore. The addon
-        // reset also gates the list editor until the fresh registry lands.
-        // Failed restores may have persisted earlier domains before failing.
-        // A cancelled dialog (null result) restored nothing — skip the resets.
+        // A failed restore may have written earlier domains before it failed.
         if (result !== null) {
-          const settingsChanged = result?.settings_restored ?? true;
-          if (settingsChanged) {
-            await Promise.all([
-              queryClient.resetQueries({ queryKey: PROFILE_PREFERENCES_QUERY_KEY }),
-              queryClient.resetQueries({ queryKey: PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY }),
-              queryClient.resetQueries({ queryKey: STREAM_SELECTOR_PREFERENCES_QUERY_KEY }),
-            ]);
-          }
-          if (settingsChanged || (result?.addons_imported ?? 0) > 0) {
-            await queryClient.resetQueries({ queryKey: ADDON_CONFIGS_QUERY_KEY });
-          }
-          await invalidateStoredDataQueries(
-            queryClient,
-            settingsChanged || (result?.addons_imported ?? 0) > 0,
-          );
+          await invalidateStoredDataQueries(queryClient, {
+            settingsChanged: result?.settings_restored ?? true,
+            addonsChanged: (result?.addons_imported ?? 0) > 0,
+          });
         }
       }
       if (!result) return;
@@ -132,7 +112,7 @@ function BackupRestore() {
           strokeWidth={1.75}
         />
         <div className='min-w-0'>
-          <p className='text-[16px] font-medium text-zinc-100'>Backup file</p>
+          <p className='text-[15px] font-medium text-zinc-100'>Backup file</p>
           <p className={SETTINGS_ROW_DESCRIPTION_CLASS}>
             Backups can contain addon keys, so keep them private.
           </p>
@@ -208,7 +188,7 @@ function BackupButton({
       disabled={disabled}
       className={cn('h-10 gap-2 px-3.5 text-[14px]', SETTINGS_OUTLINE_BUTTON_CLASS)}
     >
-      {busy ? <Loader2 className='h-3.5 w-3.5 animate-spin' /> : <Icon className='h-3.5 w-3.5' />}
+      {busy ? <Loader2 className='size-4 animate-spin' /> : <Icon className='size-4' />}
       {children}
     </Button>
   );
@@ -369,11 +349,11 @@ function DataManager() {
                     <h3
                       data-clear-heading
                       tabIndex={-1}
-                      className='text-[16px] font-medium leading-snug text-zinc-100 focus:outline-hidden'
+                      className='text-[15px] font-medium leading-snug text-zinc-100 focus:outline-hidden'
                     >
                       {cat.label}
                     </h3>
-                    <span className='text-[12px] tabular-nums text-zinc-500'>
+                    <span className='text-[12.5px] tabular-nums text-zinc-400'>
                       {cat.count === undefined
                         ? '—'
                         : pluralize(cat.count, cat.unitSingular, cat.unitPlural)}
@@ -388,12 +368,12 @@ function DataManager() {
                   <>
                     <Button
                       size='sm'
-                      variant='outline'
+                      variant='ghost'
                       data-clear-cancel
                       aria-label={`Cancel clearing ${cat.label.toLowerCase()}`}
                       onClick={() => setConfirmKey(null)}
                       disabled={clearMutation.isPending}
-                      className={cn('h-9 px-3 text-[13px]', SETTINGS_OUTLINE_BUTTON_CLASS)}
+                      className='h-9 rounded-md px-3 text-[13.5px] font-medium text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
                     >
                       Cancel
                     </Button>
@@ -405,25 +385,25 @@ function DataManager() {
                           clearMutation.mutate(cat);
                       }}
                       disabled={isWorking || cat.count === undefined}
-                      className='h-9 rounded-lg border border-rose-500/35 bg-rose-600/90 px-3 text-[13px] font-semibold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.14)] hover:bg-rose-600'
+                      className='h-9 rounded-md bg-rose-600 px-3.5 text-[13.5px] font-medium text-white hover:bg-rose-500'
                     >
-                      {isPending && <Loader2 className='h-3.5 w-3.5 animate-spin' />}
+                      {isPending && <Loader2 className='size-3.5 animate-spin' />}
                       Clear permanently
                     </Button>
                   </>
                 ) : (
                   <Button
                     size='sm'
-                    variant='outline'
+                    variant='ghost'
                     data-clear-arm
                     aria-label={`Clear ${cat.label.toLowerCase()}`}
                     onClick={() => setConfirmKey(cat.key)}
                     disabled={cat.count === undefined || isEmpty || isWorking}
                     className={cn(
-                      'h-9 rounded-lg px-3 text-[13px] font-medium',
+                      'h-9 rounded-md px-3 text-[13.5px] font-medium',
                       isEmpty
-                        ? 'cursor-not-allowed opacity-30'
-                        : 'border-rose-500/20 bg-rose-500/[0.06] text-rose-300 hover:border-rose-500/30 hover:bg-rose-500/12 hover:text-rose-200',
+                        ? 'cursor-not-allowed text-zinc-500 opacity-30'
+                        : 'text-zinc-400 hover:bg-rose-500/12 hover:text-rose-300',
                     )}
                   >
                     Clear
@@ -440,10 +420,10 @@ function DataManager() {
 
 export function DataSection() {
   return (
-    <div className='space-y-8'>
+    <div className='space-y-6'>
       <SettingsGroup>
         <SettingsGroupHeader
-          icon={Download}
+          icon={DatabaseBackup}
           title='Backup & restore'
           description='Export your data to a JSON file, or merge one back in.'
         />

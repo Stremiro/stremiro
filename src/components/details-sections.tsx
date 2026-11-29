@@ -54,7 +54,7 @@ const SOURCE_LINK_CLASS =
   'rounded-xs underline-offset-4 hover:text-white/65 hover:underline focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40';
 
 export const DETAILS_RAIL_BUTTON_CLASS =
-  'flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.03] text-zinc-300 transition-colors duration-150 not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 aria-disabled:cursor-default aria-disabled:opacity-35 motion-reduce:transition-none';
+  'flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-[color,background-color,transform,opacity] duration-150 ease-out not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white not-aria-disabled:active:scale-95 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 aria-disabled:cursor-default aria-disabled:opacity-25 motion-reduce:transition-none motion-reduce:active:scale-100';
 
 function People({ people, characters }: Pick<TitleCredits, 'people'> & { characters: boolean }) {
   const scrollRef = useRef<HTMLUListElement>(null);
@@ -82,7 +82,7 @@ function People({ people, characters }: Pick<TitleCredits, 'people'> & { charact
           <div
             role='group'
             aria-label={characters ? 'Character navigation' : 'Cast navigation'}
-            className='flex items-center gap-1.5 sm:gap-2'
+            className='flex items-center gap-1'
           >
             <button
               type='button'
@@ -91,7 +91,7 @@ function People({ people, characters }: Pick<TitleCredits, 'people'> & { charact
               onClick={() => scrollPeople(-1)}
               className={DETAILS_RAIL_BUTTON_CLASS}
             >
-              <ChevronLeft aria-hidden='true' className='h-4 w-4' />
+              <ChevronLeft aria-hidden='true' className='h-[18px] w-[18px]' />
             </button>
             <button
               type='button'
@@ -100,7 +100,7 @@ function People({ people, characters }: Pick<TitleCredits, 'people'> & { charact
               onClick={() => scrollPeople(1)}
               className={DETAILS_RAIL_BUTTON_CLASS}
             >
-              <ChevronRight aria-hidden='true' className='h-4 w-4' />
+              <ChevronRight aria-hidden='true' className='h-[18px] w-[18px]' />
             </button>
           </div>
         )}
@@ -273,12 +273,12 @@ export function NextAiringChip({ episode }: { episode: NextAiringEpisode }) {
   if (expired) return null;
   const date = new Date(deadline);
   return (
-    <span className='inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-md bg-white/[0.045] px-2.5 py-1.5 text-[13px] leading-5'>
+    <span className='inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5'>
       <span className='inline-flex items-center gap-1.5 font-medium text-zinc-200'>
         <CalendarClock aria-hidden='true' className='h-3.5 w-3.5 shrink-0 text-zinc-400' />
         Next: Episode {episode.episode}
       </span>
-      <time dateTime={date.toISOString()} className='tabular-nums text-zinc-300'>
+      <time dateTime={date.toISOString()} className='tabular-nums text-zinc-400'>
         {AIRING_DATE_FORMAT.format(date)}
       </time>
     </span>

@@ -1,5 +1,5 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
-import { expect, test } from 'bun:test';
+import { expect, mock, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StartupAsciiReveal } from '../src/components/startup-ascii-reveal';
 import { UpdateAsciiMotif, UpdateProgressBar } from '../src/components/update-chrome';
@@ -32,6 +32,33 @@ function sampleResolvedStream(cacheTtlMs: number): BestResolvedStream {
     cacheTtlMs,
   } as unknown as BestResolvedStream;
 }
+
+test('A stream aborted during IPC startup cannot own or repopulate the cache', async () => {
+  const key = 'startup-cancellation';
+  const controller = new AbortController();
+  const reason = new Error('Playback target changed');
+  const old = Promise.withResolvers<BestResolvedStream>();
+  const cancel = mock((_id: string) => {});
+  const load = mock((_id?: string) => {
+    controller.abort(reason);
+    return old.promise;
+  });
+  try {
+    const stale = runBestStreamRequest(key, load, { signal: controller.signal, cancel });
+    await expect(stale).rejects.toBe(reason);
+    expect(cancel.mock.calls).toEqual(load.mock.calls);
+
+    const current = sampleResolvedStream(60_000);
+    expect(await runBestStreamRequest(key, () => Promise.resolve(current))).toBe(current);
+    old.resolve(sampleResolvedStream(60_000));
+    await old.promise;
+    expect(await runBestStreamRequest(key, load)).toBe(current);
+    expect(load).toHaveBeenCalledTimes(1);
+  } finally {
+    old.resolve(sampleResolvedStream(0));
+    clearProviderDataCaches();
+  }
+});
 
 test('trimFrontendMemory preserves mounted disabled observers, caller staleTime policies, in-flight fetches, update state, preferences, fresh entries, and staged launches', async () => {
   clearProviderDataCaches();

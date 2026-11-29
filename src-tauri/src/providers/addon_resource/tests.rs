@@ -450,18 +450,21 @@ fn resource_ids_reject_oversized_values_without_aliasing() {
 #[tokio::test]
 async fn request_errors_omit_urls_with_short_credentials() {
     let transport = crate::providers::addons::AddonTransport::new();
-    let client = Client::new();
+    let client = crate::providers::provider_http_builder().no_proxy().build();
     let base = "ftp://user:pass@addon.test/key=short/blob?token=tiny";
     let resource_error = match fetch_bounded_json(&client, base, "catalog", CATALOG_MAX_BYTES).await
     {
         Err(FetchFailure::Fatal(error)) => error,
-        Err(FetchFailure::Retryable(_)) => panic!("request builder failures must be fatal"),
+        Err(error) => panic!("request builder failures must be fatal: {error:?}"),
         Ok(_) => panic!("unsupported scheme must fail"),
     };
-    let manifest_error =
-        crate::providers::addon_manifest::fetch_addon_manifest_snapshot(&client, base, false)
-            .await
-            .unwrap_err();
+    let manifest_error = crate::providers::addon_manifest::fetch_addon_manifest_snapshot(
+        client.as_ref().unwrap(),
+        base,
+        false,
+    )
+    .await
+    .unwrap_err();
     let stream_error = transport
         .get_streams_fresh(
             "movie",
@@ -488,11 +491,7 @@ async fn redirect_policy_failures_are_negative_cached_without_addon_cooldown() {
     let server = TestHttpServer::new(vec![(302, "", Some("http://169.254.169.254/blocked"))]);
     let url = server.url.clone();
     let mut client = AddonResourceClient::new();
-    client.client = Client::builder()
-        .no_proxy()
-        .redirect(crate::providers::fetch_policy::ssrf_redirect_policy())
-        .build()
-        .unwrap();
+    client.client = LazyLock::new(|| crate::providers::provider_http_builder().no_proxy().build());
     let error = client
         .fetch_catalog(&url, "movie", "top", &[], |item| item)
         .await
@@ -583,7 +582,7 @@ async fn uncached_resources_normalize_off_async_worker_and_join_failures_stay_re
     );
     let base = server.url.clone();
     let mut client = AddonResourceClient::new();
-    client.client = Client::builder().no_proxy().build().unwrap();
+    client.client = LazyLock::new(|| crate::providers::provider_http_builder().no_proxy().build());
     let catalog = client
         .fetch_catalog(&base, "movie", "top", &[], |mut item| {
             assert!(!ON_ASYNC_WORKER.get());
@@ -1296,6 +1295,35 @@ fn meta_card_shape_drops_episodes_and_seasons_only() {
 }
 
 #[test]
+fn meta_card_prefers_full_trailers_and_keeps_provider_order_for_ties() {
+    let details = parse_meta_item(serde_json::json!({
+        "id": "tt1", "name": "The Clip", "type": "movie",
+        "trailerStreams": [
+            {"ytId": "00000000001", "title": "Official teaser trailer"},
+            {"ytId": "00000000002", "title": "The Clip"},
+            {"ytId": "00000000003", "title": "Trailer 2"},
+            {"ytId": "00000000004", "title": "Official Trailer [HD]"},
+            {"ytId": "00000000005", "title": "Official trailer 2"},
+            {"ytId": "00000000006", "title": "Behind-the-scenes featurette"},
+            {"ytId": "00000000007"},
+            {"ytId": "00000000008", "title": "Official Concept Trailer"}
+        ]
+    }))
+    .expect("meta");
+    let order = |include_episodes| {
+        meta_for_shape(&details, include_episodes)
+            .trailers
+            .expect("trailers")
+            .into_iter()
+            .map(|trailer| trailer.id)
+            .collect::<Vec<_>>()
+    };
+    let ids = |indices: [u8; 8]| indices.map(|index| format!("{index:011}"));
+    assert_eq!(order(false), ids([4, 5, 3, 2, 7, 1, 6, 8]));
+    assert_eq!(order(true), ids([1, 2, 3, 4, 5, 6, 7, 8]));
+}
+
+#[test]
 fn episode_numbers_reject_u32_overflow_instead_of_wrapping() {
     // 2^32+1 would wrap to 1 under a plain `as u32`, aliasing episodes.
     let details = parse_meta_item(serde_json::json!({
@@ -1598,7 +1626,8 @@ impl SubtitleDiskTest {
 
     fn client(&self) -> AddonResourceClient {
         let mut client = AddonResourceClient::with_subtitle_cache_dir(Some(self.0.to_path_buf()));
-        client.client = Client::builder().no_proxy().build().unwrap();
+        client.client =
+            LazyLock::new(|| crate::providers::provider_http_builder().no_proxy().build());
         client
     }
 

@@ -1,68 +1,68 @@
 import {
-  Activity,
+  BookOpen,
+  Camera,
+  Compass,
+  Crosshair,
   Drama,
   Fingerprint,
+  Flame,
   Gamepad2,
-  Ghost,
   Heart,
+  KeyRound,
   Landmark,
-  Leaf,
+  Laugh,
   Mic,
+  Moon,
   Mountain,
   Music2,
   Orbit,
-  ScanEye,
-  Shapes,
-  Smile,
+  Skull,
   Sparkles,
   Swords,
-  Telescope,
+  Tag,
   Trophy,
   Tv,
   Users,
   WandSparkles,
-  Zap,
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const GENRE_ICONS: Record<string, readonly [LucideIcon, string]> = {
-  action: [Zap, 'text-amber-400/90'],
-  adventure: [Leaf, 'text-emerald-400/95'],
-  animation: [Sparkles, 'text-sky-300/90'],
-  comedy: [Smile, 'text-amber-300/90'],
-  crime: [Fingerprint, 'text-stone-300/90'],
-  documentary: [Telescope, 'text-sky-300/90'],
-  drama: [Drama, 'text-rose-300/90'],
-  family: [Users, 'text-teal-300/90'],
-  fantasy: [WandSparkles, 'text-violet-300/90'],
-  'film-noir': [ScanEye, 'text-slate-300/90'],
-  'game-show': [Gamepad2, 'text-cyan-300/90'],
-  history: [Landmark, 'text-amber-300/90'],
-  horror: [Ghost, 'text-violet-300/90'],
-  music: [Music2, 'text-fuchsia-300/90'],
-  musical: [Music2, 'text-fuchsia-300/90'],
-  mystery: [ScanEye, 'text-indigo-300/90'],
-  'reality-tv': [Tv, 'text-sky-300/90'],
-  romance: [Heart, 'text-rose-300/90'],
-  'sci-fi': [Orbit, 'text-blue-300/90'],
-  'science fiction': [Orbit, 'text-blue-300/90'],
-  sport: [Trophy, 'text-lime-300/90'],
-  'talk-show': [Mic, 'text-teal-300/90'],
-  thriller: [Activity, 'text-orange-300/90'],
-  war: [Swords, 'text-stone-300/90'],
-  western: [Mountain, 'text-amber-300/90'],
+  action: [Flame, 'text-[#f59e42]'],
+  adventure: [Compass, 'text-[#3dd69e]'],
+  animation: [Sparkles, 'text-[#5ec4ff]'],
+  anime: [Sparkles, 'text-[#5ec4ff]'],
+  biography: [BookOpen, 'text-[#dfc08d]'],
+  comedy: [Laugh, 'text-[#f5cf54]'],
+  crime: [Fingerprint, 'text-[#e07b82]'],
+  documentary: [Camera, 'text-[#68bee8]'],
+  drama: [Drama, 'text-[#f27490]'],
+  family: [Users, 'text-[#52d1ba]'],
+  fantasy: [WandSparkles, 'text-[#b48eff]'],
+  'film-noir': [Moon, 'text-[#a8b6c8]'],
+  'game-show': [Gamepad2, 'text-[#55cfe3]'],
+  history: [Landmark, 'text-[#e0b272]'],
+  horror: [Skull, 'text-[#f06072]'],
+  music: [Music2, 'text-[#df85ed]'],
+  musical: [Music2, 'text-[#df85ed]'],
+  mystery: [KeyRound, 'text-[#8c9eff]'],
+  'reality-tv': [Tv, 'text-[#7bb5f0]'],
+  romance: [Heart, 'text-[#f57aa0]'],
+  'sci-fi': [Orbit, 'text-[#60a8ff]'],
+  'science fiction': [Orbit, 'text-[#60a8ff]'],
+  sport: [Trophy, 'text-[#96d96a]'],
+  'talk-show': [Mic, 'text-[#5fd1c7]'],
+  thriller: [Crosshair, 'text-[#f28057]'],
+  war: [Swords, 'text-[#c4bcb4]'],
+  western: [Mountain, 'text-[#e6a45c]'],
 };
 
 export function GenreIcon({ genre, className }: { genre?: string; className?: string }) {
   const key = genre?.trim().toLowerCase() ?? '';
   const entry = Object.hasOwn(GENRE_ICONS, key) ? GENRE_ICONS[key] : undefined;
-  const [Icon, tint] = entry ?? [Shapes, 'text-zinc-400'];
+  const [Icon, tint] = entry ?? [Tag, 'text-zinc-300'];
   return (
-    <Icon
-      aria-hidden='true'
-      strokeWidth={1.75}
-      className={cn('size-3.5 shrink-0', tint, className)}
-    />
+    <Icon aria-hidden='true' strokeWidth={1.9} className={cn('size-4 shrink-0', tint, className)} />
   );
 }

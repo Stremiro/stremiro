@@ -1,4 +1,3 @@
-import { Channel } from '@tauri-apps/api/core';
 import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useDebounce } from '@/hooks/use-debounce';
@@ -179,36 +178,23 @@ export function useStreamSelectorController({
       const hasCachedStreams =
         !!queryClient.getQueryData<StreamSelectorData>(selectorQueryKey)?.streams.length;
       const generation = ++selectorFetchGenerationRef.current;
-      let settled = false;
-      const onProgress = hasCachedStreams ? undefined : new Channel<StreamSelectorData>();
-      if (onProgress) {
-        // Channel exposes progress through onmessage.
-        // eslint-disable-next-line unicorn/prefer-add-event-listener
-        onProgress.onmessage = (snapshot) => {
-          if (
-            !settled &&
-            selectorOpenRef.current &&
-            generation === selectorFetchGenerationRef.current
-          ) {
-            queryClient.setQueryData<StreamSelectorData>(selectorQueryKey, (previous) =>
-              previous?.streams.length && snapshot.streams.length === 0 ? previous : snapshot,
-            );
-          }
-        };
-      }
-      return api
-        .getStreamSelectorData(
-          type,
-          lookupId,
-          season,
-          episode,
-          absoluteEpisode,
-          rankingOptions,
-          onProgress,
-        )
-        .finally(() => {
-          settled = true;
-        });
+      return api.getStreamSelectorData(
+        type,
+        lookupId,
+        season,
+        episode,
+        absoluteEpisode,
+        rankingOptions,
+        hasCachedStreams
+          ? undefined
+          : (snapshot) => {
+              if (selectorOpenRef.current && generation === selectorFetchGenerationRef.current) {
+                queryClient.setQueryData<StreamSelectorData>(selectorQueryKey, (previous) =>
+                  previous?.streams.length && snapshot.streams.length === 0 ? previous : snapshot,
+                );
+              }
+            },
+      );
     },
     structuralSharing: shareStreamSelectorData,
     enabled: open && !!lookupId?.trim() && isOnline,

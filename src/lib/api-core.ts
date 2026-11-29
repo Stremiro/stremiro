@@ -1,4 +1,4 @@
-import { invoke, type InvokeArgs, type InvokeOptions } from '@tauri-apps/api/core';
+import { Channel, invoke, type InvokeArgs, type InvokeOptions } from '@tauri-apps/api/core';
 import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { getErrorMessage } from '@/lib/utils';
 
@@ -11,6 +11,23 @@ export type InvokeApi = <T>(
   args?: InvokeArgs,
   options?: InvokeOptions,
 ) => Promise<T>;
+
+export const cancelStreamRequest = (requestId: string) =>
+  safeInvoke<void>('cancel_stream_request', { requestId });
+
+export async function withIpcProgress<Result, Snapshot>(
+  onProgress: ((snapshot: Snapshot) => void) | undefined,
+  request: (channel?: Channel<Snapshot>) => Promise<Result>,
+): Promise<Result> {
+  if (!onProgress || !isTauriDesktopRuntime()) return request();
+  let publish: typeof onProgress | undefined = onProgress;
+  try {
+    return await request(new Channel<Snapshot>((snapshot) => publish?.(snapshot)));
+  } finally {
+    // Keep Tauri's end marker deliverable while releasing the UI callback.
+    publish = undefined;
+  }
+}
 
 function getKindErrorMessage(error: unknown, kinds: readonly string[]): string | undefined {
   return kinds.includes(getErrorKind(error) ?? '') ? getErrorMessage(error) : undefined;
@@ -80,7 +97,7 @@ export async function safeInvoke<T>(
         throw new Error(`Command "${command}" requires the Tauri desktop runtime.`);
       }
       console.warn(`[Preview] invoking ${command}`);
-      const { handlePreviewInvoke } = await import('@/lib/api-preview-mocks');
+      const { handlePreviewInvoke } = await import('@/test/fixtures/preview-invoke');
       return await handlePreviewInvoke<T>(command, args);
     }
   } catch (error) {

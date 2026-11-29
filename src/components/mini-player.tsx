@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -70,9 +71,9 @@ const DOUBLE_TAP_MS = 320;
 const SNAP_RADIUS_PX = 150;
 const SNAP_DURATION_MS = 200;
 const FLASH_DURATION_MS = 550;
-// Dock entrance FLIP — same duration as the decorative keyframe it replaces.
-const DOCK_FLIP_MS = 260;
-const DOCK_FLIP_EASING = 'cubic-bezier(0.33, 1, 0.68, 1)';
+// Dock/expand FLIP flights share the app's unified cinema curve.
+const DOCK_FLIP_MS = 240;
+const DOCK_FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 // The margin IPC lands a frame or two after the last rect report; the cover stays up so the surface is never seen chasing.
 const SURFACE_SETTLE_MS = 180;
 const SURFACE_RETRY_MAX_MS = 1_000;
@@ -359,6 +360,8 @@ interface MiniPlayerProps {
   dockOrigin?: MiniVideoRect | null;
   /** True only on the expanded→mini transition: keyboard minimize orphans focus on unmounted chrome, so the fresh dock claims it. */
   claimFocusOnMount?: boolean;
+  /** Optional ref populated with the animated expand trigger for hotkey callers. */
+  expandTriggerRef?: RefObject<(() => void) | null>;
   onVideoRectChange: (rect: MiniVideoRect | null) => Promise<boolean> | void;
   onPositionChange: (position: MiniPlayerPosition) => void;
   onTogglePlay: () => void;
@@ -367,7 +370,7 @@ interface MiniPlayerProps {
   onVolumeWheel: (event: Pick<WheelEvent, 'deltaY' | 'deltaMode'>) => Promise<void>;
   onSeek: (seconds: number) => void;
   onSeekRelative: (deltaSeconds: number) => void;
-  onExpand: () => void;
+  onExpand: (originRect?: MiniVideoRect) => void;
   onClose: () => void;
   onPreviousEpisode: () => void;
   onNextEpisode: () => void;
@@ -397,6 +400,7 @@ export function MiniPlayer({
   getInitialPosition,
   dockOrigin,
   claimFocusOnMount,
+  expandTriggerRef,
   onVideoRectChange,
   onPositionChange,
   onTogglePlay,
@@ -438,7 +442,7 @@ export function MiniPlayer({
   const releaseHover = () => setHovered(false);
   useWindowRelease(releaseInteraction, releaseHover);
   const [metrics, setMetrics] = useState<MiniPlayerMetrics>(computeMiniMetrics);
-  const [renderPosition] = useState(() =>
+  const [renderPosition, setRenderPosition] = useState(() =>
     clampMiniPosition(getInitialPosition() ?? defaultMiniPosition(metrics), metrics),
   );
   const positionRef = useRef<MiniPlayerPosition>(renderPosition);
@@ -466,6 +470,10 @@ export function MiniPlayer({
     return fitted.width > metrics.frameWidth ? fitted : null;
   });
   const [isDocking, setIsDocking] = useState(dockFlipFrom !== null);
+  const dockingRef = useRef(isDocking);
+  const [isExpanding, setIsExpanding] = useState(false);
+  const expandingRef = useRef(false);
+  const metricsRef = useRef(metrics);
   const [snapTargetIndex, setSnapTargetIndex] = useState<number | null>(null);
   const [flash, setFlash] = useState<{ kind: 'play' | 'pause'; id: number } | null>(null);
   const flashTimerRef = useRef<number | null>(null);
@@ -500,6 +508,47 @@ export function MiniPlayer({
     clearTimer(settleTimerRef);
     cancelFrame(snapFrameRef);
   }, []);
+
+  const onExpandRef = useRef(onExpand);
+  useEffect(() => {
+    onExpandRef.current = onExpand;
+  });
+
+  // Preload the artwork before docking or expanding.
+  useEffect(() => {
+    if (!backdrop) return;
+    const image = new Image();
+    image.referrerPolicy = 'no-referrer';
+    image.src = backdrop;
+  }, [backdrop]);
+
+  const triggerExpand = useCallback(() => {
+    if (expandingRef.current) return;
+    expandingRef.current = true;
+    cancelSnap();
+    setIsMoving(false);
+    setIsDocking(false);
+    setIsExpanding(true);
+    const rect = frameRef.current?.getBoundingClientRect();
+    const originRect: MiniVideoRect =
+      rect && rect.width > 0 && rect.height > 0
+        ? { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+        : {
+            x: positionRef.current.x,
+            y: positionRef.current.y,
+            width: metricsRef.current.frameWidth,
+            height: metricsRef.current.videoHeight,
+          };
+    onExpandRef.current(originRect);
+  }, [cancelSnap]);
+
+  useEffect(() => {
+    if (!expandTriggerRef) return;
+    expandTriggerRef.current = triggerExpand;
+    return () => {
+      expandTriggerRef.current = null;
+    };
+  }, [expandTriggerRef, triggerExpand]);
 
   const applyPosition = useCallback(
     (position: MiniPlayerPosition) => {
@@ -591,6 +640,7 @@ export function MiniPlayer({
       const start = positionRef.current;
       if (prefersReducedMotion()) {
         const landed = applyPosition(target);
+        setRenderPosition(landed);
         endMotion();
         onPositionChange(landed);
         return;
@@ -607,6 +657,7 @@ export function MiniPlayer({
           snapFrameRef.current = window.requestAnimationFrame(step);
         } else {
           snapFrameRef.current = null;
+          setRenderPosition(positionRef.current);
           endMotion();
           onPositionChange(positionRef.current);
         }
@@ -622,6 +673,18 @@ export function MiniPlayer({
     onPositionChange(applyPosition(positionRef.current));
   }, [applyPosition, isDocking, onPositionChange]);
 
+  // Latest callbacks & metrics in refs keep the dock flight immune to mid-flight resize/callback churn.
+  const applyPositionRef = useRef(applyPosition);
+  const revealSurfaceRef = useRef(revealSurface);
+  const onPositionChangeRef = useRef(onPositionChange);
+  useEffect(() => {
+    dockingRef.current = isDocking;
+    metricsRef.current = metrics;
+    applyPositionRef.current = applyPosition;
+    revealSurfaceRef.current = revealSurface;
+    onPositionChangeRef.current = onPositionChange;
+  });
+
   // Dock entrance: a WAAPI flight scales the frame from the expanded rect — no per-frame rect reports or margin
   // IPC. The motion cover hides the interior until the landing hole is verified.
   useLayoutEffect(() => {
@@ -629,18 +692,19 @@ export function MiniPlayer({
     const generation = ++motionGenerationRef.current;
     const frame = frameRef.current;
     const target = positionRef.current;
-    if (!frame) {
+    const frameWidth = metricsRef.current.frameWidth;
+    if (!frame || frameWidth <= 0) {
       setIsDocking(false);
       return;
     }
-    const scale = dockFlipFrom.width / metrics.frameWidth;
+    const scale = dockFlipFrom.width / frameWidth;
     const animation = frame.animate(
       [
         {
-          transform: `translate3d(${dockFlipFrom.x}px, ${dockFlipFrom.y}px, 0) scale(${scale})`,
+          transform: `translate3d(${Math.round(dockFlipFrom.x)}px, ${Math.round(dockFlipFrom.y)}px, 0) scale(${scale.toFixed(4)})`,
         },
         {
-          transform: `translate3d(${Math.round(target.x)}px, ${Math.round(target.y)}px, 0)`,
+          transform: `translate3d(${Math.round(target.x)}px, ${Math.round(target.y)}px, 0) scale(1)`,
         },
       ],
       { duration: DOCK_FLIP_MS, easing: DOCK_FLIP_EASING, fill: 'forwards' },
@@ -649,12 +713,13 @@ export function MiniPlayer({
     animation.finished.then(
       () => {
         if (!active || generation !== motionGenerationRef.current) return;
-        applyPosition(target);
+        const landed = applyPositionRef.current(positionRef.current);
         animation.cancel();
         landingRef.current = rectOpsRef.current.hasVideo;
-        onPositionChange(target);
+        setRenderPosition(landed);
+        onPositionChangeRef.current(landed);
         setIsDocking(false);
-        revealSurface(generation);
+        revealSurfaceRef.current(generation);
       },
       () => undefined,
     );
@@ -662,7 +727,7 @@ export function MiniPlayer({
       active = false;
       animation.cancel();
     };
-  }, [isDocking, dockFlipFrom, metrics, applyPosition, onPositionChange, revealSurface]);
+  }, [isDocking, dockFlipFrom]);
 
   // Retain the mount-only claim through parent updates during docking.
   useEffect(() => {
@@ -687,6 +752,12 @@ export function MiniPlayer({
 
   useEffect(() => {
     const handleResize = () => {
+      // An active dock flight (e.g. exiting fullscreen on Back) finishes its glide and clamps on landing.
+      if (dockingRef.current) {
+        setMetrics(computeMiniMetrics());
+        return;
+      }
+      if (expandingRef.current) return;
       // Stop old-geometry frames before the new metrics clamp/report.
       cancelSnap();
       void rectOpsRef.current.onVideoRectChange(null);
@@ -697,7 +768,9 @@ export function MiniPlayer({
       }
       setSnapTargetIndex(null);
       setIsDocking(false);
-      setMetrics(computeMiniMetrics());
+      const nextMetrics = computeMiniMetrics();
+      setRenderPosition(clampMiniPosition(positionRef.current, nextMetrics));
+      setMetrics(nextMetrics);
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
@@ -793,6 +866,7 @@ export function MiniPlayer({
         if (anchorIndex !== null) {
           animateTo(anchors[anchorIndex]!);
         } else {
+          setRenderPosition(position);
           endMotion();
           onPositionChange(position);
         }
@@ -807,7 +881,7 @@ export function MiniPlayer({
           lastVideoTapAtRef.current = isDoubleTap ? 0 : now;
           triggerPlaybackFlash();
           onTogglePlay();
-          if (isDoubleTap) onExpand();
+          if (isDoubleTap) triggerExpand();
         }
       }
     },
@@ -818,11 +892,11 @@ export function MiniPlayer({
       findSnapAnchorIndex,
       isMoving,
       isSettling,
-      onExpand,
       onPositionChange,
       onTogglePlay,
       releaseDrag,
       startSurfaceSettle,
+      triggerExpand,
       triggerPlaybackFlash,
     ],
   );
@@ -833,6 +907,7 @@ export function MiniPlayer({
     const drag = releaseDrag(event);
     if (!drag) return;
     if (drag.moved) {
+      setRenderPosition(positionRef.current);
       endMotion();
       onPositionChange(positionRef.current);
     } else {
@@ -874,6 +949,7 @@ export function MiniPlayer({
     showLiveSurface &&
     !isMoving &&
     !isDocking &&
+    !isExpanding &&
     !isSettling &&
     !menu.presence.mounted &&
     ((capturedPointer !== null &&
@@ -886,7 +962,7 @@ export function MiniPlayer({
       endOfMedia ||
       (hovered && !pointerIdle));
   const effectivelyMuted = isMuted || volume === 0;
-  const motionCover = useDelayedUnmount(isMoving || isSettling || isDocking, 150);
+  const motionCover = useDelayedUnmount(isMoving || isSettling || isDocking || isExpanding, 100);
 
   const frame = (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- menu keys and right-click morph the docked chrome in place.
@@ -895,12 +971,12 @@ export function MiniPlayer({
       data-mini-player
       role='region'
       aria-label='Mini player'
-      inert={isDocking}
+      inert={isDocking || isExpanding}
       className={cn(
         // will-change: the frame's transform is rewritten per pointermove via direct style writes.
         'fixed left-0 top-0 z-[45] touch-none select-none will-change-transform',
         isMoving ? 'cursor-grabbing' : 'cursor-grab',
-        isDocking && 'pointer-events-none',
+        (isDocking || isExpanding) && 'pointer-events-none',
       )}
       style={{
         width: metrics.frameWidth,
@@ -909,7 +985,7 @@ export function MiniPlayer({
         transform:
           isDocking && dockFlipFrom
             ? `translate3d(${Math.round(dockFlipFrom.x)}px, ${Math.round(dockFlipFrom.y)}px, 0) scale(${(dockFlipFrom.width / metrics.frameWidth).toFixed(4)})`
-            : `translate3d(${Math.round(renderPosition.x)}px, ${Math.round(renderPosition.y)}px, 0)`,
+            : `translate3d(${Math.round(renderPosition.x)}px, ${Math.round(renderPosition.y)}px, 0) scale(1)`,
         // The FLIP's translate-then-scale math anchors on the top-left corner.
         transformOrigin: '0 0',
       }}
@@ -974,30 +1050,41 @@ export function MiniPlayer({
           style={{ height: metrics.videoHeight }}
         >
           {/* eslint-enable jsx-a11y/no-noninteractive-tabindex */}
-          {/* Keep the cover opaque until the final native rectangle is verified. */}
+          {/* Keep the cover opaque until the final native rectangle is verified; sits above mini controls during dock/expand. */}
           {motionCover.mounted && (
             <div
               aria-hidden='true'
               className={cn(
                 MINI_SURFACE_RADIUS_CLASS,
-                'pointer-events-none absolute inset-0 z-10 overflow-hidden bg-[#0a0a0e] transition-opacity',
-                isMoving || isSettling || isDocking
+                'pointer-events-none absolute inset-0 z-30 overflow-hidden bg-[#0a0a0e] transition-opacity motion-reduce:transition-none',
+                isMoving || isSettling || isDocking || isExpanding
                   ? 'opacity-100 duration-0'
-                  : 'opacity-0 duration-150',
+                  : 'opacity-0 duration-100',
               )}
             >
               {backdrop && (
                 <RemoteImage
                   src={backdrop}
                   alt=''
-                  className='absolute inset-0 h-full w-full object-cover opacity-45'
+                  loading='eager'
+                  className={cn(
+                    'absolute inset-0 h-full w-full object-cover transition-opacity duration-150',
+                    isDocking || isExpanding ? 'opacity-90' : 'opacity-55',
+                  )}
                 />
               )}
-              <div className='absolute inset-0 bg-linear-to-t from-black/75 via-black/35 to-black/45' />
+              <div
+                className={cn(
+                  'absolute inset-0 bg-linear-to-t',
+                  isDocking || isExpanding
+                    ? 'from-black/55 via-black/15 to-black/25'
+                    : 'from-black/75 via-black/35 to-black/45',
+                )}
+              />
               <p
                 className={cn(
                   'absolute inset-x-0 bottom-2 truncate px-3 text-[11px] font-medium text-white/80 [text-shadow:0_1px_3px_rgba(0,0,0,0.85),0_0_1px_rgba(0,0,0,0.9)]',
-                  isDocking && 'opacity-0',
+                  (isDocking || isExpanding) && 'opacity-0',
                 )}
               >
                 <MiniTitle title={title} episodeLabel={episodeLabel} />
@@ -1006,7 +1093,7 @@ export function MiniPlayer({
           )}
 
           {/* Center icon flash on click-to-toggle — bare glyph, no circle. */}
-          {flash && !upNext && !endOfMedia && (
+          {flash && !upNext && !endOfMedia && !isDocking && !isExpanding && (
             <div
               key={flash.id}
               className='pointer-events-none absolute inset-0 z-30 flex items-center justify-center'
@@ -1020,9 +1107,9 @@ export function MiniPlayer({
           )}
 
           {/* Always-on progress hairline pinned inside the bezel. */}
-          {showLiveSurface && duration > 0 && (
+          {showLiveSurface && !isDocking && !isExpanding && duration > 0 && (
             <MiniPlayerHairline
-              active={!controlsActive && !isMoving && !isSettling && !isDocking}
+              active={!controlsActive && !isMoving && !isSettling && !isDocking && !isExpanding}
               clock={clock}
               duration={duration}
               seekPreviewStore={seekPreviewStore}
@@ -1030,21 +1117,27 @@ export function MiniPlayer({
           )}
 
           {/* Resting skip chip; under hover/focus the labeled copy in the chrome's status slot owns the action. */}
-          {skipAction && showLiveSurface && isPlaying && !upNext && !endOfMedia && (
-            <PlayerSkipButton
-              action={skipAction}
-              keymap={keymap}
-              variant='compact'
-              tabIndex={-1}
-              className={cn(
-                'absolute bottom-3 right-2.5 z-[25] font-medium leading-tight transition-[opacity,color,background-color,border-color]',
-                controlsActive && 'pointer-events-none opacity-0',
-              )}
-            />
-          )}
+          {skipAction &&
+            showLiveSurface &&
+            !isDocking &&
+            !isExpanding &&
+            isPlaying &&
+            !upNext &&
+            !endOfMedia && (
+              <PlayerSkipButton
+                action={skipAction}
+                keymap={keymap}
+                variant='compact'
+                tabIndex={-1}
+                className={cn(
+                  'absolute bottom-3 right-2.5 z-[25] font-medium leading-tight transition-[opacity,color,background-color,border-color]',
+                  controlsActive && 'pointer-events-none opacity-0',
+                )}
+              />
+            )}
 
           {/* EOF without next: the end card in strip form — never fades; docked chrome has no replay control. */}
-          {endOfMedia && showLiveSurface && (
+          {endOfMedia && showLiveSurface && !isDocking && !isExpanding && (
             <PlayerEndCard
               variant='strip'
               title={title}
@@ -1055,7 +1148,7 @@ export function MiniPlayer({
           )}
 
           {/* Rest-state indicators: buffering and mute are invisible until hover otherwise. */}
-          {showLiveSurface && (isWorking || effectivelyMuted) && (
+          {showLiveSurface && !isDocking && !isExpanding && (isWorking || effectivelyMuted) && (
             <div
               className={cn(
                 'pointer-events-none absolute right-2 top-2 z-[15] flex items-center gap-1.5 transition-opacity duration-200',
@@ -1077,7 +1170,7 @@ export function MiniPlayer({
             </div>
           )}
 
-          {showLiveSurface && (
+          {showLiveSurface && !isDocking && !isExpanding && (
             <div
               className={cn(
                 'pointer-events-none absolute inset-0 z-20 flex flex-col justify-between transition-opacity duration-200',
@@ -1091,7 +1184,7 @@ export function MiniPlayer({
                   controlsActive && 'pointer-events-auto',
                 )}
               >
-                <MiniExpandButton keymap={keymap} onClick={onExpand} />
+                <MiniExpandButton keymap={keymap} onClick={triggerExpand} />
                 <p className='min-w-0 flex-1 truncate px-1 text-xs font-semibold leading-tight text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.85),0_0_1px_rgba(0,0,0,0.9)]'>
                   <MiniTitle title={title} episodeLabel={episodeLabel} />
                 </p>
@@ -1195,7 +1288,7 @@ export function MiniPlayer({
             </div>
           )}
 
-          {!showLiveSurface && (
+          {!showLiveSurface && !isDocking && !isExpanding && (
             <div
               className={cn(
                 MINI_SURFACE_RADIUS_CLASS,
@@ -1208,7 +1301,7 @@ export function MiniPlayer({
                 <button
                   type='button'
                   aria-label='Back to player'
-                  onClick={onExpand}
+                  onClick={triggerExpand}
                   className={cn(
                     MINI_SURFACE_RADIUS_CLASS,
                     'absolute inset-0 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:ring-inset',
@@ -1224,7 +1317,7 @@ export function MiniPlayer({
               )}
               <div className='pointer-events-none absolute inset-0 bg-linear-to-t from-black/70 via-black/30 to-black/50' />
               <div className='absolute inset-x-0 top-0 z-10 flex items-center justify-between p-1.5'>
-                <MiniExpandButton keymap={keymap} onClick={onExpand} />
+                <MiniExpandButton keymap={keymap} onClick={triggerExpand} />
                 <MiniCloseButton onClick={onClose} />
               </div>
               {/* Pointer-transparent — rendered last, it would otherwise cover the buttons/expand target above. */}
@@ -1262,7 +1355,7 @@ export function MiniPlayer({
               key: 'expand',
               label: 'Expand',
               icon: Maximize2,
-              onSelect: onExpand,
+              onSelect: triggerExpand,
             },
             {
               key: 'close',

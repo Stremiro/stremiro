@@ -394,6 +394,7 @@ pub async fn get_stream_selector_data(
     )?;
 
     let on_progress = on_progress.map(|id| id.channel_on(webview));
+    super::player_mpv_commands::warm_mpv_in_background(&app);
     fetch_stream_selector_data(
         &app,
         &playback_state,
@@ -576,6 +577,7 @@ pub async fn resolve_best_stream(
         )?;
 
         let preferred_stream_key = preferred_stream_key.and_then(|key| normalize_stream_key(&key));
+        super::player_mpv_commands::warm_mpv_in_background(&app);
         let settled_early = AtomicBool::new(false);
         let streams = query
             .fetch_pool(

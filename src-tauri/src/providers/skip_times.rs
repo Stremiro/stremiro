@@ -2,6 +2,7 @@ use super::encode_uri_component;
 use super::ttl_cache::{FetchFailure, InFlight, TtlCache};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// One skippable segment (intro/recap/outro/preview); SkipDB decodes via `SkipDbSegmentEntry`.
@@ -101,7 +102,7 @@ pub(crate) fn normalize_imdb_id(input: &str) -> Option<String> {
 }
 
 pub(crate) struct SkipTimesProvider {
-    client: Client,
+    client: LazyLock<reqwest::Result<Client>>,
     cache: TtlCache<SkipTimesResult>,
     in_flight: InFlight,
     #[cfg(test)]
@@ -120,7 +121,7 @@ const TRANSIENT_ERROR: &str = "Skip times are temporarily unavailable.";
 
 fn skip_times_fetch_failure(error: FetchFailure) -> Result<SkipTimesResult, String> {
     match error {
-        FetchFailure::Retryable(_) => Err(TRANSIENT_ERROR.to_string()),
+        FetchFailure::Retryable(_) | FetchFailure::Deferred(_) => Err(TRANSIENT_ERROR.to_string()),
         FetchFailure::Fatal(_) => Ok(SkipTimesResult::default()),
     }
 }
@@ -138,21 +139,21 @@ fn skip_times_http_failure(status: reqwest::StatusCode) -> Result<SkipTimesResul
 
 impl SkipTimesProvider {
     pub(crate) fn new() -> Self {
-        super::ensure_rustls_crypto_provider();
         Self {
-            client: Client::builder()
-                .user_agent(concat!(
-                    "Stremiro/",
-                    env!("CARGO_PKG_VERSION"),
-                    " (+https://github.com/stremiro/stremiro)"
-                ))
-                .redirect(super::fetch_policy::ssrf_redirect_policy())
-                .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(15))
-                .pool_idle_timeout(Duration::from_secs(60))
-                .build()
-                // Fail closed: a fallback client would silently drop the SSRF redirect policy.
-                .expect("skip-times HTTP client must build"),
+            client: LazyLock::new(|| {
+                super::ensure_rustls_crypto_provider();
+                Client::builder()
+                    .user_agent(concat!(
+                        "Stremiro/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (+https://github.com/stremiro/stremiro)"
+                    ))
+                    .redirect(super::fetch_policy::ssrf_redirect_policy())
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(15))
+                    .pool_idle_timeout(Duration::from_secs(60))
+                    .build()
+            }),
             cache: TtlCache::new(
                 SKIP_TIMES_CACHE_ENTRIES,
                 SKIP_TIMES_TTL,
@@ -227,7 +228,11 @@ impl SkipTimesProvider {
             let _ = write!(url, "&duration={duration_secs}&adjust=conservative");
         }
 
-        let res = match self.client.get(&url).send().await {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|_| TRANSIENT_ERROR.to_string())?;
+        let res = match client.get(&url).send().await {
             Ok(response) => response,
             Err(error) => {
                 return skip_times_fetch_failure(FetchFailure::from_send_error(

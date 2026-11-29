@@ -5,9 +5,7 @@ use crate::providers::addon_resource::{
 use crate::providers::ttl_cache::{
     hash_segment, FetchContract, FetchFailure, FetchFailureCooldown, InFlight, TtlCache,
 };
-use crate::providers::{
-    ensure_rustls_crypto_provider, fetch_policy, lock_or_recover, non_blank, read_bounded_body,
-};
+use crate::providers::{fetch_policy, lock_or_recover, non_blank, provider_http_builder};
 use regex::Regex;
 use reqwest::{header, Client};
 use serde::Deserialize;
@@ -204,7 +202,7 @@ const STREAM_COOLDOWN_MESSAGE: &str =
     "Addon stream fetch skipped: the source is cooling down after a recent transport failure.";
 
 pub(crate) struct AddonTransport {
-    client: Client,
+    client: LazyLock<reqwest::Result<Client>>,
     /// Prepared rows keyed by `stream_cache_key`; hits clone the `Arc` handle once.
     pub(super) cache: TtlCache<Arc<[AddonStream]>>,
     /// Bumped by `clear_cache`: in-flight fetches must not repopulate cleared entries.
@@ -266,36 +264,28 @@ impl AddonTransport {
     }
 
     pub(crate) fn new() -> Self {
-        // Browser-like headers for CDN/anti-bot compatibility.
-        let headers = [
-            (header::ACCEPT, "application/json, text/plain, */*"),
-            (header::ACCEPT_LANGUAGE, "en-US,en;q=0.9"),
-            (header::ACCEPT_ENCODING, "gzip, deflate, br"),
-            (header::CONNECTION, "keep-alive"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name, header::HeaderValue::from_static(value)))
-        .collect::<header::HeaderMap>();
-
         Self {
-            client: {
-                ensure_rustls_crypto_provider();
+            client: LazyLock::new(|| {
+                let headers = [
+                    (header::ACCEPT, "application/json, text/plain, */*"),
+                    (header::ACCEPT_LANGUAGE, "en-US,en;q=0.9"),
+                    (header::ACCEPT_ENCODING, "gzip, deflate, br"),
+                    (header::CONNECTION, "keep-alive"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name, header::HeaderValue::from_static(value)))
+                .collect();
                 // Stream-specific browser identity, separate from `build_provider_http_client`.
-                Client::builder()
+                provider_http_builder()
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36")
                 .default_headers(headers)
-                .redirect(fetch_policy::ssrf_redirect_policy())
-                // Auto-Referer would carry credential-bearing addon paths/queries to redirect targets.
-                .referer(false)
                 .connect_timeout(Duration::from_secs(12))
                 .timeout(Duration::from_secs(STREAM_REQUEST_TIMEOUT_SECS))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .tcp_keepalive(Duration::from_secs(30))
                 .build()
-                // Fail closed: a fallback client would silently drop the SSRF redirect policy.
-                .expect("addon transport HTTP client must build")
-            },
+            }),
             cache: TtlCache::new(
                 STREAM_CACHE_MAX_ENTRIES,
                 STREAM_CACHE_TTL,
@@ -452,31 +442,28 @@ impl AddonTransport {
         origin: &str,
         prepare: impl FnOnce(Vec<AddonStream>) -> Vec<AddonStream> + Send + 'static,
     ) -> Result<Vec<AddonStream>, FetchFailure> {
-        let res = self
+        let request = self
             .client
+            .as_ref()
+            .map_err(|_| {
+                FetchFailure::Fatal("Could not initialize the stream HTTP client.".to_string())
+            })?
             .get(url)
             .header(header::ORIGIN, origin)
-            .header(header::REFERER, format!("{}/", origin))
-            .send()
-            .await
-            .map_err(|e| {
-                let e = e.without_url();
-                FetchFailure::from_send_error(&e, e.to_string())
-            })?;
-
-        if !res.status().is_success() {
-            let status = res.status();
-            return Err(FetchFailure::from_http_status(
-                status,
+            .header(header::REFERER, format!("{}/", origin));
+        let bytes = fetch_policy::fetch_addon_body(
+            request,
+            STREAM_MAX_BYTES,
+            ToString::to_string,
+            |status| {
                 format!(
                     "Configured addon returned HTTP {}. Check the addon URL in Settings → Addons.",
                     status.as_u16()
-                ),
-            ));
-        }
-
-        let bytes =
-            read_bounded_body(res, STREAM_MAX_BYTES, |_| STREAM_BODY_TOO_LARGE.to_string()).await?;
+                )
+            },
+            |_| STREAM_BODY_TOO_LARGE.to_string(),
+        )
+        .await?;
 
         tokio::task::spawn_blocking(move || {
             let mut streams = decode_stream_items(&bytes).map_err(FetchFailure::Fatal)?;

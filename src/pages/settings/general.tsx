@@ -2,11 +2,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AppWindow,
   House,
+  LogIn,
   Minimize2,
   PanelBottom,
   PanelBottomClose,
   Power,
-  Rocket,
 } from 'lucide-react';
 import { useId } from 'react';
 import { toast } from 'sonner';
@@ -103,9 +103,9 @@ export function GeneralSettings() {
     START_PAGES.find((option) => option.value === preferences.startupPage)?.label ?? 'Home';
 
   return (
-    <div className='@container/general space-y-8'>
+    <div className='@container/general space-y-6'>
       <SettingsQueryError query={preferencesQuery} message="Couldn't load your preferences." />
-      <div className='grid items-start gap-x-5 gap-y-8 @min-[54rem]/general:grid-cols-2'>
+      <div className='grid items-start gap-x-5 gap-y-6 @min-[46rem]/general:grid-cols-2'>
         <SettingsGroup>
           <SettingsGroupHeader
             icon={Power}
@@ -129,7 +129,7 @@ export function GeneralSettings() {
                 />
               </SettingsRow>
               <SettingsRow
-                icon={Rocket}
+                icon={LogIn}
                 label='Launch at login'
                 description='Open Stremiro when you sign in.'
                 descriptionId={`${descriptionId}-login`}
@@ -216,7 +216,7 @@ export function GeneralSettings() {
               </SettingsRow>
             </SettingsBody>
             {trayEnabled ? (
-              <div className='flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.055] bg-black/25 px-4 py-2.5 sm:px-6'>
+              <div className='flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.055] bg-black/25 px-4 py-2.5 sm:px-5'>
                 <p className='text-[12.5px] text-zinc-400'>
                   Click the tray icon to reopen, or right-click it to quit.
                 </p>
@@ -225,7 +225,7 @@ export function GeneralSettings() {
                   size='sm'
                   disabled={isHydrating || launchMutation.isPending || hideMutation.isPending}
                   aria-busy={hideMutation.isPending || undefined}
-                  className='h-7 rounded-md px-2.5 text-[12px] font-medium text-zinc-300 hover:bg-white/[0.06] hover:text-white'
+                  className='h-8 rounded-md px-3 text-[13px] font-medium text-zinc-300 hover:bg-white/[0.06] hover:text-white'
                   onClick={() => hideMutation.mutate()}
                 >
                   Hide now

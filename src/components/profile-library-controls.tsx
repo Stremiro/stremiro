@@ -197,7 +197,7 @@ export function LibraryToolbar({
               />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align='start' className='w-44 bg-zinc-950/98 border-white/10'>
+          <DropdownMenuContent align='start' className='w-44'>
             <FilterMenuItem
               checked={statusFilter === 'all'}
               onSelect={() => onStatusFilterChange('all')}
@@ -265,7 +265,7 @@ export function LibraryToolbar({
                 />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align='end' className='w-36 bg-zinc-950/98 border-white/10'>
+            <DropdownMenuContent align='end' className='w-36'>
               {LIBRARY_SORT_KEYS.map((key) => {
                 const { label, icon: ItemIcon } = LIBRARY_SORT_OPTIONS[key];
                 return (

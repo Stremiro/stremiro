@@ -429,7 +429,7 @@ fn default_install_aliases_preserve_stored_and_backup_identities() {
         Some(serde_json::json!(expected))
     );
     assert_eq!(
-        crate::commands::config_commands::prepare_imported_addon_configs(&fixture.store, legacy)
+        crate::commands::addon_settings::prepare_imported_addon_configs(&fixture.store, legacy)
             .added,
         0
     );

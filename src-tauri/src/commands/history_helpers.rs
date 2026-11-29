@@ -4,7 +4,6 @@ use super::{
     WatchProgress, MEDIA_TITLE_MAX_CHARS,
 };
 use crate::providers::{bound_optional, non_blank, trim_to_max};
-use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 
 const WATCH_PROGRESS_POSITION_SAVE_DELTA_SECS: f64 = 4.0;
@@ -389,10 +388,9 @@ fn is_watched_progress(item: &WatchProgress) -> bool {
     at_resume_ceiling(item)
 }
 
-pub(super) fn continue_watching_candidates(
-    items: &[impl Borrow<WatchProgress>],
-) -> impl Iterator<Item = &WatchProgress> {
-    let items = items.iter().map(Borrow::borrow);
+pub(super) fn continue_watching_candidates<'a>(
+    items: impl Iterator<Item = &'a WatchProgress> + Clone,
+) -> impl Iterator<Item = &'a WatchProgress> {
     let mut completed = HashMap::new();
     for row in items.clone().filter(|row| is_watched_progress(row)) {
         if let Some((season, episode)) =
@@ -418,22 +416,23 @@ pub(super) fn continue_watching_candidates(
 
 /// Keeps latest title metadata/recency but advances from the furthest watched
 /// canonical episode so rewatches can't suggest an already-seen one.
-pub(crate) fn choose_up_next_source(
-    items: Vec<Cow<'_, WatchProgress>>,
+pub(crate) fn choose_up_next_source<'a>(
+    items: impl Iterator<Item = &'a WatchProgress> + Clone,
     source_health_priorities: &HashMap<String, u8>,
 ) -> Option<WatchProgress> {
-    if continue_watching_candidates(&items).next().is_some() {
+    if continue_watching_candidates(items.clone()).next().is_some() {
         return None;
     }
-    let latest = items
-        .iter()
-        .min_by_key(|item| std::cmp::Reverse(item.last_watched))?;
+    let (latest_index, latest) = items
+        .clone()
+        .enumerate()
+        .min_by_key(|(_, item)| std::cmp::Reverse(item.last_watched))?;
     if !is_series_like_watch_progress(latest) {
         return None;
     }
     let specials = watch_progress_absolute_season(latest)? == 0;
     let furthest = items
-        .iter()
+        .clone()
         .filter(|item| is_watched_progress(item))
         .filter_map(|item| {
             let season = watch_progress_absolute_season(item)?;
@@ -441,7 +440,11 @@ pub(crate) fn choose_up_next_source(
             ((season == 0) == specials).then_some((season, episode))
         })
         .max()?;
-    let mut source = choose_latest_entry(items, Some(source_health_priorities))?;
+    let donors = items
+        .enumerate()
+        .filter_map(|(index, item)| (index != latest_index).then_some(item));
+    let mut source =
+        merge_watch_progress_donors(latest.clone(), donors, Some(source_health_priorities));
     if !is_watched_progress(&source) {
         return None;
     }
@@ -653,51 +656,40 @@ pub(crate) enum HistoryEntryQuery<'a> {
 }
 
 pub(crate) fn choose_entry(
-    items: Vec<WatchProgress>,
+    mut items: Vec<WatchProgress>,
     query: HistoryEntryQuery<'_>,
     source_health_priorities: Option<&HashMap<String, u8>>,
 ) -> Option<WatchProgress> {
-    let items: Vec<_> = items.into_iter().map(Cow::Owned).collect();
-    match query {
-        HistoryEntryQuery::Latest => choose_latest_entry(items, source_health_priorities),
-        HistoryEntryQuery::Exact {
-            media_id,
-            media_type,
-            season,
-            episode,
-        } => {
-            let normalized_type = normalize_watch_progress_type(media_type)?;
-            let normalized_id = media_id.trim();
-            if normalized_id.is_empty() {
-                return None;
-            }
-            let mut candidates = items;
-            candidates.retain(|item| {
-                item.id == normalized_id
-                    && normalize_watch_progress_type(&item.type_).as_deref()
-                        == Some(normalized_type.as_str())
-            });
-            let has_canonical_match = candidates
-                .iter()
-                .any(|item| matches_exact_watch_progress_episode(item, season, episode));
-            // Raw coordinates may alias another episode's canonical claim, including for donors.
-            candidates.retain(|item| {
-                matches_exact_watch_progress_episode(item, season, episode)
-                    || (!has_canonical_match
-                        && season.is_some()
-                        && episode.is_some()
-                        && item.season == season
-                        && item.episode == episode)
-            });
-            choose_latest_entry(candidates, source_health_priorities)
+    if let HistoryEntryQuery::Exact {
+        media_id,
+        media_type,
+        season,
+        episode,
+    } = query
+    {
+        let normalized_type = normalize_watch_progress_type(media_type)?;
+        let normalized_id = media_id.trim();
+        if normalized_id.is_empty() {
+            return None;
         }
+        items.retain(|item| {
+            item.id == normalized_id
+                && normalize_watch_progress_type(&item.type_).as_deref()
+                    == Some(normalized_type.as_str())
+        });
+        let has_canonical_match = items
+            .iter()
+            .any(|item| matches_exact_watch_progress_episode(item, season, episode));
+        // Raw coordinates may alias another episode's canonical claim, including for donors.
+        items.retain(|item| {
+            matches_exact_watch_progress_episode(item, season, episode)
+                || (!has_canonical_match
+                    && season.is_some()
+                    && episode.is_some()
+                    && item.season == season
+                    && item.episode == episode)
+        });
     }
-}
-
-fn choose_latest_entry(
-    mut items: Vec<Cow<'_, WatchProgress>>,
-    source_health_priorities: Option<&HashMap<String, u8>>,
-) -> Option<WatchProgress> {
     // `min_by_key` keeps stable-sort tie semantics (first wins) without the full ordering pass.
     let chosen_index = items
         .iter()
@@ -705,24 +697,24 @@ fn choose_latest_entry(
         .min_by_key(|(_, item)| std::cmp::Reverse(item.last_watched))?
         .0;
     if items.len() == 1 || !is_series_like_watch_progress(&items[chosen_index]) {
-        let mut chosen = items.swap_remove(chosen_index).into_owned();
+        let mut chosen = items.swap_remove(chosen_index);
         hydrate_watch_progress_lookup_id(&mut chosen);
         return Some(chosen);
     }
-    let chosen = items.remove(chosen_index).into_owned();
+    let chosen = items.remove(chosen_index);
     Some(merge_watch_progress_donors(
         chosen,
-        items,
+        &items,
         source_health_priorities,
     ))
 }
 
-/// The donor-merge half of `choose_latest_entry`, shared with the per-episode claimant
+/// The donor merge is shared by the title, Up Next and per-episode claimant
 /// map: hydrate the seed, then fold co-claimants (quality-sorted, `last_watched` ties)
 /// through `merge_watch_progress_from_donor`. Non-series seeds never take donors.
 pub(crate) fn merge_watch_progress_donors<'a>(
     mut chosen: WatchProgress,
-    donors: impl IntoIterator<Item = Cow<'a, WatchProgress>>,
+    donors: impl IntoIterator<Item = &'a WatchProgress>,
     source_health_priorities: Option<&HashMap<String, u8>>,
 ) -> WatchProgress {
     if !is_series_like_watch_progress(&chosen) {
@@ -742,7 +734,7 @@ pub(crate) fn merge_watch_progress_donors<'a>(
     });
 
     for donor in donors {
-        merge_watch_progress_from_donor(&mut chosen, donor.as_ref(), source_health_priorities);
+        merge_watch_progress_from_donor(&mut chosen, donor, source_health_priorities);
     }
 
     hydrate_watch_progress_lookup_id(&mut chosen);

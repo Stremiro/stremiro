@@ -411,10 +411,8 @@ export function usePlayerResumeController({
     );
 
     void api
-      .getWatchProgress(mediaId, mediaType, absoluteSeason, absoluteEpisode)
-      .then((progress) => {
-        const candidate = progress?.resume_start_time;
-
+      .getResumePosition(mediaId, mediaType, absoluteSeason, absoluteEpisode)
+      .then((candidate) => {
         if (cancelled || requestMediaKey !== resumeMediaKeyRef.current || !candidate) {
           return;
         }

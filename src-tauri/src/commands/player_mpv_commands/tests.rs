@@ -1,6 +1,7 @@
 use super::*;
 use crate::commands::streaming_helpers::PLAYBACK_URL_MAX_BYTES;
 use serde_json::json;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn cancelled_native_waiter_does_not_run_or_release_running_operation() {
@@ -273,14 +274,12 @@ fn mpv_config_applies_initial_playback_settings_and_passes_native_validation() {
 
 #[test]
 fn mpv_command_allowlist_admits_only_player_verbs() {
-    for verb in ["seek", "cycle", "loadfile", "set"] {
-        // Property/URL checks still apply; pick args that satisfy them.
-        let args = match verb {
-            "loadfile" => vec![json!("https://example.com/x")],
-            "set" | "cycle" => vec![json!("pause")],
-            _ => vec![json!("0")],
-        };
-        assert!(validate_mpv_command(verb, &args).is_ok(), "{verb} rejected");
+    for command in [
+        json!({"kind": "seek", "seconds": 0}),
+        json!({"kind": "togglePause"}),
+        json!({"kind": "load", "url": "https://example.com/x"}),
+    ] {
+        assert!(serde_json::from_value::<PlayerMpvCommand>(command).is_ok());
     }
 
     for verb in [
@@ -291,11 +290,20 @@ fn mpv_command_allowlist_admits_only_player_verbs() {
         "write-watch-later-config",
         "load-script",
         "sub-add",
+        "set",
     ] {
         assert!(
-            validate_mpv_command(verb, &[json!("x")]).is_err(),
+            serde_json::from_value::<PlayerMpvCommand>(json!({"kind": verb})).is_err(),
             "{verb} allowed"
         );
+    }
+    for command in [
+        json!({"kind": "load", "url": "https://example.com/file", "headers": 42}),
+        json!({"kind": "load", "url": "https://example.com/file", "mode": "append"}),
+        json!({"kind": "seek", "seconds": "0"}),
+        json!({"kind": "togglePause", "property": "volume"}),
+    ] {
+        assert!(serde_json::from_value::<PlayerMpvCommand>(command).is_err());
     }
 }
 
@@ -315,10 +323,7 @@ fn mpv_command_targets_are_gated() {
         "https://134744072/video",
         "https://[2606:4700:4700::1111]/video",
     ] {
-        assert!(
-            validate_mpv_command("loadfile", &[json!(target)]).is_err(),
-            "{target}"
-        );
+        assert!(validate_stream_load(target, "").is_err(), "{target}");
     }
     for target in [
         "https://example.com/video",
@@ -327,38 +332,8 @@ fn mpv_command_targets_are_gated() {
         "http://[::1]:11470/video",
         "http://8.8.8.8/video",
     ] {
-        assert!(
-            validate_mpv_command("loadfile", &[json!(target)]).is_ok(),
-            "{target}"
-        );
-        assert!(
-            validate_mpv_command("loadfile", &[json!(target), json!("replace")]).is_ok(),
-            "{target}"
-        );
+        assert!(validate_stream_load(target, "").is_ok(), "{target}");
     }
-    for args in [
-        vec![],
-        vec![json!(true)],
-        vec![json!(42)],
-        vec![json!("https://example.com/video"), json!(true)],
-        vec![json!("https://example.com/video"), json!(42)],
-        vec![json!("https://example.com/video"), json!("append")],
-        vec![json!("https://example.com/video"), json!("--pause")],
-        vec![
-            json!("https://example.com/video"),
-            json!("replace"),
-            json!(0),
-        ],
-        vec![
-            json!("https://example.com/video"),
-            json!("replace"),
-            json!("pause=yes"),
-        ],
-    ] {
-        assert!(validate_mpv_command("loadfile", &args).is_err(), "{args:?}");
-    }
-    assert!(validate_mpv_command("sub-add", &[json!("\\\\nas\\share\\s.srt")]).is_err());
-
     // Direct IPC must enforce the same subtitle policy as addon ingestion.
     for target in [
         "https://",
@@ -387,36 +362,25 @@ fn mpv_command_targets_are_gated() {
         None
     )
     .is_err());
-    assert!(validate_mpv_command("set", &[json!("script"), json!("evil.lua")]).is_err());
-    assert!(validate_mpv_command("cycle", &[json!("watch-later-directory")]).is_err());
-    assert!(validate_mpv_command("set", &[json!("screenshot-directory"), json!("C:\\")]).is_err());
-    assert!(validate_mpv_command("set", &[json!("volume"), json!("80")]).is_ok());
     for property in ["aid", "sid", "sub"] {
-        assert!(validate_mpv_command("cycle", &[json!(property)]).is_err());
-        assert!(validate_mpv_command("set", &[json!(property), json!(1)]).is_err());
         assert!(validate_mpv_properties(&[(property.to_string(), json!(1))]).is_err());
     }
-    assert!(validate_mpv_command("cycle", &[json!("volume")]).is_err());
 }
 
 #[test]
-fn mpv_command_rejects_non_scalar_or_oversized_args() {
-    assert!(validate_mpv_command("seek", &[json!(["nested"])]).is_err());
-    assert!(validate_mpv_command("seek", &[json!("x".repeat(MPV_ARG_MAX_CHARS + 1))]).is_err());
-    let too_many = vec![json!("0"); MPV_COMMAND_MAX_ARGS + 1];
-    assert!(validate_mpv_command("seek", &too_many).is_err());
+fn mpv_stream_load_bounds_url_size() {
     let prefix = "https://example.com/";
     let mut target = format!(
         "{prefix}{}",
         "x".repeat(PLAYBACK_URL_MAX_BYTES - prefix.len())
     );
-    assert!(validate_mpv_command("loadfile", &[json!(target), json!("replace")]).is_ok());
+    assert!(validate_stream_load(&target, "").is_ok());
     target.push('x');
-    assert!(validate_mpv_command("loadfile", &[json!(target)]).is_err());
+    assert!(validate_stream_load(&target, "").is_err());
 }
 
 #[test]
-fn loadfile_accepts_percent_encoded_ingress_urls_without_widening_other_args() {
+fn loadfile_accepts_percent_encoded_ingress_urls() {
     let prefix = "https://example.com/";
     let fragment = "#file=Episode%201.mkv&hint=%2f%2F+opaque";
     for character in ["漢", "\u{10000}"] {
@@ -429,9 +393,7 @@ fn loadfile_accepts_percent_encoded_ingress_urls_without_widening_other_args() {
         assert!(canonical.len() > MPV_ARG_MAX_CHARS);
         assert!(canonical.len() <= PLAYBACK_URL_MAX_BYTES);
         for target in [raw, canonical] {
-            assert!(validate_mpv_command("loadfile", &[json!(target), json!("replace")]).is_ok());
-            assert!(validate_mpv_command("seek", &[json!(target)]).is_err());
-            assert!(validate_mpv_command("sub-add", &[json!(target), json!("select")]).is_err());
+            assert!(validate_stream_load(&target, "").is_ok());
         }
     }
 }
@@ -446,7 +408,7 @@ fn loadfile_rejects_urls_whose_canonical_encoding_exceeds_the_playback_bound() {
     let canonical = reqwest::Url::parse(&raw).unwrap().to_string();
     assert!(canonical.len() > PLAYBACK_URL_MAX_BYTES);
     for target in [raw, canonical] {
-        assert!(validate_mpv_command("loadfile", &[json!(target)]).is_err());
+        assert!(validate_stream_load(&target, "").is_err());
     }
 }
 
@@ -457,8 +419,7 @@ fn property_batches_validate_every_entry_and_bound_native_work() {
         ["sub-pos", 90],
         ["sub-scale", 1.1],
         ["sub-visibility", false],
-        ["sub-visibility", true],
-        ["http-header-fields", ""]
+        ["sub-visibility", true]
     ]))
     .unwrap();
     assert!(validate_mpv_properties(&properties).is_ok());
@@ -754,17 +715,16 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
     assert!(
         validate_mpv_properties(&[("af".to_string(), json!("lavfi=[amovie=secret]"))]).is_err()
     );
-    assert!(validate_mpv_command("set", &[json!("af"), json!("lavfi=[amovie=secret]")]).is_err());
     let properties = vec![
         ("sub-delay".to_string(), json!(0.2)),
         ("sub-pos".to_string(), json!(90)),
-        ("http-header-fields".to_string(), json!("")),
+        ("sub-scale".to_string(), json!(1.1)),
     ];
     for fail in [false, true] {
         let mut calls = Vec::new();
         let result = apply_mpv_properties(&properties, None, |name, value| {
             calls.push((name.to_string(), value.clone()));
-            if fail && name != "http-header-fields" {
+            if fail && name != "sub-scale" {
                 Err(name.to_string())
             } else {
                 Ok(())
@@ -783,7 +743,7 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
 }
 
 #[test]
-fn encoded_addon_headers_fit_property_writes_without_widening_other_arguments() {
+fn encoded_addon_headers_are_admitted_only_with_an_active_stream_load() {
     use crate::providers::addons::BehaviorHints;
 
     let hints = BehaviorHints {
@@ -800,44 +760,33 @@ fn encoded_addon_headers_fit_property_writes_without_widening_other_arguments() 
         .collect::<Vec<_>>()
         .join(",");
     assert!(fields.len() > MPV_ARG_MAX_CHARS);
-    for value in [json!(fields), json!("")] {
+    let url = "https://cdn.example/video.mkv?token=x";
+    for value in [fields.as_str(), ""] {
+        assert!(validate_stream_load(url, value).is_ok());
         assert!(
-            validate_mpv_properties(&[("http-header-fields".to_string(), value.clone())]).is_ok()
-        );
-        assert!(validate_mpv_command("set", &[json!("http-header-fields"), value.clone()]).is_ok());
-        assert!(
-            validate_mpv_command("cycle", &[json!("http-header-fields"), value.clone()]).is_err()
+            validate_mpv_properties(&[("http-header-fields".to_string(), json!(value))]).is_err()
         );
     }
     for value in [
-        json!("x".repeat(2 * crate::providers::addons::MAX_PROXY_HEADERS_BYTES + 1)),
-        json!("Authorization: secret\r\nX-Injected: value"),
-        json!("Cookie: secret\nX-Injected: value"),
-        json!(80),
+        "x".repeat(2 * crate::providers::addons::MAX_PROXY_HEADERS_BYTES + 1),
+        "Authorization: invalid\r\n".to_string(),
+        "Cookie: invalid\0".to_string(),
     ] {
-        assert!(
-            validate_mpv_properties(&[("http-header-fields".to_string(), value.clone())]).is_err()
-        );
-        for verb in ["set", "cycle"] {
-            assert!(
-                validate_mpv_command(verb, &[json!("http-header-fields"), value.clone()]).is_err()
-            );
-        }
+        assert!(validate_stream_load(url, &value).is_err());
     }
-    assert!(validate_mpv_command("seek", &[json!(fields)]).is_err());
 
-    // Global stream headers are withheld from subtitle hosts on other origins.
-    let stream = "https://cdn.example/video.mkv?token=x";
-    assert!(shares_stream_origin(
-        stream,
-        "HTTPS://CDN.example:443/sub.srt"
-    ));
-    for subtitle in [
+    let stream = (
+        validate_stream_load(url, &fields).unwrap(),
+        subtitles::request_headers(&fields),
+    );
+    let same_origin = Url::parse("HTTPS://CDN.example:443/sub.srt").unwrap();
+    assert_eq!(subtitle_headers(&stream, url, &same_origin), stream.1);
+    assert!(subtitle_headers(&stream, "https://cdn.example/older.mkv", &same_origin).is_empty());
+    for target in [
         "http://cdn.example/sub.srt",
         "https://subs.example/sub.srt",
         "https://cdn.example:8443/sub.srt",
-        "not a url",
     ] {
-        assert!(!shares_stream_origin(stream, subtitle), "{subtitle}");
+        assert!(subtitle_headers(&stream, url, &Url::parse(target).unwrap()).is_empty());
     }
 }

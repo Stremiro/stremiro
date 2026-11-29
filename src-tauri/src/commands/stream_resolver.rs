@@ -1,22 +1,13 @@
 use super::streaming_helpers::parse_playback_url;
-use crate::providers::fetch_policy::MAX_REDIRECT_HOPS;
+use crate::providers::fetch_policy::{
+    build_media_http_client, follow_media_redirects, same_origin_for_proxy_headers,
+};
 use serde::Serialize;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-/// Shared probe client. Redirects are disabled: `resolve_final_direct_url` walks hops
-/// manually so addon `proxyHeaders` secrets are forwarded only to the initial
-/// origin, including same-origin redirect hops, never to another host.
-static REDIRECT_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    crate::providers::ensure_rustls_crypto_provider();
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .build()
-        // Fail closed: a builder fallback would silently drop `Policy::none` and bypass the redirect/SSRF gating.
-        .expect("redirect-disabled probe client must build")
-});
+static PROBE_CLIENT: LazyLock<reqwest::Result<reqwest::Client>> =
+    LazyLock::new(|| build_media_http_client(Duration::from_secs(8)));
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,119 +116,43 @@ fn proxy_header_map(headers: &[(String, String)]) -> reqwest::header::HeaderMap 
     map
 }
 
-/// Terminal outcome of the manual redirect walk.
-enum ProbeLanding {
-    /// Chain terminated at a success/partial response with this landed URL.
-    Landed(String),
-    /// Chain terminated at a non-success, non-redirect status.
-    TerminalStatus(u16),
-    /// Chain ended without a followable target (missing/unparseable Location).
-    DeadEnd,
-}
-
-/// Both probes fold a chain landing the same way; `context` is "HEAD" or the
-/// earlier probe's failure a range-GET retry prefixes, and `rate_limited`
-/// carries a HEAD 429 through the retry's dead end.
-fn landing_result(
-    landing: ProbeLanding,
-    direct_url: &reqwest::Url,
-    context: &str,
-    rate_limited: bool,
-) -> Result<String, ProbeError> {
-    match landing {
-        ProbeLanding::Landed(landed) => Ok(landed),
-        // Advisory terminal status: pass the original URL to libmpv like a direct advisory.
-        ProbeLanding::TerminalStatus(status) if is_advisory_probe_status(status) => {
-            Ok(direct_url.to_string())
-        }
-        ProbeLanding::TerminalStatus(status) => Err(ProbeError::status(
-            format!("{context} redirect chain ended with HTTP {status}"),
-            status,
-        )),
-        ProbeLanding::DeadEnd => Err(ProbeError {
-            message: format!("{context} redirect chain had no followable target"),
-            rate_limited,
-        }),
-    }
-}
-
-fn resolve_redirect_url(base: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
-    let mut target = base
-        .join(location)
-        .map_err(|_| "Direct stream resolved to an invalid URL.".to_string())?;
-    if !location.contains('#') {
-        target.set_fragment(base.fragment());
-    }
-    Ok(target)
-}
-
-/// Walk a redirect chain hop-by-hop, re-attaching proxy secrets only on the first
-/// hop's origin (a `302` elsewhere must not exfiltrate bearer tokens). Every hop
-/// passes `redirect_target_allowed`; violations fail closed.
-async fn follow_redirect_hop(
+async fn resolve_stream_redirects(
+    client: &reqwest::Client,
     initial: &reqwest::Url,
     response: reqwest::Response,
     headers: &reqwest::header::HeaderMap,
-) -> Result<ProbeLanding, String> {
-    let client = &*REDIRECT_CLIENT;
-    // Resolve `Location` manually so each hop is gated before request; `base` tracks the issuing hop.
-    let mut base = initial.clone();
-    let mut current = response;
-    let mut hops = 0;
-    loop {
-        if !current.status().is_redirection() {
-            let status = current.status();
-            if status.is_success() {
-                validate_probe_content_type(current.headers())?;
-                return Ok(ProbeLanding::Landed(base.into()));
-            }
-            return Ok(ProbeLanding::TerminalStatus(status.as_u16()));
-        }
-        // Matches the policy's `previous().len() > MAX_REDIRECT_HOPS` bound.
-        if hops == MAX_REDIRECT_HOPS {
-            return Err("Direct stream exceeded the redirect limit.".to_string());
-        }
-        let next_url = current
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(|location| resolve_redirect_url(&base, location));
-        drop(current);
-        let Some(next_url) = next_url else {
-            return Ok(ProbeLanding::DeadEnd);
-        };
-        let next_url = next_url?;
-        if !crate::providers::fetch_policy::redirect_target_allowed(initial, &next_url) {
-            return Err("Direct stream resolved to a blocked redirect target.".to_string());
-        }
-        // One-byte range — an unranged GET on the landing hop would start streaming the whole body.
-        let mut request = client
-            .get(next_url.clone())
-            .header(reqwest::header::RANGE, "bytes=0-0");
-        // Same-origin hops keep the addon's required headers; cross-origin hops go without.
-        if crate::providers::fetch_policy::same_origin_for_proxy_headers(initial, &next_url) {
-            request = request.headers(headers.clone());
-        }
-        current = request.send().await.map_err(|error| {
+    context: &str,
+) -> Result<String, ProbeError> {
+    let (landed, response) = follow_media_redirects(initial, response, headers, |url| {
+        client.get(url).header(reqwest::header::RANGE, "bytes=0-0")
+    })
+    .await
+    .map_err(|error| format!("{context} {error}"))?;
+    let status = response.status();
+    if status.is_success() {
+        validate_probe_content_type(response.headers())?;
+    } else if !is_advisory_probe_status(status.as_u16()) {
+        return Err(ProbeError::status(
             format!(
-                "Direct stream redirect probe failed: {}",
-                error.without_url()
-            )
-        })?;
-        base = next_url;
-        hops += 1;
-        // No recheck — `next_url` already passed `redirect_target_allowed`.
+                "{context} redirect chain ended with HTTP {}",
+                status.as_u16()
+            ),
+            status.as_u16(),
+        ));
     }
+    // Let mpv handle advisory responses at the vetted URL with that origin's headers.
+    Ok(landed.into())
 }
 
 async fn resolve_final_direct_url(
     direct_url: &reqwest::Url,
     request_headers: &[(String, String)],
 ) -> Result<String, ProbeError> {
-    let client = &*REDIRECT_CLIENT;
+    let client = PROBE_CLIENT
+        .as_ref()
+        .map_err(|_| "Could not initialize the stream probe HTTP client.".to_string())?;
     // Header-gated CDNs answer probes only with their required headers — the same entries libmpv will send.
     let headers = proxy_header_map(request_headers);
-    // Hop-by-hop HEAD walk — only a HEAD transport failure falls through to the range probe.
     let head_error = match client
         .head(direct_url.clone())
         .headers(headers.clone())
@@ -245,31 +160,25 @@ async fn resolve_final_direct_url(
         .await
     {
         Ok(resp) if resp.status().is_redirection() => {
-            return landing_result(
-                follow_redirect_hop(direct_url, resp, &headers).await?,
-                direct_url,
-                "HEAD",
-                false,
-            );
+            return resolve_stream_redirects(client, direct_url, resp, &headers, "HEAD").await;
         }
         // Some servers report a default type on HEAD only; the range GET decides.
         Ok(resp) if resp.status().is_success() => match validate_probe_content_type(resp.headers())
         {
             Ok(()) => return Ok(direct_url.to_string()),
-            Err(message) => message.into(),
+            Err(message) => message,
         },
-        // HEAD-only advisory or hard status: the range GET still runs; its error context starts here.
-        Ok(resp) => ProbeError::status(
-            format!("HEAD probe returned HTTP {}", resp.status().as_u16()),
-            resp.status().as_u16(),
-        ),
+        Ok(resp) => {
+            let status = resp.status();
+            let message = format!("HEAD probe returned HTTP {}", status.as_u16());
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(ProbeError::status(message, status.as_u16()));
+            }
+            message
+        }
         // reqwest errors embed the full URL (possibly a signed token) — drop it before IPC.
-        Err(error) => format!("HEAD probe failed: {}", error.without_url()).into(),
+        Err(error) => format!("HEAD probe failed: {}", error.without_url()),
     };
-    let ProbeError {
-        rate_limited: head_rate_limited,
-        message: head_error,
-    } = head_error;
 
     match client
         .get(direct_url.clone())
@@ -278,12 +187,16 @@ async fn resolve_final_direct_url(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_redirection() => landing_result(
-            follow_redirect_hop(direct_url, resp, &headers).await?,
-            direct_url,
-            &format!("{head_error};"),
-            head_rate_limited,
-        ),
+        Ok(resp) if resp.status().is_redirection() => {
+            resolve_stream_redirects(
+                client,
+                direct_url,
+                resp,
+                &headers,
+                &format!("{head_error};"),
+            )
+            .await
+        }
         Ok(resp) if resp.status().is_success() => {
             validate_probe_content_type(resp.headers())?;
             Ok(direct_url.to_string())
@@ -297,10 +210,9 @@ async fn resolve_final_direct_url(
                 status,
             ))
         }
-        Err(error) => Err(ProbeError {
-            message: format!("{head_error}; range probe failed: {}", error.without_url()),
-            rate_limited: head_rate_limited,
-        }),
+        Err(error) => {
+            Err(format!("{head_error}; range probe failed: {}", error.without_url()).into())
+        }
     }
 }
 
@@ -329,12 +241,11 @@ fn build_resolved_direct_stream(
     let landed = parse_playback_url(&final_url).ok_or_else(|| {
         "Resolved stream URL is invalid, oversized or an unverifiable HTTPS IP address.".to_string()
     })?;
-    let request_headers =
-        if crate::providers::fetch_policy::same_origin_for_proxy_headers(initial, &landed) {
-            request_headers
-        } else {
-            &[]
-        };
+    let request_headers = if same_origin_for_proxy_headers(initial, &landed) {
+        request_headers
+    } else {
+        &[]
+    };
     Ok(ResolvedStream {
         url: final_url,
         mpv_http_header_fields: format_mpv_http_header_fields(request_headers),

@@ -14,20 +14,18 @@ use super::player_track_commands::{mpv_property, property_flag};
 use super::streaming_helpers::parse_playback_url;
 use crate::providers::fetch_policy::same_origin_for_proxy_headers;
 use crate::providers::lock_or_recover;
-use serde::Serialize;
+use reqwest::{header::HeaderMap, Url};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Mutex;
 use tauri::{command, AppHandle, Manager, Window};
 use tauri_plugin_libmpv::{Error as MpvError, MpvConfig, MpvExt, VideoMarginRatio};
 
 mod subtitles;
 
-/// mpv verbs the UI is allowed to issue.
-const MPV_COMMANDS: &[&str] = &["cycle", "loadfile", "seek", "set"];
-
-/// Properties writable via `set_property` or the `set` verb.
+/// Properties writable via the property-batch command.
 const MPV_SETTABLE_PROPERTIES: &[&str] = &[
     "pause",
     "volume",
@@ -37,19 +35,32 @@ const MPV_SETTABLE_PROPERTIES: &[&str] = &[
     "sub-pos",
     "sub-scale",
     "sub-visibility",
-    "http-header-fields",
 ];
 
-/// Properties the `cycle` verb may toggle; it carries no value, so numeric
-/// bounds cannot be enforced for anything else.
-const MPV_CYCLE_PROPERTIES: &[&str] = &["pause"];
-
-const MPV_COMMAND_MAX_ARGS: usize = 8;
 const MPV_ARG_MAX_CHARS: usize = 4096;
 
-static MPV_OP_GATE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+static MPV_OP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static MPV_MUTE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static MPV_WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Preloads the bundled libmpv DLL and shader cache directory while stream lookup waits on network I/O.
+pub(crate) fn warm_mpv_in_background(app: &AppHandle) {
+    if MPV_WARMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(dir) = app
+            .path()
+            .app_cache_dir()
+            .ok()
+            .map(|dir| dir.join("mpv-shaders"))
+        {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = app.mpv().warm_wrapper();
+    });
+}
 
 fn next_mute_write_epoch() -> u64 {
     MPV_MUTE_EPOCH
@@ -65,24 +76,17 @@ fn is_unmute_value(value: &Value) -> bool {
     value.as_bool() == Some(false) || value.as_str() == Some("no")
 }
 
-/// Last applied stream headers; subtitle downloads receive them only on the stream's origin.
-static MPV_STREAM_HEADER_FIELDS: Mutex<String> = Mutex::new(String::new());
+/// Headers are committed with the active load, and forwarded only to same-origin subtitles.
+static MPV_STREAM_HEADERS: Mutex<Option<(Url, HeaderMap)>> = Mutex::new(None);
 
-fn stream_header_fields() -> std::sync::MutexGuard<'static, String> {
-    lock_or_recover(&MPV_STREAM_HEADER_FIELDS)
-}
-
-fn remember_stream_header_fields(name: &str, value: &Value) {
-    if name == "http-header-fields" {
-        *stream_header_fields() = value.as_str().unwrap_or_default().to_owned();
+fn subtitle_headers(stream: &(Url, HeaderMap), path: &str, subtitle: &Url) -> HeaderMap {
+    if same_origin_for_proxy_headers(&stream.0, subtitle)
+        && Url::parse(path).is_ok_and(|path| path == stream.0)
+    {
+        stream.1.clone()
+    } else {
+        HeaderMap::new()
     }
-}
-
-fn shares_stream_origin(stream_path: &str, url: &str) -> bool {
-    reqwest::Url::parse(stream_path)
-        .ok()
-        .zip(reqwest::Url::parse(url).ok())
-        .is_some_and(|(stream, target)| same_origin_for_proxy_headers(&stream, &target))
 }
 
 pub(crate) async fn run_mpv_op<T, F>(label: &'static str, operation: F) -> Result<T, String>
@@ -91,27 +95,18 @@ where
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + super::BLOCKING_OP_TIMEOUT;
-    let permit = tokio::time::timeout_at(deadline, Arc::clone(&MPV_OP_GATE).lock_owned())
+    let permit = tokio::time::timeout_at(deadline, MPV_OP_GATE.lock())
         .await
         .map_err(|_| format!("mpv {label} timed out."))?;
-    let mut task = tauri::async_runtime::spawn_blocking(move || {
-        // A wedged native call retains the gate: later requests wait without
-        // occupying more blocking threads, even after the caller times out.
+    super::run_blocking_until(deadline, move || {
         let _permit = permit;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!("mpv {label} timed out."));
-        }
         operation()
-    });
-    match tokio::time::timeout_at(deadline, &mut task).await {
-        Ok(result) => result.map_err(|error| format!("mpv {label} failed: {error}"))?,
-        Err(_) => {
-            // Cancel queued work; running native work still owns the plugin
-            // mutex until it finishes, just as with the bounded store path.
-            task.abort();
-            Err(format!("mpv {label} timed out."))
-        }
-    }
+    })
+    .await
+    .map_err(|error| match error {
+        super::BlockingWorkerError::TimedOut => format!("mpv {label} timed out."),
+        super::BlockingWorkerError::Join(error) => format!("mpv {label} failed: {error}"),
+    })?
 }
 
 fn validate_video_margins(ratio: &VideoMarginRatio) -> Result<(), String> {
@@ -129,11 +124,12 @@ fn validate_video_margins(ratio: &VideoMarginRatio) -> Result<(), String> {
 pub async fn player_mpv_destroy(app: AppHandle, window: Window) -> Result<(), String> {
     subtitles::SESSION.cancel();
     run_mpv_op("destroy", move || {
+        subtitles::SESSION.cancel();
         let result = app
             .mpv()
             .destroy(window.label())
             .map_err(|error| format!("mpv destroy failed: {error}"));
-        stream_header_fields().clear();
+        *lock_or_recover(&MPV_STREAM_HEADERS) = None;
         if result.is_ok() {
             subtitles::SESSION.clear_tracks();
         }
@@ -273,95 +269,73 @@ fn is_mpv_property_value(name: &str, value: &Value) -> bool {
                 }
         });
     }
-    if name == "http-header-fields" {
-        // mpv escaping can double the bounded addon header blob's byte length.
-        return value.as_str().is_some_and(|text| {
-            text.len() <= 2 * crate::providers::addons::MAX_PROXY_HEADERS_BYTES
-                && !text.contains(['\r', '\n'])
-        });
-    }
     is_scalar_arg(value)
 }
 
-fn validate_mpv_command(name: &str, args: &[Value]) -> Result<(), String> {
-    if !MPV_COMMANDS.contains(&name) {
-        return Err(format!("mpv command '{name}' is not allowed"));
-    }
-    let first = args.first().and_then(Value::as_str);
-    if args.len() > MPV_COMMAND_MAX_ARGS
-        || args.iter().enumerate().any(|(index, arg)| {
-            if index == 0 && name == "loadfile" {
-                !arg.is_string()
-            } else if index == 1 && matches!(name, "set" | "cycle") {
-                !is_mpv_property_value(first.unwrap_or_default(), arg)
-            } else {
-                !is_scalar_arg(arg)
-            }
-        })
-    {
-        return Err(format!(
-            "mpv command '{name}' received unsupported arguments"
-        ));
-    }
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum PlayerMpvCommand {
+    TogglePause {},
+    Seek {
+        seconds: f64,
+    },
+    Load {
+        url: String,
+        headers: Option<String>,
+    },
+}
 
-    // Verbs whose first argument is a load target or property name need the
-    // tighter checks; the rest take bounded scalars only.
-    match name {
-        "loadfile"
-            if !matches!(args.len(), 1 | 2)
-                || args
-                    .get(1)
-                    .is_some_and(|mode| mode.as_str() != Some("replace"))
-                || first.and_then(parse_playback_url).is_none() =>
-        {
-            Err("mpv 'loadfile' requires an http(s) URL and optional 'replace' mode".to_string())
-        }
-        "set" if !first.is_some_and(|p| MPV_SETTABLE_PROPERTIES.contains(&p)) => {
-            Err(format!("mpv '{name}' property is not allowed"))
-        }
-        "cycle" if !first.is_some_and(|p| MPV_CYCLE_PROPERTIES.contains(&p)) => {
-            Err(format!("mpv '{name}' property is not allowed"))
-        }
-        _ => Ok(()),
+fn validate_stream_load(url: &str, headers: &str) -> Result<Url, String> {
+    // mpv escaping can double the bounded addon header blob's byte length.
+    if headers.len() > 2 * crate::providers::addons::MAX_PROXY_HEADERS_BYTES
+        || headers.contains(['\r', '\n', '\0'])
+    {
+        return Err("mpv received unsupported stream headers".to_string());
     }
+    parse_playback_url(url).ok_or_else(|| "mpv requires an http(s) stream URL".to_string())
 }
 
 #[command]
-pub async fn player_mpv_command(
+pub(crate) async fn player_mpv_command(
     app: AppHandle,
     window: Window,
-    name: String,
-    mut args: Vec<Value>,
+    command: PlayerMpvCommand,
 ) -> Result<(), String> {
-    validate_mpv_command(&name, &args)?;
-    if name == "loadfile" {
-        subtitles::SESSION.cancel();
-    }
-    if name == "set" {
-        // Validation already proved the property is an allowed string.
-        let [Value::String(property), value, ..] = args.as_mut_slice() else {
-            return Err("mpv 'set' requires a property and value".to_string());
-        };
-        normalize_mpv_subtitle_property(property, value);
-    }
-    let mute_epoch = (name == "set" && args.first().and_then(Value::as_str) == Some("mute"))
-        .then(next_mute_write_epoch);
+    let (name, args) = match command {
+        PlayerMpvCommand::TogglePause {} => ("cycle", vec![Value::from("pause")]),
+        PlayerMpvCommand::Seek { seconds } if seconds.is_finite() && seconds >= 0.0 => {
+            ("seek", vec![Value::from(seconds), Value::from("absolute")])
+        }
+        PlayerMpvCommand::Seek { .. } => return Err("Invalid mpv seek position".to_string()),
+        PlayerMpvCommand::Load { url, headers } => {
+            let headers = headers.unwrap_or_default();
+            let source = validate_stream_load(&url, &headers)?;
+            subtitles::SESSION.cancel();
+            return run_mpv_op("loadfile", move || {
+                // Fence subtitle requests issued while this load waited for the gate.
+                subtitles::SESSION.cancel();
+                *lock_or_recover(&MPV_STREAM_HEADERS) = None;
+                let request_headers = subtitles::request_headers(&headers);
+                let label = window.label();
+                set_native_mpv_property(&app, label, "http-header-fields", &Value::from(headers))?;
+                app.mpv()
+                    .command(
+                        "loadfile",
+                        &[Value::from(url), Value::from("replace")],
+                        label,
+                    )
+                    .map_err(|error| format!("mpv command 'loadfile' failed: {error}"))?;
+                subtitles::SESSION.clear_tracks();
+                *lock_or_recover(&MPV_STREAM_HEADERS) = Some((source, request_headers));
+                Ok(())
+            })
+            .await;
+        }
+    };
     run_mpv_op("command", move || {
-        if args.get(1).is_some_and(is_unmute_value) && !mute_write_is_current(mute_epoch) {
-            return Ok(());
-        }
-        let mpv = app.mpv();
-        let label = window.label();
-        mpv.command(&name, &args, label)
-            .map_err(|error| format!("mpv command '{name}' failed: {error}"))?;
-        if name == "loadfile" {
-            // loadfile drops every external track; forget their staged-path URLs.
-            subtitles::SESSION.clear_tracks();
-        }
-        if let ("set", [Value::String(property), value, ..]) = (name.as_str(), args.as_slice()) {
-            remember_stream_header_fields(property, value);
-        }
-        Ok(())
+        app.mpv()
+            .command(name, &args, window.label())
+            .map_err(|error| format!("mpv command '{name}' failed: {error}"))
     })
     .await
 }
@@ -387,17 +361,16 @@ pub async fn player_mpv_add_subtitle(
     let context_app = app.clone();
     let label = window.label().to_string();
     let context_label = label.clone();
-    let subtitle_url = url.clone();
+    let subtitle_url = parsed.clone();
     let (path, headers) = run_mpv_op("subtitle context", move || {
         let path = mpv_property(&context_app, &context_label, "path", "string")
             .and_then(|value| value.as_str().map(str::to_owned))
             .filter(|path| !path.is_empty())
             .ok_or_else(|| "No active playback for subtitle selection.".to_string())?;
-        let headers = if shares_stream_origin(&path, &subtitle_url) {
-            subtitles::request_headers(&stream_header_fields())
-        } else {
-            reqwest::header::HeaderMap::new()
-        };
+        let headers = lock_or_recover(&MPV_STREAM_HEADERS)
+            .as_ref()
+            .map(|stream| subtitle_headers(stream, &path, &subtitle_url))
+            .unwrap_or_default();
         Ok((path, headers))
     })
     .await?;
@@ -524,7 +497,7 @@ fn set_native_mpv_property(
                 .unwrap_or_else(|| value.to_string());
             app.mpv().command(
                 "set",
-                &vec![Value::String(name.to_string()), Value::String(text)],
+                &[Value::String(name.to_string()), Value::String(text)],
                 window_label,
             )
         })
@@ -674,9 +647,7 @@ pub async fn player_mpv_set_properties(
         .then(next_mute_write_epoch);
     let result = run_mpv_op("set", move || {
         apply_mpv_properties(&properties, mute_epoch, |name, value| {
-            set_native_mpv_property(&app, window.label(), name, value)?;
-            remember_stream_header_fields(name, value);
-            Ok(())
+            set_native_mpv_property(&app, window.label(), name, value)
         })
     })
     .await;
@@ -852,15 +823,14 @@ mod tests;
 
 #[cfg(test)]
 #[test]
-fn numeric_property_ranges_apply_to_batches_and_set_commands() {
+fn numeric_property_ranges_apply_to_batches() {
     for (name, valid, invalid) in [
         ("volume", [0.0, 75.5, 100.0], [-0.01, 100.01]),
         ("speed", [0.25, 1.0, 4.0], [0.24, 4.01]),
     ] {
         for number in valid {
             for value in [Value::from(number), Value::String(number.to_string())] {
-                assert!(validate_mpv_properties(&[(name.to_string(), value.clone())]).is_ok());
-                assert!(validate_mpv_command("set", &[Value::from(name), value]).is_ok());
+                assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_ok());
             }
         }
         let invalid_values = invalid
@@ -869,8 +839,7 @@ fn numeric_property_ranges_apply_to_batches_and_set_commands() {
             .chain(["NaN", "inf", "-inf", "1e999", "yes", ""].map(Value::from))
             .chain([Value::Bool(true), Value::Null]);
         for value in invalid_values {
-            assert!(validate_mpv_properties(&[(name.to_string(), value.clone())]).is_err());
-            assert!(validate_mpv_command("set", &[Value::from(name), value]).is_err());
+            assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_err());
         }
     }
 }

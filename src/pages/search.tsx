@@ -1,13 +1,12 @@
 import { keepPreviousData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ChevronDown,
+  Check,
+  ChevronsUpDown,
   Clock3,
   Compass,
   Flame,
   History as HistoryIcon,
-  Layers3,
   Puzzle,
-  RotateCcw,
   Search as SearchIcon,
   SearchX,
   Sparkles,
@@ -36,9 +35,11 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
-  RadioDropdownItem,
 } from '@/components/ui/dropdown-menu';
 import {
+  MEDIA_CARD_GRID_CLASS_NAME,
+  MEDIA_CARD_GRID_GAP_PX,
+  MEDIA_CARD_GRID_ROW_GAP_PX,
   MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX,
   MediaCard,
   MediaCardSkeleton,
@@ -47,7 +48,6 @@ import {
 import { Input } from '@/components/ui/input';
 import { IndeterminateBar, Skeleton } from '@/components/ui/skeleton';
 import { SegmentPill } from '@/components/ui/segmented-control';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { WindowVirtualizedGrid } from '@/components/window-virtualized-grid';
 import { ScrollToTop } from '@/components/scroll-to-top';
 import { useBrowseGenres } from '@/hooks/use-addon-configs';
@@ -75,32 +75,8 @@ import {
   TITLE_ICON_CLASS,
 } from '@/lib/utils';
 
-// Results fill every row edge to edge: auto-fill columns grow from the 170px
-// home minimum so wide screens fit a full row with no trailing empty slot.
-const SEARCH_RESULTS_CLASS_NAME =
-  'grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-x-4 gap-y-8 sm:grid-cols-[repeat(auto-fill,minmax(170px,1fr))]';
 // Scroll margins keep keyboard-focused cards clear of the fixed compact header.
 const SEARCH_RESULT_ITEM_CLASS_NAME = 'min-w-0 scroll-mt-24 scroll-mb-4';
-
-// Mirrors the auto-fill minmax() rules above so the virtualizer's column count
-// matches the CSS grid exactly.
-const SEARCH_GRID_GAP_PX = 16;
-const SEARCH_GRID_ROW_GAP_PX = 32;
-const SEARCH_GRID_SM_BREAKPOINT_PX = 640;
-const SEARCH_GRID_MIN_ITEM_WIDTH_PX = 170;
-const SEARCH_GRID_MIN_ITEM_WIDTH_NARROW_PX = 150;
-
-function getSearchGridColumnCount(viewportWidth: number, containerWidth: number) {
-  const minItemWidth =
-    viewportWidth >= SEARCH_GRID_SM_BREAKPOINT_PX
-      ? SEARCH_GRID_MIN_ITEM_WIDTH_PX
-      : SEARCH_GRID_MIN_ITEM_WIDTH_NARROW_PX;
-  const width = containerWidth > 0 ? containerWidth : viewportWidth;
-  return Math.max(
-    1,
-    Math.floor((width + SEARCH_GRID_GAP_PX) / (minItemWidth + SEARCH_GRID_GAP_PX)),
-  );
-}
 
 const SEARCH_TYPE_OPTIONS: ReadonlyArray<{ id: SearchMediaType; label: string }> = [
   { id: 'all', label: 'All' },
@@ -115,9 +91,9 @@ const SEARCH_FEED_OPTIONS: ReadonlyArray<{
   icon: typeof Flame;
   tint: string;
 }> = [
-  { id: 'popular', label: 'Trending', icon: Flame, tint: 'text-orange-300' },
-  { id: 'featured', label: 'Featured', icon: Sparkles, tint: 'text-amber-200' },
-  { id: 'new', label: 'New', icon: Clock3, tint: 'text-sky-300' },
+  { id: 'popular', label: 'Trending', icon: Flame, tint: 'text-[#f59e42]' },
+  { id: 'featured', label: 'Featured', icon: Sparkles, tint: 'text-[#f5cf54]' },
+  { id: 'new', label: 'New', icon: Clock3, tint: 'text-[#5ec4ff]' },
 ];
 
 const SEARCH_SKELETON_COUNT = 21;
@@ -135,15 +111,16 @@ const estimateSearchItemHeight = (itemWidth: number) =>
 const SEARCH_PILL_BUTTON_CLASS =
   'h-9 rounded-md border border-white/[0.08] bg-white/[0.04] px-3.5 text-[13px] font-medium text-zinc-300 transition-colors duration-150 motion-reduce:transition-none hover:enabled:not-aria-disabled:bg-white/[0.08] hover:enabled:not-aria-disabled:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 aria-disabled:cursor-default aria-disabled:opacity-50';
 const SEARCH_FACET_BUTTON_CLASS =
-  'nav-switch-item group flex h-10 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium shadow-[inset_0_1px_0_rgb(255_255_255/0.035)] not-aria-disabled:hover:border-white/[0.16] not-aria-disabled:active:bg-white/[0.08] data-[state=open]:border-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25';
-const FACET_ICON_CLASS =
-  'size-3.5 shrink-0 opacity-75 transition-opacity duration-150 group-not-aria-disabled:group-hover:opacity-100 group-data-[state=open]:opacity-100 motion-reduce:transition-none';
+  'nav-switch-item group flex h-10 shrink-0 items-center justify-between gap-2.5 rounded-md border px-3 text-[13.5px] font-medium transition-[color,background-color,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none';
+const FACET_ICON_CLASS = 'size-4 shrink-0';
 const RECENT_SEARCH_ROW_BUTTON_CLASS =
-  'flex h-10 items-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-white/[0.06] hover:text-zinc-100 focus-visible:bg-white/[0.08] focus-visible:text-zinc-100 focus-visible:outline-none';
+  'flex h-9 items-center rounded-sm text-zinc-200 transition-colors duration-100 hover:bg-white/[0.07] hover:text-white focus-visible:bg-white/[0.08] focus-visible:text-white focus-visible:outline-none';
 // Mouse picks keep focus in the field so the panel stays put and typing continues.
 const keepSearchInputFocus = (event: ReactMouseEvent) => event.preventDefault();
 const SEARCH_FACET_IDLE_CLASS =
-  'border-white/[0.085] bg-[#0d0d10] text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100 data-[state=open]:bg-white/[0.06] data-[state=open]:text-zinc-100';
+  'border-white/[0.09] bg-[#0c0c0f] text-zinc-300 hover:border-white/[0.16] hover:bg-[#121216] hover:text-zinc-100 data-[state=open]:border-white/[0.22] data-[state=open]:bg-[#131317] data-[state=open]:text-white';
+const SEARCH_FACET_ACTIVE_CLASS =
+  'border-white/[0.2] bg-[#131317] text-white hover:border-white/[0.28] hover:bg-[#18181e] data-[state=open]:border-white/[0.28] data-[state=open]:bg-[#18181e]';
 
 function SearchPanel({
   action,
@@ -297,7 +274,7 @@ function SearchResults({
         <span role='status' className='sr-only'>
           Loading results
         </span>
-        <div aria-hidden='true' className={SEARCH_RESULTS_CLASS_NAME}>
+        <div aria-hidden='true' className={MEDIA_CARD_GRID_CLASS_NAME}>
           {SEARCH_SKELETON_KEYS.map((key) => (
             <div key={key} className={SEARCH_RESULT_ITEM_CLASS_NAME}>
               <MediaCardSkeleton />
@@ -417,9 +394,8 @@ function SearchResults({
           getItemKey={mediaCardRailKey}
           renderItem={renderSearchResult}
           estimateItemHeight={estimateSearchItemHeight}
-          getColumnCount={getSearchGridColumnCount}
-          gap={SEARCH_GRID_GAP_PX}
-          rowGap={SEARCH_GRID_ROW_GAP_PX}
+          gap={MEDIA_CARD_GRID_GAP_PX}
+          rowGap={MEDIA_CARD_GRID_ROW_GAP_PX}
         />
       </div>
       <div ref={loadMoreRef} aria-hidden='true' className='h-1' />
@@ -478,33 +454,52 @@ function SearchResults({
 // Facet switches swap the whole grid; land on the first row, not mid-list.
 const resetScroll = () => window.scrollTo({ top: 0 });
 
-// Re-picking the checked option is a no-op, so the scroll position stays put.
+// Shadcn-style checkbox-indicator row; optional `allowToggle` lets active genres clear on re-click.
 function FacetMenuItem({
+  allowToggle = false,
   checked,
   children,
+  icon,
   onSelect,
   title,
 }: {
+  allowToggle?: boolean;
   checked: boolean;
   children: ReactNode;
+  icon?: ReactNode;
   onSelect: () => void;
   title?: string;
 }) {
   return (
-    <RadioDropdownItem
-      checked={checked}
-      checkPosition='trailing'
-      checkClassName='text-(--accent-nav)'
+    <DropdownMenuItem
+      role='menuitemradio'
+      aria-checked={checked}
       title={title}
       onSelect={() => {
-        if (checked) return;
+        if (checked && !allowToggle) return;
         onSelect();
         resetScroll();
       }}
-      className='flex min-h-10 items-center justify-between gap-2 px-2.5 text-sm text-zinc-300 aria-checked:font-medium aria-checked:text-white'
+      className='group/item flex min-h-9 items-center gap-3 rounded-sm px-2.5 py-2 text-[14px] font-normal text-zinc-200 focus:bg-white/[0.07] focus:text-white aria-checked:text-white'
     >
-      {children}
-    </RadioDropdownItem>
+      <span
+        aria-hidden='true'
+        className={cn(
+          'flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors duration-100 motion-reduce:transition-none',
+          checked
+            ? 'border-(--accent-nav) bg-(--accent-nav) text-(--on-accent-nav)'
+            : 'border-white/25 bg-transparent group-hover/item:border-white/40',
+        )}
+      >
+        {checked && <Check className='size-3' strokeWidth={3} />}
+      </span>
+      <span className='min-w-0 flex-1 truncate'>{children}</span>
+      {icon && (
+        <span className='shrink-0 opacity-75 transition-opacity duration-100 group-hover/item:opacity-100 group-aria-checked/item:opacity-100 motion-reduce:transition-none'>
+          {icon}
+        </span>
+      )}
+    </DropdownMenuItem>
   );
 }
 
@@ -536,7 +531,6 @@ export function Search() {
     trimmedDebouncedQuery,
     trimmedQuery,
   } = useSearchPageState();
-  const genreTriggerRef = useRef<HTMLButtonElement>(null);
   // The `new` feed is the provider `year` catalog. `useLocalDay` re-keys after
   // a midnight rollover; a one-time `getFullYear()` would pin the mount day.
   const localDay = useLocalDay();
@@ -775,53 +769,24 @@ export function Search() {
     <div className='page-enter'>
       <div className={`mx-auto w-full max-w-[1800px] ${SIDEBAR_PAGE_COLUMN_INSETS} pb-16 pt-8`}>
         <div className='relative mx-auto w-full max-w-4xl'>
-          <div className='mb-5 flex min-h-6 items-end justify-between gap-3'>
+          <div className='mb-5 flex min-h-8 items-center justify-between gap-3'>
             <div className='flex min-w-0 items-center gap-3'>
               <HeadingIcon
                 aria-hidden='true'
-                className={cn(TITLE_ICON_CLASS, 'size-5.5')}
+                className={cn(TITLE_ICON_CLASS, 'size-5.5', isBrowsing && 'discover-compass-sway')}
                 strokeWidth={2}
               />
-              <h1 className='min-w-0 text-[24px] font-semibold leading-none tracking-[-0.03em] text-white'>
+              <h1 className='page-heading-sheen min-w-0 text-[24px] font-semibold leading-[1.15] tracking-[-0.03em]'>
                 {isBrowsing ? 'Discover' : 'Search'}
               </h1>
-              <TooltipProvider delayDuration={120}>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type='button'
-                      aria-label='About unified catalog results'
-                      className='group inline-flex shrink-0 cursor-help items-center gap-1.5 rounded-md border border-transparent px-2 py-1 text-[13px] text-zinc-400 transition-colors duration-150 hover:border-white/[0.08] hover:bg-white/[0.05] hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 data-[state=delayed-open]:text-zinc-100 motion-reduce:transition-none'
-                    >
-                      <Layers3 aria-hidden='true' className='h-3.5 w-3.5' />
-                      <span className='hidden sm:inline'>Unified results</span>
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side='bottom' align='start' className='max-w-72 space-y-1'>
-                    <p className='font-medium text-white'>One card per title</p>
-                    <p className='text-zinc-300'>
-                      When several addons list the same title, it shows once. A listing doesn't
-                      guarantee a stream is available.
-                    </p>
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
             </div>
-            {/* Keep the live region mounted; never label old-facet counts as new results. */}
+            {/* Screen-reader status without cluttering the header. */}
             <output
               aria-live={isRefining || isUpdating || isFetchingNextPage ? 'off' : 'polite'}
               aria-atomic='true'
-              title={
-                isRefining
-                  ? 'Previous results remain visible while updating'
-                  : 'Unique titles loaded so far'
-              }
-              className='flex shrink-0 items-center gap-2 text-[13px] tabular-nums text-zinc-400'
+              className='sr-only'
             >
-              {results.length > 0 && <span>{isRefining ? 'Updating…' : resultCountLabel}</span>}
-              {showUpdating && (!isRefining || results.length === 0) && (
-                <span className='text-(--accent-nav)'>Updating…</span>
-              )}
+              {results.length > 0 ? (isRefining ? 'Updating…' : resultCountLabel) : null}
             </output>
           </div>
 
@@ -853,7 +818,7 @@ export function Search() {
               aria-describedby='search-keyboard-hint'
               data-search-input
               ref={searchInputRef}
-              className='peer h-12 w-full rounded-lg border-white/[0.09] bg-[#0d0d10] pl-11 pr-20 text-base text-zinc-100 shadow-[inset_0_1px_0_rgb(255_255_255/0.035),0_1px_2px_rgb(0_0_0/0.4)] transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-zinc-500 hover:border-white/[0.14] hover:bg-[#111115] focus-visible:border-(--accent-nav)/70 focus-visible:bg-[#111115] focus-visible:shadow-[0_0_0_3px_rgb(var(--accent-nav-rgb)/0.12)] focus-visible:ring-0 motion-reduce:transition-none md:text-base'
+              className='peer h-11 w-full rounded-md border-white/[0.09] bg-[#0c0c0f] pl-11 pr-20 text-[15px] text-zinc-100 shadow-none transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-zinc-500 hover:border-white/[0.15] hover:bg-[#101014] focus-visible:border-white/[0.24] focus-visible:bg-[#111115] focus-visible:shadow-[0_0_0_1px_rgb(255_255_255/0.06)] focus-visible:ring-0 motion-reduce:transition-none md:text-[15px]'
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onPaste={(event) => {
@@ -955,14 +920,27 @@ export function Search() {
               <section
                 data-key-capture
                 aria-label='Recent searches'
-                className='absolute inset-x-0 top-full z-30 mt-1.5 overflow-hidden rounded-xl border border-white/[0.08] bg-zinc-950/92 shadow-[0_18px_48px_-14px_rgb(0_0_0/0.85)] backdrop-blur-xl animate-surface-in motion-reduce:animate-none'
+                className='absolute inset-x-0 top-full z-30 mt-1.5 overflow-hidden rounded-md border border-white/[0.09] bg-[#09090b] shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)] animate-surface-in motion-reduce:animate-none'
               >
-                <h2 className='px-3.5 pb-1 pt-3 text-xs font-semibold text-zinc-400'>
-                  Recent searches
-                </h2>
+                <div className='flex items-center justify-between border-b border-white/[0.07] px-3 py-2'>
+                  <h2 className='text-[12px] font-medium text-zinc-500'>Recent searches</h2>
+                  <button
+                    type='button'
+                    aria-label='Clear recent searches'
+                    onMouseDown={keepSearchInputFocus}
+                    onKeyDown={dismissRecentOnEscape}
+                    onClick={() => {
+                      void clearRecentSearches();
+                      searchInputRef.current?.focus({ preventScroll: true });
+                    }}
+                    className='rounded-sm px-1.5 py-0.5 text-[12px] font-medium text-zinc-500 transition-colors duration-100 hover:bg-white/[0.07] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none'
+                  >
+                    Clear
+                  </button>
+                </div>
                 <ul
                   ref={recentListRef}
-                  className='max-h-[min(224px,36vh)] overflow-y-auto overscroll-contain scrollbar-hide p-1'
+                  className='max-h-[min(248px,38vh)] overflow-y-auto overscroll-contain scrollbar-hide p-1'
                 >
                   {recentSearches.map((entry, index) => (
                     <li key={entry} className='group/recent flex items-center gap-0.5'>
@@ -991,12 +969,12 @@ export function Search() {
                         }}
                         className={cn(
                           RECENT_SEARCH_ROW_BUTTON_CLASS,
-                          'min-w-0 flex-1 gap-2 px-2 text-left text-[13px] text-zinc-300',
+                          'min-w-0 flex-1 gap-2.5 px-2.5 text-left text-[14px] font-normal',
                         )}
                       >
                         <HistoryIcon
                           aria-hidden='true'
-                          className='h-3.5 w-3.5 shrink-0 text-zinc-500'
+                          className='size-4 shrink-0 text-zinc-500 transition-colors duration-100 group-hover/recent:text-zinc-200 motion-reduce:transition-none'
                         />
                         <span className='truncate'>{entry}</span>
                       </button>
@@ -1012,31 +990,14 @@ export function Search() {
                         }}
                         className={cn(
                           RECENT_SEARCH_ROW_BUTTON_CLASS,
-                          'size-6 shrink-0 justify-center opacity-0 transition-opacity duration-150 group-hover/recent:opacity-100 group-focus-within/recent:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 motion-reduce:transition-none',
+                          'mr-0.5 size-7 shrink-0 justify-center text-zinc-500 opacity-0 transition-opacity duration-100 group-hover/recent:opacity-100 group-focus-within/recent:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 motion-reduce:transition-none',
                         )}
                       >
-                        <X aria-hidden='true' className='h-3 w-3' />
+                        <X aria-hidden='true' className='size-3.5' />
                       </button>
                     </li>
                   ))}
                 </ul>
-                <div className='flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] px-2 py-1.5'>
-                  <span aria-hidden='true' className='px-1.5 text-xs text-zinc-400'>
-                    ↑ ↓ Navigate · Enter Select
-                  </span>
-                  <button
-                    type='button'
-                    onMouseDown={keepSearchInputFocus}
-                    onKeyDown={dismissRecentOnEscape}
-                    onClick={() => {
-                      void clearRecentSearches();
-                      searchInputRef.current?.focus({ preventScroll: true });
-                    }}
-                    className='flex h-8 items-center justify-center rounded-md px-2 text-[12px] font-medium text-zinc-400 transition-colors duration-150 hover:bg-white/[0.06] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none'
-                  >
-                    Clear recent searches
-                  </button>
-                </div>
               </section>
             )}
           </div>
@@ -1044,17 +1005,17 @@ export function Search() {
             Enter to search. Down arrow to browse recent searches or results. Escape to clear.
           </p>
 
-          <div className='mt-3 flex flex-wrap items-center justify-center gap-2.5 xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]'>
+          <div className='mt-3 flex flex-wrap items-center justify-center gap-2 xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]'>
             <div
               role='radiogroup'
               aria-label='Content type'
-              className='relative isolate grid h-10 w-full max-w-full grid-cols-4 rounded-lg bg-[#0b0b0e] p-1 ring-1 ring-inset ring-white/[0.08] justify-self-center sm:w-auto xl:col-start-2 xl:row-start-1'
+              className='relative isolate grid h-10 w-full max-w-full grid-cols-4 rounded-md border border-white/[0.09] bg-[#0c0c0f] p-1 justify-self-center sm:w-auto xl:col-start-2 xl:row-start-1'
             >
               <SegmentPill
                 index={SEARCH_TYPE_OPTIONS.findIndex((option) => option.id === activeType)}
                 count={SEARCH_TYPE_OPTIONS.length}
                 inset={4}
-                className='rounded-md'
+                className='rounded-[4px]'
               />
               {SEARCH_TYPE_OPTIONS.map((option) => (
                 <button
@@ -1068,10 +1029,10 @@ export function Search() {
                   onPointerEnter={() => prefetchType(option.id)}
                   onFocus={() => prefetchType(option.id)}
                   className={cn(
-                    'nav-switch-item relative inline-flex h-8 min-w-0 items-center justify-center rounded-md px-3 text-[13px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25 sm:px-3.5',
+                    'nav-switch-item relative inline-flex h-8 min-w-0 items-center justify-center rounded-[4px] px-4 text-[13.5px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25 sm:px-5',
                     activeType === option.id
-                      ? 'text-(--on-accent-nav)'
-                      : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100',
+                      ? 'font-semibold text-(--on-accent-nav)'
+                      : 'font-medium text-zinc-400 hover:text-zinc-200',
                   )}
                 >
                   {option.label}
@@ -1079,38 +1040,51 @@ export function Search() {
               ))}
             </div>
 
-            <div className='flex min-w-0 items-center gap-2 justify-self-start xl:col-start-1 xl:row-start-1'>
+            <div className='flex min-w-0 items-center justify-self-start xl:col-start-1 xl:row-start-1'>
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>
                   <button
-                    ref={genreTriggerRef}
                     type='button'
                     title={activeGenre ? `Filter by genre: ${activeGenre}` : 'Filter by genre'}
                     className={cn(
                       SEARCH_FACET_BUTTON_CLASS,
-                      activeGenre ? 'accent-lattice-soft' : SEARCH_FACET_IDLE_CLASS,
+                      'min-w-[160px]',
+                      activeGenre ? SEARCH_FACET_ACTIVE_CLASS : SEARCH_FACET_IDLE_CLASS,
                     )}
                   >
-                    <GenreIcon genre={activeGenre} className={FACET_ICON_CLASS} />
-                    <span className='max-w-[120px] truncate'>{activeGenre ?? 'Genre'}</span>
-                    <ChevronDown
+                    <span className='flex min-w-0 items-center gap-2'>
+                      <GenreIcon
+                        genre={activeGenre}
+                        className={cn(
+                          FACET_ICON_CLASS,
+                          !activeGenre &&
+                            'text-zinc-500 transition-colors duration-150 group-hover:text-zinc-300 group-data-[state=open]:text-zinc-200',
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          'max-w-[120px] truncate',
+                          !activeGenre && 'text-zinc-400 group-hover:text-zinc-200',
+                        )}
+                      >
+                        {activeGenre ?? 'Genre'}
+                      </span>
+                    </span>
+                    <ChevronsUpDown
                       aria-hidden='true'
-                      className='h-3.5 w-3.5 opacity-60 transition-[transform,opacity] duration-150 group-hover:opacity-100 group-data-[state=open]:rotate-180 motion-reduce:transition-none'
+                      className='size-3.5 shrink-0 text-zinc-500 transition-colors duration-150 group-hover:text-zinc-300 group-data-[state=open]:text-zinc-200 motion-reduce:transition-none'
                     />
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
                   align='start'
                   sideOffset={6}
-                  className='max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-52 scrollbar-hide'
+                  className='max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-56 scroll-py-1 scrollbar-hide'
                 >
                   <FacetMenuItem checked={!activeGenre} onSelect={clearGenre}>
-                    <span className='flex min-w-0 items-center gap-2.5'>
-                      <GenreIcon />
-                      All genres
-                    </span>
+                    All genres
                   </FacetMenuItem>
-                  <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.06]' />
+                  <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.07]' />
                   {!isOnline && !browseGenres ? (
                     <p role='status' className='px-2.5 py-2 text-sm leading-relaxed text-zinc-400'>
                       Connect to the internet to load genres.
@@ -1128,7 +1102,7 @@ export function Search() {
                             void browseGenresQuery.refetch();
                           }
                         }}
-                        className='h-9 px-2.5 text-sm aria-disabled:opacity-50'
+                        className='h-9 px-2.5 text-[13.5px] aria-disabled:opacity-50'
                       >
                         {browseGenresQuery.isFetching ? 'Retrying…' : 'Retry'}
                       </DropdownMenuItem>
@@ -1146,81 +1120,61 @@ export function Search() {
                   {activeType === 'all' && addonGenres.length > 0 && (
                     <>
                       <DropdownMenuSub>
-                        <DropdownMenuSubTrigger className='flex min-h-10 items-center gap-2.5 px-2.5 text-sm text-zinc-300'>
-                          <Puzzle aria-hidden='true' className='h-4 w-4 shrink-0 text-zinc-500' />
+                        <DropdownMenuSubTrigger className='flex min-h-9 items-center gap-3 px-2.5 text-[14px] text-zinc-200'>
+                          <Puzzle aria-hidden='true' className='size-4 shrink-0 text-zinc-400' />
                           <span>Addon genres</span>
-                          <span className='ml-auto mr-1 rounded-md bg-white/[0.06] px-1.5 text-[11px] leading-4 tabular-nums text-zinc-400'>
+                          <span className='ml-auto mr-1 text-[12px] leading-4 tabular-nums text-zinc-500'>
                             {addonGenres.length}
                           </span>
                         </DropdownMenuSubTrigger>
                         <DropdownMenuSubContent
                           sideOffset={6}
-                          className='max-h-[min(18rem,var(--radix-dropdown-menu-content-available-height))] w-52 scrollbar-hide'
+                          className='max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-56 scroll-py-1 scrollbar-hide'
                         >
-                          {addonGenres.map((genre) => (
-                            <FacetMenuItem
-                              key={genre}
-                              checked={
-                                activeGenreFolded !== undefined &&
-                                foldAsciiCase(genre) === activeGenreFolded
-                              }
-                              title={genre}
-                              onSelect={() => handleGenreChange(genre)}
-                            >
-                              <span className='flex min-w-0 items-center gap-2.5'>
-                                <Puzzle
-                                  aria-hidden='true'
-                                  className='h-4 w-4 shrink-0 text-zinc-500'
-                                />
-                                <span className='truncate'>{genre}</span>
-                              </span>
-                            </FacetMenuItem>
-                          ))}
+                          {addonGenres.map((genre) => {
+                            const isSelected =
+                              activeGenreFolded !== undefined &&
+                              foldAsciiCase(genre) === activeGenreFolded;
+                            return (
+                              <FacetMenuItem
+                                key={genre}
+                                allowToggle
+                                checked={isSelected}
+                                title={genre}
+                                onSelect={() =>
+                                  isSelected ? clearGenre() : handleGenreChange(genre)
+                                }
+                              >
+                                {genre}
+                              </FacetMenuItem>
+                            );
+                          })}
                         </DropdownMenuSubContent>
                       </DropdownMenuSub>
-                      <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.06]' />
+                      <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.07]' />
                     </>
                   )}
-                  {menuGenres.map((genre) => (
-                    <FacetMenuItem
-                      key={genre}
-                      checked={
-                        activeGenreFolded !== undefined &&
-                        foldAsciiCase(genre) === activeGenreFolded
-                      }
-                      title={genre}
-                      onSelect={() => handleGenreChange(genre)}
-                    >
-                      <span className='flex min-w-0 items-center gap-2.5'>
-                        <GenreIcon genre={genre} />
-                        <span className='truncate'>{genre}</span>
-                      </span>
-                    </FacetMenuItem>
-                  ))}
+                  {menuGenres.map((genre) => {
+                    const isSelected =
+                      activeGenreFolded !== undefined && foldAsciiCase(genre) === activeGenreFolded;
+                    return (
+                      <FacetMenuItem
+                        key={genre}
+                        allowToggle
+                        checked={isSelected}
+                        title={genre}
+                        icon={<GenreIcon genre={genre} />}
+                        onSelect={() => (isSelected ? clearGenre() : handleGenreChange(genre))}
+                      >
+                        {genre}
+                      </FacetMenuItem>
+                    );
+                  })}
                 </DropdownMenuContent>
               </DropdownMenu>
-              {activeGenre && (
-                <button
-                  type='button'
-                  aria-label={`Clear ${activeGenre} genre filter`}
-                  title='Clear genre filter'
-                  onClick={() => {
-                    clearGenre();
-                    genreTriggerRef.current?.focus({ preventScroll: true });
-                    resetScroll();
-                  }}
-                  className={cn(
-                    SEARCH_FACET_BUTTON_CLASS,
-                    SEARCH_FACET_IDLE_CLASS,
-                    'w-10 justify-center px-0 animate-in fade-in-0 duration-150 motion-reduce:animate-none',
-                  )}
-                >
-                  <X aria-hidden='true' className='h-3.5 w-3.5' />
-                </button>
-              )}
             </div>
 
-            <div className='flex flex-wrap items-center justify-center gap-2 justify-self-end lg:justify-end xl:col-start-3 xl:row-start-1'>
+            <div className='flex items-center justify-center justify-self-end lg:justify-end xl:col-start-3 xl:row-start-1'>
               <DropdownMenu modal={false}>
                 {/* aria-disabled + guards, not `disabled`: native-disabled swallows
                   pointer events (tooltip would never show); Radix respects
@@ -1246,74 +1200,87 @@ export function Search() {
                     }}
                     className={cn(
                       SEARCH_FACET_BUTTON_CLASS,
-                      'aria-disabled:cursor-default aria-disabled:opacity-40',
+                      'min-w-[144px] aria-disabled:cursor-default aria-disabled:opacity-40',
                       !isBrowsing
-                        ? 'border-white/[0.07] bg-[#0b0b0e] text-zinc-400'
+                        ? 'border-white/[0.07] bg-[#0c0c0f] text-zinc-500'
                         : activeFeed !== 'popular'
-                          ? 'accent-lattice-soft'
+                          ? SEARCH_FACET_ACTIVE_CLASS
                           : SEARCH_FACET_IDLE_CLASS,
                     )}
                   >
-                    <activeFeedOption.icon
-                      aria-hidden='true'
-                      className={cn(FACET_ICON_CLASS, activeFeedOption.tint)}
-                    />
-                    {/* Every label occupies one cell so the trigger keeps the widest width. */}
-                    <span className='grid text-left'>
-                      {SEARCH_FEED_OPTIONS.map((option) => (
-                        <span
-                          key={option.id}
-                          className={cn(
-                            'col-start-1 row-start-1',
-                            option.id !== activeFeed && 'invisible',
-                          )}
-                        >
-                          {option.label}
-                        </span>
-                      ))}
+                    <span className='flex items-center gap-2'>
+                      <activeFeedOption.icon
+                        aria-hidden='true'
+                        className={cn(FACET_ICON_CLASS, activeFeedOption.tint)}
+                      />
+                      {/* Every label occupies one cell so the trigger keeps the widest width. */}
+                      <span className='grid text-left'>
+                        {SEARCH_FEED_OPTIONS.map((option) => (
+                          <span
+                            key={option.id}
+                            className={cn(
+                              'col-start-1 row-start-1',
+                              option.id !== activeFeed && 'invisible',
+                            )}
+                          >
+                            {option.label}
+                          </span>
+                        ))}
+                      </span>
                     </span>
-                    <ChevronDown
+                    <ChevronsUpDown
                       aria-hidden='true'
-                      className='h-3.5 w-3.5 opacity-60 transition-[transform,opacity] duration-150 group-not-aria-disabled:group-hover:opacity-100 group-data-[state=open]:rotate-180 motion-reduce:transition-none'
+                      className='size-3.5 shrink-0 text-zinc-500 transition-colors duration-150 group-not-aria-disabled:group-hover:text-zinc-300 group-data-[state=open]:text-zinc-200 motion-reduce:transition-none'
                     />
                   </button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align='end' sideOffset={6} className='w-44 scrollbar-hide'>
+                <DropdownMenuContent
+                  align='end'
+                  sideOffset={6}
+                  className='w-48 scroll-py-1 scrollbar-hide'
+                >
                   {SEARCH_FEED_OPTIONS.map((option) => (
                     <FacetMenuItem
                       key={option.id}
                       checked={activeFeed === option.id}
-                      onSelect={() => handleFeedChange(option.id)}
-                    >
-                      <span className='flex items-center gap-2'>
+                      icon={
                         <option.icon
                           aria-hidden='true'
-                          className={cn('h-3.5 w-3.5', option.tint)}
+                          className={cn('size-4 shrink-0', option.tint)}
                         />
-                        {option.label}
-                      </span>
+                      }
+                      onSelect={() => handleFeedChange(option.id)}
+                    >
+                      {option.label}
                     </FacetMenuItem>
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
 
-              {/* Always rendered so appearing can't shove the facet controls. */}
-              <button
-                type='button'
-                onClick={handleResetFilters}
-                aria-disabled={!hasActiveFilters || undefined}
-                title='Reset all filters'
+              {/* Smoothly slides open when any filter is active, nudging the feed control slightly left. */}
+              <div
+                inert={!hasActiveFilters || undefined}
                 className={cn(
-                  SEARCH_FACET_BUTTON_CLASS,
-                  'border-white/[0.08] bg-[#0d0d10] text-zinc-300',
+                  'grid transition-[grid-template-columns,opacity,margin] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
                   hasActiveFilters
-                    ? 'hover:bg-white/[0.06] hover:text-white'
-                    : 'cursor-default opacity-40',
+                    ? 'ml-1.5 grid-cols-[1fr] opacity-100'
+                    : 'pointer-events-none ml-0 grid-cols-[0fr] opacity-0',
                 )}
               >
-                <RotateCcw aria-hidden='true' className={FACET_ICON_CLASS} />
-                Reset
-              </button>
+                <div className='overflow-hidden'>
+                  <button
+                    type='button'
+                    tabIndex={hasActiveFilters ? 0 : -1}
+                    aria-hidden={!hasActiveFilters || undefined}
+                    aria-label='Reset filters'
+                    title='Reset filters'
+                    onClick={handleResetFilters}
+                    className='flex h-10 w-10 items-center justify-center rounded-md border border-white/[0.09] bg-[#0c0c0f] text-zinc-400 transition-[color,background-color,border-color,transform] duration-150 hover:border-white/[0.16] hover:bg-[#121216] hover:text-zinc-100 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none motion-reduce:active:scale-100'
+                  >
+                    <X aria-hidden='true' className='size-4' />
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
           <div ref={headerEndRef} aria-hidden='true' className='absolute inset-x-0 bottom-0 h-px' />
@@ -1323,7 +1290,7 @@ export function Search() {
           id='search-results'
           ref={resultsRef}
           aria-busy={(isOnline && (isRefining || isFetching)) || undefined}
-          className='pt-5'
+          className='pt-6'
           onClickCapture={(event) => {
             flushQuery();
             if (
@@ -1365,14 +1332,14 @@ export function Search() {
         show={showCompactHeader}
         label='Search summary'
         maxWidthClass='max-w-[1800px]'
-        className='mx-auto w-full max-w-4xl gap-1 rounded-xl py-1 pl-1 pr-1.5'
+        className='mx-auto w-full max-w-4xl gap-1 rounded-lg py-1 pl-1 pr-1.5'
       >
         <button
           type='button'
           aria-label={trimmedQuery ? `Edit search: ${trimmedQuery}` : 'Search titles'}
           title='Back to search'
           onClick={returnToSearch}
-          className='flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25'
+          className='flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-3 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25'
         >
           <SearchIcon aria-hidden='true' className='h-4 w-4 shrink-0 text-zinc-500' />
           <span className={cn('truncate', trimmedQuery ? 'text-zinc-100' : 'text-zinc-400')}>
@@ -1385,7 +1352,7 @@ export function Search() {
               <span
                 key={id}
                 title={label}
-                className='accent-lattice-soft max-w-36 shrink-0 truncate rounded-md border px-2 py-1 text-[13px] font-medium'
+                className='max-w-36 shrink-0 truncate rounded-md bg-(--accent-nav)/[0.14] px-2 py-1 text-[12px] font-medium text-white'
               >
                 {label}
               </span>
@@ -1402,15 +1369,15 @@ export function Search() {
         )}
         {hasActiveFilters && (
           <>
-            <span aria-hidden='true' className='mx-1 h-4 w-px shrink-0 bg-white/10' />
+            <span aria-hidden='true' className='mx-0.5 h-4 w-px shrink-0 bg-white/10' />
             <button
               type='button'
-              title='Reset all filters'
+              aria-label='Reset filters'
+              title='Reset filters'
               onClick={handleResetFilters}
-              className='flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-medium text-zinc-300 transition-colors duration-150 hover:bg-white/[0.06] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50'
+              className='flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40'
             >
-              <RotateCcw aria-hidden='true' className='h-3.5 w-3.5' />
-              Reset
+              <X aria-hidden='true' className='size-3.5' />
             </button>
           </>
         )}

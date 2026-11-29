@@ -1,4 +1,4 @@
-use super::config_commands::{
+use super::addon_settings::{
     clear_addon_caches, prepare_imported_addon_configs, PreparedAddonImport,
 };
 use super::config_store::{
@@ -21,7 +21,7 @@ use super::playback_preferences_commands::{
 };
 use super::playback_state::{PlaybackLanguagePreferencesSnapshot, PlaybackStateService};
 use super::resume_store::{
-    ContinueWatchingDismissal, HistoryMergeError, MAX_CONTINUE_WATCHING_DISMISSALS,
+    ContinueWatchingDismissal, DismissalSource, HistoryMergeError, MAX_CONTINUE_WATCHING_DISMISSALS,
 };
 use super::store_helpers::{
     load_library_map, load_status_added_ids, load_watch_statuses_map, normalize_library_item,
@@ -185,6 +185,8 @@ pub struct AppDataExport {
     pub history: Vec<WatchProgress>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) continue_watching_dismissals: Vec<ContinueWatchingDismissal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) watch_status_dismissals: Vec<ContinueWatchingDismissal>,
     pub library: Vec<MediaItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub library_status_added: Vec<String>,
@@ -217,6 +219,8 @@ struct AppDataImportPayload {
     history: Vec<Value>,
     #[serde(default)]
     continue_watching_dismissals: Vec<Value>,
+    #[serde(default)]
+    watch_status_dismissals: Vec<Value>,
     #[serde(default)]
     library: Vec<Value>,
     #[serde(default)]
@@ -483,7 +487,10 @@ async fn export_app_data(
                 version: 1,
                 exported_at: now_unix_millis(),
                 history,
-                continue_watching_dismissals: service.load_continue_watching_dismissals(&app)?,
+                continue_watching_dismissals: service
+                    .load_continue_watching_dismissals(&app, DismissalSource::Manual)?,
+                watch_status_dismissals: service
+                    .load_continue_watching_dismissals(&app, DismissalSource::WatchStatus)?,
                 library,
                 library_status_added: load_status_added_ids(&lib_store),
                 lists,
@@ -520,6 +527,7 @@ fn parse_backup_payload(data: &str) -> Result<AppDataImportPayload, BackupError>
     if export.history.len() > MAX_IMPORT_HISTORY
         || export.library.len() > MAX_IMPORT_LIBRARY
         || export.continue_watching_dismissals.len() > MAX_CONTINUE_WATCHING_DISMISSALS as usize
+        || export.watch_status_dismissals.len() > MAX_IMPORT_HISTORY
         || export.library_status_added.len() > MAX_IMPORT_LIBRARY
         || export.lists.len() > MAX_IMPORT_LISTS
         || export.watch_statuses.len() > MAX_IMPORT_STATUSES
@@ -709,6 +717,23 @@ fn import_app_data_entries(
         .continue_watching_dismissals
         .into_iter()
         .filter_map(|record| serde_json::from_value::<ContinueWatchingDismissal>(record).ok())
+        .chain(
+            export
+                .watch_status_dismissals
+                .into_iter()
+                .filter_map(|record| {
+                    let mut dismissal: ContinueWatchingDismissal =
+                        serde_json::from_value(record).ok()?;
+                    let id = normalize_media_id(&dismissal.media_id)?;
+                    if !super::watch_status_commands::hides_from_continue_watching(
+                        statuses.get(&id).map(String::as_str),
+                    ) {
+                        return None;
+                    }
+                    dismissal.source = DismissalSource::WatchStatus;
+                    Some(dismissal)
+                }),
+        )
         .collect();
     let history_imported = service.import_history_entries(app, history_entries, dismissals)?;
 
@@ -1081,6 +1106,7 @@ mod tests {
     fn backup_ownership_sections_are_additive_and_drop_malformed_records_independently() {
         let legacy = parse_backup_payload(r#"{"version":1}"#).unwrap();
         assert!(legacy.continue_watching_dismissals.is_empty());
+        assert!(legacy.watch_status_dismissals.is_empty());
         assert!(legacy.library_status_added.is_empty());
         let library = crate::test_helpers::test_store();
         let snapshot = AppDataExport {
@@ -1091,7 +1117,9 @@ mod tests {
                 media_type: "movie".into(),
                 media_id: "valid".into(),
                 dismissed_through: 100,
+                source: DismissalSource::Manual,
             }],
+            watch_status_dismissals: Vec::new(),
             library: vec![crate::test_helpers::test_media_item("valid", "movie")],
             library_status_added: vec!["valid".into()],
             lists: Vec::new(),
@@ -1201,6 +1229,7 @@ mod tests {
                 "continue_watching_dismissals",
                 MAX_CONTINUE_WATCHING_DISMISSALS as usize,
             ),
+            ("watch_status_dismissals", MAX_IMPORT_HISTORY),
             ("lists", MAX_IMPORT_LISTS),
             ("watch_statuses", MAX_IMPORT_STATUSES),
             ("title_language_preferences", MAX_IMPORT_TITLE_LANGUAGES),

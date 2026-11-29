@@ -1,10 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, Loader2, Play, Star } from 'lucide-react';
+import { Bookmark, ChevronLeft, ChevronRight, Loader2, Play, Star } from 'lucide-react';
 import { type MouseEvent, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { RemoteImage } from '@/components/remote-image';
 import { GenreIcon } from '@/components/genre-icon';
-import { Button, SaveIndicator } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
   useLibraryMembership,
@@ -15,9 +15,10 @@ import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useMediaPrimaryPlayback } from '@/hooks/use-media-primary-playback';
 import { useOnlineStatus } from '@/hooks/use-online-status';
 import { api, type MediaItem } from '@/lib/api';
-import { prefetchDetailsRouteData } from '@/lib/details-prefetch';
+import { prefetchDetailsOnOpen, prefetchDetailsRouteData } from '@/lib/details-prefetch';
 import { currentPathWithSearch, navigateToDetailsMorph } from '@/lib/navigation';
 import { buildDetailsRoute, resolvePlayerRouteMediaType } from '@/lib/player-navigation';
+import { warmPlayerChunk, warmRouteChunk } from '@/lib/route-chunks';
 import { searchGenrePath } from '@/lib/search-page-state';
 import {
   clearTimer,
@@ -43,7 +44,7 @@ const HERO_META_DOT = (
 );
 
 const ARROW_BUTTON_CLASS_NAME =
-  'group/step flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-white/45 transition-[color,background-color] duration-150 hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:text-white focus-visible:ring-2 focus-visible:ring-white/40 motion-reduce:transition-none';
+  'group/step flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-white/45 transition-[color,background-color,transform] duration-150 ease-out hover:bg-white/[0.08] hover:text-white active:scale-95 focus-visible:outline-none focus-visible:text-white focus-visible:ring-2 focus-visible:ring-white/40 motion-reduce:transition-none motion-reduce:active:scale-100';
 
 function HeroCarouselIndicators({
   activeIndex,
@@ -358,14 +359,14 @@ export function Hero({ items }: HeroProps) {
   const typeLabel = mediaTypeLabel(item.type);
   const genrePills = primaryGenrePills(item.genres, heroDetails?.genres);
   const detailsPath = buildDetailsRoute(item.type, item.id);
-  const prefetchActiveDetails = () =>
-    isOnline && prefetchDetailsRouteData(queryClient, { mediaId: item.id, mediaType: item.type });
+  const warmActiveDetailsChunk = () => warmRouteChunk(detailsPath);
   const openDetails = (event: MouseEvent<HTMLAnchorElement>) =>
     navigateToDetailsMorph(
       event,
       detailsPath,
-      { state: { from } },
+      { state: { from, previewItem: item } },
       sectionRef.current?.querySelector<HTMLElement>('[data-details-artwork]'),
+      () => prefetchDetailsOnOpen(queryClient, { mediaId: item.id, mediaType: item.type }),
     );
   const slideTransitionClass = isTransitioning
     ? 'opacity-0 duration-180 ease-in'
@@ -463,8 +464,8 @@ export function Hero({ items }: HeroProps) {
                   to={detailsPath}
                   state={{ from }}
                   onClick={openDetails}
-                  onFocus={prefetchActiveDetails}
-                  onPointerEnter={prefetchActiveDetails}
+                  onFocus={warmActiveDetailsChunk}
+                  onPointerEnter={warmActiveDetailsChunk}
                   className='relative mb-4 flex h-[128px] w-[440px] max-w-full items-end rounded-md transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 focus-visible:ring-offset-4 focus-visible:ring-offset-black/40 motion-reduce:transition-none md:h-[160px]'
                 >
                   <HeroTitle
@@ -528,6 +529,8 @@ export function Hero({ items }: HeroProps) {
                   <Button
                     size='sm'
                     variant={null}
+                    onPointerEnter={warmPlayerChunk}
+                    onFocus={warmPlayerChunk}
                     onClick={() => {
                       if (isOnline && !primaryPlayback.isResolvingPrimaryAction)
                         void primaryPlayback.handlePrimaryAction();
@@ -549,19 +552,19 @@ export function Hero({ items }: HeroProps) {
                     )}
                     {primaryPlayback.primaryActionLabel}
                   </Button>
-                  <Button
-                    size='icon'
-                    variant={null}
+                  <button
+                    type='button'
                     aria-label={libraryActionLabel}
                     title={libraryActionLabel}
+                    aria-pressed={isInLibrary}
                     aria-busy={
                       (!libraryReady && !libraryError) || toggleLibrary.isPending || undefined
                     }
                     className={cn(
-                      'h-11 w-11 shrink-0 rounded-lg border shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-xs transition-[background-color,border-color,color] duration-150 focus-visible:ring-white/60 aria-disabled:cursor-default motion-reduce:transition-none',
+                      'group/save flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition-[color,transform] duration-150 ease-out not-aria-disabled:active:scale-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100',
                       isInLibrary
-                        ? 'border-white/30 bg-white/15 text-white not-aria-disabled:hover:border-white/40 not-aria-disabled:hover:bg-white/20'
-                        : 'border-white/15 bg-black/30 text-white/80 not-aria-disabled:hover:border-white/30 not-aria-disabled:hover:bg-white/10 not-aria-disabled:hover:text-white',
+                        ? 'text-white not-aria-disabled:hover:text-white/85'
+                        : 'text-white/75 not-aria-disabled:hover:text-white',
                     )}
                     // Guard, not `disabled` — disabling the focused button would blur it mid-click.
                     aria-disabled={!libraryReady || toggleLibrary.isPending || undefined}
@@ -570,8 +573,17 @@ export function Hero({ items }: HeroProps) {
                       toggleLibrary.mutate();
                     }}
                   >
-                    <SaveIndicator saved={isInLibrary} />
-                  </Button>
+                    <Bookmark
+                      aria-hidden='true'
+                      strokeWidth={1.9}
+                      className={cn(
+                        'size-6 [filter:drop-shadow(0_1px_8px_rgb(0_0_0/0.65))] transition-[fill,color] duration-150 motion-reduce:transition-none',
+                        isInLibrary
+                          ? 'fill-current'
+                          : 'fill-transparent group-not-aria-disabled/save:group-hover/save:fill-white/15',
+                      )}
+                    />
+                  </button>
                 </div>
               </div>
 

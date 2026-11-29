@@ -73,6 +73,11 @@ const getAddonConfigs = () => safeInvoke<AddonConfig[]>('get_addon_configs');
 const getLaunchAtLogin = () => safeInvoke<boolean>('get_launch_at_login');
 const getDataStats = () => safeInvoke<DataStats>('get_data_stats');
 const write: InvokeApi = (command, args) => trackPendingAppWrite(safeInvoke(command, args));
+const addTitlesToList = (listId: string, items: MediaItem[]) =>
+  write<{ summary: UserListSummary; added: number; acceptedIndices: number[]; failure: unknown }>(
+    'add_titles_to_list',
+    { listId, items: items.map(toMediaItem) },
+  );
 // Preference reads issued while the startup snapshot is in flight reuse it instead of a second IPC.
 let pendingBootstrap: Promise<BootstrapSnapshot | undefined> | undefined;
 
@@ -109,8 +114,7 @@ export const storeApi = {
       slot,
       key,
     }),
-  getBootstrapSnapshot: () => {
-    const request = safeInvoke<BootstrapSnapshot>('get_bootstrap_snapshot');
+  getBootstrapSnapshot: (request = safeInvoke<BootstrapSnapshot>('get_bootstrap_snapshot')) => {
     const pending = request
       .catch(() => undefined)
       .finally(() => {
@@ -169,7 +173,7 @@ export const storeApi = {
     if (ids.length === 0) return 0;
     return write<number>('bulk_remove_from_library', { ids });
   },
-  getLibrary: () => safeInvoke<MediaItem[]>('get_library'),
+  getLibraryIds: () => safeInvoke<string[]>('get_library_ids'),
   getProfileLibrary: (filters: LibraryFilters) =>
     safeInvoke<ProfileLibrary>('get_profile_library', { filters }),
   getWatchlist: () => safeInvoke<MediaItem[]>('get_watchlist'),
@@ -177,8 +181,12 @@ export const storeApi = {
   deleteList: (listId: string) => write<void>('delete_list', { listId }),
   renameList: (listId: string, name: string, icon?: string) =>
     write<void>('rename_list', { listId, name, icon }),
-  addToList: (listId: string, item: MediaItem) =>
-    write<UserListSummary>('add_to_list', { listId, item: toMediaItem(item) }),
+  addToList: async (listId: string, item: MediaItem) => {
+    const { summary, failure } = await addTitlesToList(listId, [item]);
+    if (failure) throw failure;
+    return summary;
+  },
+  addTitlesToList,
   bulkAddToList: (listId: string, itemIds: string[]) =>
     write<number>('bulk_add_to_list', { listId, itemIds }),
   removeFromList: (listId: string, itemId: string) =>

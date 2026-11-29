@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   YOUTUBE_PLAYER_STATE,
   buildYouTubeEmbedUrl,
@@ -14,217 +14,199 @@ import { cn } from '@/lib/utils';
 
 interface HoverTrailerPreviewProps {
   videoId: string;
-  /** Embedding disabled, removed or private — the caller may try another trailer. */
   onUnavailable: () => void;
   onRevealChange: (revealed: boolean) => void;
 }
 
-// The embed's title bar and pause glyph auto-hide 3.5–4.1 s after PLAYING; no player command hides them sooner.
+// Give YouTube's title and pause chrome time to hide after playback starts.
 const REVEAL_SETTLE_MS = 4_200;
+const PLAYBACK_START_TIMEOUT_MS = 8_000;
 
+type PreviewPhase = 'hidden' | 'loading' | 'settling' | 'revealed';
+
+// The card keys this component by video ID so each embed owns its timers and messages.
 export function HoverTrailerPreview({
   videoId,
   onUnavailable,
   onRevealChange,
 }: HoverTrailerPreviewProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const hasPlayedRef = useRef(false);
-  const connectedRef = useRef(false);
-  // Prevent PAUSED events from undoing a visibility pause.
-  const visibilityPausedRef = useRef(true);
-  const offscreenRef = useRef(true);
-  // 'settling' runs from PLAYING until YouTube's chrome has hidden.
-  const [phase, setPhase] = useState<'hidden' | 'settling' | 'revealed'>('hidden');
-  const phaseRef = useRef(phase);
-  const revealTimerRef = useRef<number | null>(null);
+  const [phase, setPhase] = useState<PreviewPhase>('hidden');
   const revealed = phase === 'revealed';
 
-  const reveal = useCallback((next: boolean) => {
-    if (next && phaseRef.current !== 'hidden') return;
-    if (revealTimerRef.current !== null) {
-      window.clearTimeout(revealTimerRef.current);
-      revealTimerRef.current = null;
-    }
-    phaseRef.current = next ? 'settling' : 'hidden';
-    setPhase(phaseRef.current);
-    if (!next) return;
-    revealTimerRef.current = window.setTimeout(() => {
-      revealTimerRef.current = null;
-      phaseRef.current = 'revealed';
-      setPhase('revealed');
-    }, REVEAL_SETTLE_MS);
-  }, []);
-
-  const embedUrl = buildYouTubeEmbedUrl(videoId, {
-    autoplay: true,
-    controls: false,
-    mute: true,
-    jsApi: true,
-    chromeless: true,
-    origin: window.location.origin,
-  });
-
-  const handshake = useCallback(() => {
+  useEffect(() => {
     const iframe = iframeRef.current;
-    if (!iframe) {
-      return;
-    }
+    const artwork = iframe?.parentElement;
+    if (!iframe || !artwork) return;
 
-    postYouTubeListening(iframe);
-    postYouTubeCommand(iframe, 'addEventListener', ['onStateChange']);
-    postYouTubeCommand(iframe, 'addEventListener', ['onError']);
-    postYouTubeCommand(iframe, 'mute');
-    visibilityPausedRef.current = document.hidden || !document.hasFocus() || offscreenRef.current;
-    postYouTubeCommand(iframe, visibilityPausedRef.current ? 'pauseVideo' : 'playVideo');
-  }, []);
+    let intersects = false;
+    let active = false;
+    let connected = false;
+    let failed = false;
+    let hasPlayed = false;
+    let currentPhase: PreviewPhase = 'hidden';
+    let revealTimer: number | undefined;
+    let startTimer: number | undefined;
 
-  useEffect(() => {
-    hasPlayedRef.current = false;
-    connectedRef.current = false;
-    visibilityPausedRef.current = true;
-    offscreenRef.current = true;
-    reveal(false);
-    return () => reveal(false);
-  }, [reveal, videoId]);
-
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      const iframe = iframeRef.current;
-      if (!iframe || event.source !== iframe.contentWindow) {
-        return;
+    const shouldPlay = () => intersects && !document.hidden && document.hasFocus();
+    const setPlayback = () => {
+      if (shouldPlay()) {
+        postYouTubeCommand(iframe, 'mute');
+        postYouTubeCommand(iframe, 'playVideo');
+      } else {
+        postYouTubeCommand(iframe, 'pauseVideo');
       }
+    };
+    const updatePhase = (next: PreviewPhase) => {
+      currentPhase = next;
+      setPhase(next);
+    };
+    const hidePreview = () => {
+      window.clearTimeout(startTimer);
+      window.clearTimeout(revealTimer);
+      updatePhase('hidden');
+    };
+    const fail = () => {
+      if (failed) return;
+      failed = true;
+      hidePreview();
+      onUnavailable();
+    };
+    const waitForPlayback = () => {
+      if (currentPhase === 'loading') return;
+      window.clearTimeout(revealTimer);
+      updatePhase('loading');
+      startTimer = window.setTimeout(fail, PLAYBACK_START_TIMEOUT_MS);
+    };
+    const syncVisibility = () => {
+      const nextActive = shouldPlay();
+      if (failed || active === nextActive) return;
+      active = nextActive;
+      if (active) {
+        waitForPlayback();
+      } else {
+        hidePreview();
+      }
+      setPlayback();
+    };
+    const handshake = () => {
+      if (failed) return;
+      postYouTubeListening(iframe);
+      postYouTubeCommand(iframe, 'addEventListener', ['onStateChange']);
+      postYouTubeCommand(iframe, 'addEventListener', ['onError']);
+      setPlayback();
+    };
 
-      if (!isYouTubePlayerOrigin(event.origin)) {
+    const handleMessage = (event: MessageEvent) => {
+      if (failed || event.source !== iframe.contentWindow || !isYouTubePlayerOrigin(event.origin)) {
         return;
       }
 
       const payload = parseYouTubeMessage(event.data);
       if (isYouTubeReadyEvent(payload)) {
-        connectedRef.current = true;
+        connected = true;
         handshake();
         return;
       }
       if (payload?.event === 'onError') {
-        onUnavailable();
+        fail();
         return;
       }
 
-      const playerState = parseYouTubePlayerState(payload);
-      if (playerState === null) {
-        return;
-      }
+      const state = parseYouTubePlayerState(payload);
+      if (state === null) return;
+      connected = true;
 
-      connectedRef.current = true;
-
-      // Autoplay can start after the visibility event already ran.
-      if (document.hidden || !document.hasFocus() || offscreenRef.current) {
-        visibilityPausedRef.current = true;
-        reveal(false);
-        if (
-          playerState === YOUTUBE_PLAYER_STATE.PLAYING ||
-          playerState === YOUTUBE_PLAYER_STATE.BUFFERING
-        ) {
+      if (!shouldPlay()) {
+        if (state === YOUTUBE_PLAYER_STATE.PLAYING || state === YOUTUBE_PLAYER_STATE.BUFFERING) {
           postYouTubeCommand(iframe, 'pauseVideo');
         }
         return;
       }
 
-      if (playerState === YOUTUBE_PLAYER_STATE.PLAYING) {
-        hasPlayedRef.current = true;
-        reveal(true);
+      if (state === YOUTUBE_PLAYER_STATE.PLAYING) {
+        hasPlayed = true;
+        if (currentPhase !== 'loading') return;
+        window.clearTimeout(startTimer);
+        updatePhase('settling');
+        revealTimer = window.setTimeout(() => {
+          if (shouldPlay()) {
+            updatePhase('revealed');
+          } else {
+            syncVisibility();
+          }
+        }, REVEAL_SETTLE_MS);
         return;
       }
 
-      if (playerState === YOUTUBE_PLAYER_STATE.BUFFERING && hasPlayedRef.current) {
-        reveal(true);
+      if (state === YOUTUBE_PLAYER_STATE.BUFFERING) {
+        if (currentPhase === 'settling') waitForPlayback();
         return;
       }
 
-      reveal(false);
-
-      if (playerState === YOUTUBE_PLAYER_STATE.ENDED) {
+      if (state === YOUTUBE_PLAYER_STATE.ENDED) {
+        waitForPlayback();
         postYouTubeCommand(iframe, 'seekTo', [0, true]);
-        postYouTubeCommand(iframe, 'playVideo');
-        return;
-      }
-
-      if (
-        playerState === YOUTUBE_PLAYER_STATE.PAUSED &&
-        hasPlayedRef.current &&
-        !visibilityPausedRef.current
-      ) {
-        postYouTubeCommand(iframe, 'playVideo');
+        setPlayback();
+      } else if (state === YOUTUBE_PLAYER_STATE.PAUSED && hasPlayed) {
+        waitForPlayback();
+        setPlayback();
       }
     };
 
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-    };
-  }, [handshake, onUnavailable, reveal, videoId]);
-
-  useEffect(() => onRevealChange(revealed), [onRevealChange, revealed]);
-
-  // Pause while hidden, unfocused or offscreen; late autoplay is handled above.
-  useEffect(() => {
-    const iframe = iframeRef.current;
-    if (!iframe) return;
-    const syncVisibility = () => {
-      const shouldPause = document.hidden || !document.hasFocus() || offscreenRef.current;
-      const wasPaused = visibilityPausedRef.current;
-      visibilityPausedRef.current = shouldPause;
-      if (shouldPause) reveal(false);
-      if (connectedRef.current && (shouldPause || wasPaused)) {
-        postYouTubeCommand(iframe, shouldPause ? 'pauseVideo' : 'playVideo');
-      }
-    };
     const observer = new IntersectionObserver(([entry]) => {
-      if (!entry) return;
-      offscreenRef.current = !entry.isIntersecting;
+      intersects = entry?.isIntersecting ?? false;
       syncVisibility();
     });
-    observer.observe(iframe);
+    observer.observe(artwork);
+    iframe.addEventListener('load', handshake);
+    window.addEventListener('message', handleMessage);
     document.addEventListener('visibilitychange', syncVisibility);
     window.addEventListener('blur', syncVisibility);
     window.addEventListener('focus', syncVisibility);
+    const cancelHandshake = retryYouTubeHandshake(handshake, () => connected || failed);
     return () => {
+      cancelHandshake();
+      window.clearTimeout(startTimer);
+      window.clearTimeout(revealTimer);
       observer.disconnect();
+      iframe.removeEventListener('load', handshake);
+      window.removeEventListener('message', handleMessage);
       document.removeEventListener('visibilitychange', syncVisibility);
       window.removeEventListener('blur', syncVisibility);
       window.removeEventListener('focus', syncVisibility);
     };
-  }, [reveal, videoId]);
+  }, [onUnavailable]);
 
-  useEffect(
-    () => retryYouTubeHandshake(handshake, () => hasPlayedRef.current || connectedRef.current),
-    [handshake, videoId],
-  );
+  useEffect(() => onRevealChange(revealed), [onRevealChange, revealed]);
 
-  // YouTube embeds require scripts+same-origin; the sandbox still bounds
-  // top-level navigation, forms, and downloads.
+  // YouTube embeds require scripts+same-origin; the sandbox still bounds top-level navigation.
   /* eslint-disable react/iframe-missing-sandbox */
   return (
     <>
-      {phase !== 'hidden' && (
+      {(phase === 'settling' || revealed) && (
         <div
           aria-hidden
           className={cn(
-            'pointer-events-none absolute inset-x-0 top-0 z-10 h-[3px] origin-left bg-(--accent-prog) transition-opacity duration-300 motion-reduce:transition-none',
+            'pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px] origin-left bg-(--accent-prog)/90 shadow-[0_0_6px_rgb(var(--accent-prog-rgb)/0.45)] transition-opacity duration-300 motion-safe:animate-[watch-progress-entrance_linear_both] motion-reduce:transition-none',
             revealed && 'opacity-0',
           )}
-          style={{ animation: `watch-progress-entrance ${REVEAL_SETTLE_MS}ms linear both` }}
+          style={{ animationDuration: `${REVEAL_SETTLE_MS}ms` }}
         />
       )}
       <iframe
         ref={iframeRef}
-        key={embedUrl}
-        src={embedUrl}
-        onLoad={handshake}
+        src={buildYouTubeEmbedUrl(videoId, {
+          controls: false,
+          mute: true,
+          jsApi: true,
+          chromeless: true,
+          origin: window.location.origin,
+        })}
         className={cn(
-          // Crop YouTube's edge chrome outside the preview.
-          'absolute inset-0 h-full w-full scale-[1.3] border-0 pointer-events-none ease-out',
+          'pointer-events-none absolute inset-0 h-full w-full scale-[1.3] border-0 ease-out',
           revealed
-            ? 'opacity-100 transition-opacity duration-300'
+            ? 'opacity-100 transition-opacity duration-500'
             : 'opacity-0 transition-opacity duration-75',
         )}
         sandbox='allow-scripts allow-same-origin allow-presentation allow-popups'

@@ -1,3 +1,4 @@
+use crate::providers::fetch_policy::retry_after_seconds;
 use crate::providers::ttl_cache::{InFlight, TtlCache};
 use crate::providers::{
     build_provider_http_client, encode_uri_component, lock_or_recover, read_bounded_body,
@@ -75,7 +76,7 @@ const RELEASE_NOTES_FAILURE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const RELEASE_NOTES_HIT_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const RELEASE_NOTES_UNAVAILABLE: &str = "Release notes are unavailable right now.";
 const RELEASE_NOTES_RATE_LIMITED: &str = "GitHub rate limit reached; try again later.";
-static RELEASE_NOTES_CLIENT: LazyLock<reqwest::Client> =
+static RELEASE_NOTES_CLIENT: LazyLock<reqwest::Result<reqwest::Client>> =
     LazyLock::new(|| build_provider_http_client(None));
 static RELEASE_NOTES_CACHE: LazyLock<TtlCache<ReleaseNotesCacheEntry>> = LazyLock::new(|| {
     TtlCache::new(
@@ -377,8 +378,10 @@ impl ReleaseNotesCacheEntry {
     }
 }
 
-fn release_notes_rate_limit_cooldown(response: &reqwest::Response) -> Option<Duration> {
-    let headers = response.headers();
+fn release_notes_rate_limit_cooldown(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<Duration> {
     let header_seconds = |name| {
         headers
             .get(name)
@@ -386,8 +389,8 @@ fn release_notes_rate_limit_cooldown(response: &reqwest::Response) -> Option<Dur
             .and_then(|value| value.trim().parse::<u64>().ok())
     };
     let exhausted = header_seconds("x-ratelimit-remaining") == Some(0);
-    if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS
-        && !(response.status() == reqwest::StatusCode::FORBIDDEN
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && !(status == reqwest::StatusCode::FORBIDDEN
             && (exhausted || headers.contains_key(reqwest::header::RETRY_AFTER)))
     {
         return None;
@@ -404,13 +407,16 @@ fn release_notes_rate_limit_cooldown(response: &reqwest::Response) -> Option<Dur
         None
     };
     let seconds = reset_delay
-        .max(header_seconds("retry-after"))
+        .max(retry_after_seconds(headers))
         .unwrap_or(RELEASE_NOTES_FAILURE_COOLDOWN.as_secs());
     Some(Duration::from_secs(seconds.clamp(60, 60 * 60)))
 }
 
 async fn fetch_app_release_notes(version: &str) -> ReleaseNotesCacheEntry {
-    let response = match RELEASE_NOTES_CLIENT
+    let Ok(client) = RELEASE_NOTES_CLIENT.as_ref() else {
+        return ReleaseNotesCacheEntry::unavailable();
+    };
+    let response = match client
         .get(format!(
             "https://api.github.com/repos/stremiro/stremiro/releases/tags/v{}",
             encode_uri_component(version)
@@ -431,7 +437,8 @@ async fn fetch_app_release_notes(version: &str) -> ReleaseNotesCacheEntry {
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return ReleaseNotesCacheEntry::Missing;
     }
-    if let Some(cooldown) = release_notes_rate_limit_cooldown(&response) {
+    if let Some(cooldown) = release_notes_rate_limit_cooldown(response.status(), response.headers())
+    {
         return ReleaseNotesCacheEntry::Failed {
             message: RELEASE_NOTES_RATE_LIMITED,
             retry_at: Instant::now() + cooldown,
@@ -775,6 +782,26 @@ pub async fn install_app_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_honor_numeric_and_date_backoff_with_the_local_cap() {
+        use reqwest::{
+            header::{HeaderMap, RETRY_AFTER},
+            StatusCode,
+        };
+        for (value, seconds) in [("90", 90), ("Mon, 30 Nov 2099 00:00:00 GMT", 3600)] {
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            assert_eq!(
+                release_notes_rate_limit_cooldown(StatusCode::FORBIDDEN, &headers),
+                Some(Duration::from_secs(seconds))
+            );
+            assert_eq!(
+                release_notes_rate_limit_cooldown(StatusCode::OK, &headers),
+                None
+            );
+        }
+    }
 
     #[test]
     fn app_update_progress_and_check_errors_match_frontend_contract() {

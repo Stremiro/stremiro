@@ -9,6 +9,8 @@
 @theme inline {
   --animate-surface-in: page-enter-fade 150ms ease-out;
   --animate-surface-out: surface-exit-fade 100ms ease-in forwards;
+  --animate-card-popout-in: card-popout-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-card-popout-out: card-popout-out 65ms ease-out forwards;
   --animate-selector-in: selector-sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
   --animate-selector-out: selector-sheet-out 130ms cubic-bezier(0.4, 0, 1, 1) forwards;
   --animate-submenu-in: submenu-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -31,6 +33,25 @@
   --color-ring: hsl(var(--ring));
 }
 
+/* RGB channel lists keep existing gradient alpha stops while the hue transitions. */
+@property --app-accent-rgb {
+  syntax: '<number>+';
+  inherits: true;
+  initial-value: 255 255 255;
+}
+
+@property --accent-art-rgb {
+  syntax: '<number>+';
+  inherits: true;
+  initial-value: 255 255 255;
+}
+
+@property --accent-nav {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: #ffffff;
+}
+
 @layer base {
   html,
   body,
@@ -50,6 +71,12 @@
   @media (prefers-reduced-motion: no-preference) {
     #root.player-background-fade {
       transition: background-color 260ms cubic-bezier(0.25, 0.1, 0.25, 1);
+    }
+
+    :root:has([data-accent-editor]) {
+      transition-property: --app-accent-rgb, --accent-art-rgb, --accent-nav;
+      transition-duration: 220ms;
+      transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
     }
   }
 
@@ -148,20 +175,47 @@
     background-color: black;
   }
 
-  /* Opening a title: the clicked artwork zooms through in place and the details hero settles in. */
-  ::view-transition-old(details-source) {
-    animation: vt-zoom-out 160ms cubic-bezier(0.33, 1, 0.68, 1) both;
+  /* Opening a title: the clicked hover card or artwork smoothly expands into the details hero. */
+  ::view-transition {
+    background: hsl(var(--background));
+  }
+
+  ::view-transition-group(details-hero) {
+    animation-duration: 340ms;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: hidden;
+    box-shadow: 0 24px 60px -14px rgb(0 0 0 / 0.85);
+  }
+
+  ::view-transition-image-pair(details-hero) {
+    isolation: auto;
+    overflow: hidden;
+    animation: vt-hero-radius 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  ::view-transition-old(details-hero),
+  ::view-transition-new(details-hero) {
+    height: 100%;
+    width: 100%;
+    object-fit: cover;
+    object-position: center top;
+    mix-blend-mode: normal;
+  }
+
+  ::view-transition-old(details-hero) {
+    animation: vt-morph-out 180ms cubic-bezier(0.4, 0, 1, 1) both;
   }
 
   ::view-transition-new(details-hero) {
-    height: 100%;
-    object-fit: cover;
-    animation: vt-zoom-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: vt-morph-in 260ms cubic-bezier(0.22, 1, 0.36, 1) 20ms both;
   }
 
-  ::view-transition-old(root),
+  ::view-transition-old(root) {
+    animation: vt-morph-out 220ms ease-out both;
+  }
+
   ::view-transition-new(root) {
-    animation-duration: 160ms;
+    animation: vt-morph-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   /* The root crossfade already reveals the page; a zero duration (not a name change, which would
@@ -184,17 +238,30 @@
     animation: none;
   }
 
-  @keyframes vt-zoom-out {
+  @keyframes vt-hero-radius {
+    from {
+      border-radius: 8px;
+    }
     to {
-      opacity: 0;
-      transform: scale(1.03);
+      border-radius: 0px;
     }
   }
 
-  @keyframes vt-zoom-in {
+  @keyframes vt-morph-out {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+
+  @keyframes vt-morph-in {
     from {
       opacity: 0;
-      transform: scale(1.015);
+    }
+    to {
+      opacity: 1;
     }
   }
   /* Also cover dialogs, overlays, and loaders without local motion guards. */
@@ -210,16 +277,16 @@
   }
 }
 
-@layer utilities {
-  @keyframes watch-progress-entrance {
-    from {
-      transform: scaleX(0);
-    }
-    to {
-      transform: scaleX(1);
-    }
+@keyframes watch-progress-entrance {
+  from {
+    transform: scaleX(0);
   }
+  to {
+    transform: scaleX(1);
+  }
+}
 
+@layer utilities {
   @media (prefers-reduced-motion: no-preference) {
     .watch-progress-entrance {
       transform-origin: left;
@@ -272,6 +339,25 @@
   }
 
   @keyframes surface-exit-fade {
+    from {
+      opacity: 1;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+
+  /* Card hover popout: pure zero-shift dissolve so sweeping across rows feels rock-solid and crisp. */
+  @keyframes card-popout-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes card-popout-out {
     from {
       opacity: 1;
     }
@@ -395,7 +481,7 @@
 
   .animate-mini-dock {
     /* Match the JS dock FLIP curve. */
-    animation: mini-dock 260ms cubic-bezier(0.33, 1, 0.68, 1);
+    animation: mini-dock 240ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .animate-mini-ghost {
@@ -590,6 +676,110 @@
       animation-duration: auto;
       animation-timeline: scroll(root);
       animation-range: 0px 300px;
+    }
+  }
+
+  /* Crisp pure-white specular sheen for primary page and row headings. */
+  @keyframes page-heading-sheen {
+    0% {
+      background-position: 130% 0;
+    }
+    58%,
+    100% {
+      background-position: -30% 0;
+    }
+  }
+
+  .page-heading-sheen {
+    background-image: linear-gradient(
+      108deg,
+      #a2a2ac 0%,
+      #b8b8c2 34%,
+      #ffffff 48%,
+      #ffffff 52%,
+      #b8b8c2 66%,
+      #a2a2ac 100%
+    );
+    background-size: 260% 100%;
+    background-position: 130% 0;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    animation: page-heading-sheen 3.4s cubic-bezier(0.3, 0, 0.2, 1) infinite;
+  }
+
+  /* Smooth GPU-composited accent gradient fade-in/out for sidebar and settings navigation hovers. */
+  .nav-accent-hover,
+  .sidebar-accent-hover {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .nav-accent-hover::before,
+  .sidebar-accent-hover::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: -1;
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .nav-accent-hover::before {
+    background: linear-gradient(
+      90deg,
+      rgb(var(--accent-nav-rgb) / 0.16) 0%,
+      rgb(var(--accent-nav-rgb) / 0.05) 65%,
+      transparent 100%
+    );
+  }
+
+  .sidebar-accent-hover::before {
+    background: linear-gradient(
+      90deg,
+      rgb(var(--accent-nav-rgb) / 0.14) 0%,
+      rgb(var(--accent-nav-rgb) / 0.04) 68%,
+      transparent 100%
+    );
+  }
+
+  .nav-accent-hover:is(:hover, :focus-visible)::before,
+  .sidebar-accent-hover:is(:hover, :focus-visible)::before {
+    opacity: 1;
+  }
+
+  /* Gentle magnetic needle settle on Discover — the outer compass ring is radially symmetric. */
+  @keyframes discover-compass-sway {
+    0%,
+    100% {
+      transform: rotate(0deg);
+    }
+    22% {
+      transform: rotate(14deg);
+    }
+    48% {
+      transform: rotate(-8deg);
+    }
+    70% {
+      transform: rotate(4deg);
+    }
+  }
+
+  .discover-compass-sway {
+    animation: discover-compass-sway 7s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .page-heading-sheen {
+      animation: none;
+      background-image: none;
+      color: #ffffff;
+    }
+
+    .discover-compass-sway {
+      animation: none;
     }
   }
 

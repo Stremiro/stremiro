@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type Range, useVirtualizer } from '@tanstack/react-virtual';
 import { Check, Loader2, Plus } from 'lucide-react';
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -25,7 +25,7 @@ import { canonicalizeSearchText, foldAsciiCase } from '@/lib/api-cache';
 import { whenRowMounted } from '@/lib/dom';
 import { notifyAction } from '@/lib/notify';
 import { invalidateListQueries, SEARCH_CATALOG_QUERY_KEY } from '@/lib/query-invalidation';
-import { cn, mediaTypeLabel, pluralize } from '@/lib/utils';
+import { cn, mediaTypeLabel, pluralize, withFinally } from '@/lib/utils';
 import { ListIconTile } from './list-icons';
 
 const VISIBLE_PAGE_SIZE = 150;
@@ -99,9 +99,39 @@ export function AddTitlesDialog({
         : [...selectedItems.keys()].filter((id) => !existingIds.has(id));
 
   const addTitles = useBulkAddToList();
-  const [discoverBusy, setDiscoverBusy] = useState(false);
-  const selectionDisabled =
-    addTitles.isPending || discoverBusy || isSearchPending || sourceQuery.isPending;
+  const addDiscoveredTitles = useMutation({
+    mutationFn: (items: MediaItem[]) =>
+      withFinally(api.addTitlesToList(list.id, items), () => invalidateListQueries(queryClient)),
+    onSuccess: ({ added, acceptedIndices, failure }, items) => {
+      const failed = items.length - acceptedIndices.length;
+      const error = getListErrorMessage(failure);
+      if (mountedRef.current) {
+        setSelectedItems((previous) => {
+          const next = new Map(previous);
+          for (const index of acceptedIndices) {
+            const item = items[index];
+            if (item) next.delete(item.id);
+          }
+          return next;
+        });
+      }
+      if (failed && added === 0) {
+        notifyAction(error ?? 'Failed to add titles', { tone: 'error' });
+        return;
+      }
+      notifyAction(
+        added > 0
+          ? `Added ${pluralize(added, 'title')}${failed ? `, ${failed} failed` : ''}`
+          : 'Selected titles are already in this list',
+        { detail: error ?? list.name, tone: failed ? 'error' : undefined },
+      );
+      if (!failed && mountedRef.current) onOpenChange(false);
+    },
+    onError: (error) =>
+      notifyAction(getListErrorMessage(error) ?? 'Failed to add titles', { tone: 'error' }),
+  });
+  const isAdding = addTitles.isPending || addDiscoveredTitles.isPending;
+  const selectionDisabled = isAdding || isSearchPending || sourceQuery.isPending;
 
   const toggleSelection = (item: MediaItem) => {
     setSelectedItems((previous) => {
@@ -153,7 +183,7 @@ export function AddTitlesDialog({
     <Dialog
       open
       onOpenChange={(nextOpen) => {
-        if (!addTitles.isPending && !discoverBusy) onOpenChange(nextOpen);
+        if (!isAdding) onOpenChange(nextOpen);
       }}
     >
       <DialogContent
@@ -276,7 +306,7 @@ export function AddTitlesDialog({
                       key={row.key}
                       data-library-id={item.id}
                       type='button'
-                      disabled={inList || addTitles.isPending || discoverBusy}
+                      disabled={inList || isAdding}
                       aria-label={inList ? `${item.title}, already in list` : item.title}
                       aria-pressed={inList || selected}
                       onClick={() => toggleSelection(item)}
@@ -338,7 +368,7 @@ export function AddTitlesDialog({
                   <Button
                     variant='outline'
                     size='sm'
-                    disabled={addTitles.isPending}
+                    disabled={isAdding}
                     onClick={() => {
                       const nextLimit = Math.min(
                         rowCount + VISIBLE_PAGE_SIZE,
@@ -402,58 +432,24 @@ export function AddTitlesDialog({
           <div className='flex items-center gap-2'>
             <Button
               variant='ghost'
-              disabled={addTitles.isPending || discoverBusy}
+              disabled={isAdding}
               onClick={() => onOpenChange(false)}
               className='text-zinc-400'
             >
               Cancel
             </Button>
             <Button
-              disabled={selectedItemIds.length === 0 || addTitles.isPending || discoverBusy}
+              disabled={selectedItemIds.length === 0 || isAdding}
               onClick={() => {
                 if (source === 'discover') {
                   const items = [...selectedItems.values()].filter(
                     (item) => !existingIds.has(item.id),
                   );
-                  setDiscoverBusy(true);
-                  void (async () => {
-                    const results = await Promise.allSettled(
-                      items.map((item) => api.addToList(list.id, item)),
-                    );
-                    const added = results.filter((result) => result.status === 'fulfilled').length;
-                    const failure = results.find((result) => result.status === 'rejected');
-                    await invalidateListQueries(queryClient);
-                    if (mountedRef.current) {
-                      setSelectedItems((previous) => {
-                        const next = new Map(previous);
-                        for (const [index, result] of results.entries()) {
-                          if (result.status === 'fulfilled') next.delete(items[index]!.id);
-                        }
-                        return next;
-                      });
-                    }
-                    if (added === 0) {
-                      notifyAction(getListErrorMessage(failure?.reason) ?? 'Failed to add titles', {
-                        tone: 'error',
-                      });
-                    } else {
-                      const failed = items.length - added;
-                      notifyAction(
-                        `Added ${pluralize(added, 'title')}${failed ? `, ${failed} failed` : ''}`,
-                        {
-                          detail: failure ? getListErrorMessage(failure.reason) : list.name,
-                          tone: failed ? 'error' : undefined,
-                        },
-                      );
-                      if (!failed && mountedRef.current) onOpenChange(false);
-                    }
-                  })().finally(() => {
-                    if (mountedRef.current) setDiscoverBusy(false);
-                  });
+                  addDiscoveredTitles.mutate(items);
                   return;
                 }
                 addTitles.mutate(
-                  { listId: list.id, itemIds: selectedItemIds },
+                  { listId: list.id, itemIds: selectedItemIds, selectedItems },
                   {
                     onSuccess: (count) => {
                       notifyAction(`Added ${pluralize(count, 'title')}`, {
@@ -470,9 +466,7 @@ export function AddTitlesDialog({
               }}
               className='bg-white font-semibold text-black hover:bg-zinc-200'
             >
-              {(addTitles.isPending || discoverBusy) && (
-                <Loader2 className='h-4 w-4 animate-spin' />
-              )}
+              {isAdding && <Loader2 className='h-4 w-4 animate-spin' />}
               Add {pluralize(selectedItemIds.length, 'title')}
             </Button>
           </div>

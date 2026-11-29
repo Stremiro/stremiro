@@ -1,60 +1,9 @@
 use super::{
     build_resolved_direct_stream, format_mpv_http_header_fields, is_advisory_probe_status,
-    proxy_header_map, resolve_redirect_url, validate_probe_content_type,
+    proxy_header_map, resolve_stream_inner, validate_probe_content_type,
 };
 use crate::commands::streaming_helpers::PLAYBACK_URL_MAX_BYTES;
 use crate::providers::addons::sanitize_addon_log;
-
-#[test]
-fn redirects_inherit_replace_or_clear_playback_fragments() {
-    let initial = reqwest::Url::parse("https://cdn.test/start#filename.mkv").unwrap();
-    for (location, expected) in [
-        ("/video", "https://cdn.test/video#filename.mkv"),
-        ("next", "https://cdn.test/next#filename.mkv"),
-        (
-            "/video%23part",
-            "https://cdn.test/video%23part#filename.mkv",
-        ),
-        (
-            "https://other.test/video",
-            "https://other.test/video#filename.mkv",
-        ),
-        (
-            "/video#replacement.mkv",
-            "https://cdn.test/video#replacement.mkv",
-        ),
-        (
-            "https://cdn.test/video#replacement.mkv",
-            "https://cdn.test/video#replacement.mkv",
-        ),
-        ("/video#", "https://cdn.test/video#"),
-        ("https://cdn.test/video#", "https://cdn.test/video#"),
-    ] {
-        let target = resolve_redirect_url(&initial, location).unwrap();
-        assert_eq!(target.as_str(), expected, "{location}");
-        let resolved = build_resolved_direct_stream(&initial, target.to_string(), &[]).unwrap();
-        assert_eq!(resolved.url, expected, "{location}");
-    }
-}
-
-#[test]
-fn redirect_chains_inherit_the_previous_hops_fragment() {
-    let initial = reqwest::Url::parse("https://cdn.test/start#filename.mkv").unwrap();
-    let mut target = initial.clone();
-    for (location, expected_fragment) in [
-        ("/hop", "filename.mkv"),
-        ("https://other.test/video", "filename.mkv"),
-        ("/replacement#other.mkv", "other.mkv"),
-        ("/next", "other.mkv"),
-        ("/empty#", ""),
-        ("/final", ""),
-    ] {
-        target = resolve_redirect_url(&target, location).unwrap();
-        assert_eq!(target.fragment(), Some(expected_fragment));
-    }
-    let resolved = build_resolved_direct_stream(&initial, target.to_string(), &[]).unwrap();
-    assert_eq!(resolved.url, "https://other.test/final#");
-}
 
 #[test]
 fn probe_content_types_allow_media_and_reject_document_payloads() {
@@ -209,6 +158,31 @@ fn advisory_probe_statuses_pass_through_but_dead_links_fail_over() {
     for status in [400, 404, 408, 429, 500, 502, 503] {
         assert!(!is_advisory_probe_status(status), "{status} must fail over");
     }
+}
+
+#[tokio::test]
+async fn a_rate_limited_head_does_not_send_a_range_request() {
+    let server = crate::test_helpers::TestHttpServer::new(vec![(429, "", None)]);
+    let url = reqwest::Url::parse(&format!("{}/video", server.url)).unwrap();
+    let error = resolve_stream_inner(&url, &[]).await.unwrap_err();
+    assert!(error.rate_limited);
+    assert_eq!(server.finish(), ["/video"]);
+}
+
+#[tokio::test]
+async fn an_advisory_redirect_keeps_the_vetted_url() {
+    use crate::test_helpers::TestHttpServer;
+
+    let server = TestHttpServer::new(vec![(302, "", Some("/landed")), (403, "", None)]);
+    let url = reqwest::Url::parse(&format!("{}/video#movie.mkv", server.url)).unwrap();
+    let headers = [("Authorization".to_string(), "Bearer fixture".to_string())];
+    let resolved = resolve_stream_inner(&url, &headers).await.unwrap();
+    assert_eq!(resolved.url, format!("{}/landed#movie.mkv", server.url));
+    assert_eq!(
+        resolved.mpv_http_header_fields,
+        "Authorization: Bearer fixture"
+    );
+    assert_eq!(server.finish(), ["/video", "/landed"]);
 }
 
 #[test]

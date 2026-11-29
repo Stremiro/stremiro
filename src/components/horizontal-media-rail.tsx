@@ -10,18 +10,21 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Button } from '@/components/ui/button';
 import { focusedRowRange } from '@/components/window-virtualized-stack';
 import { scrollEdgeMask, useScrollEdgeIndicators } from '@/hooks/use-scroll-edge-indicators';
 import { isPlainKeyEvent } from '@/lib/dom';
 import { boundedMapSet, cn, scrollBehavior, TITLE_ICON_CLASS } from '@/lib/utils';
-import { MediaCardSkeleton, MEDIA_CARD_SLOT_CLASS_NAME } from './media-card';
+import {
+  MediaCardSkeleton,
+  MEDIA_CARD_SLOT_CLASS_NAME,
+  MEDIA_CARD_SLOT_WIDTH_PX,
+} from './media-card';
 
 export const HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS =
   'pr-6 pl-[84px] md:px-12 md:pl-24 lg:px-14 lg:pl-28';
 
 const SCROLL_BUTTON_CLASS_NAME =
-  'h-10 w-10 rounded-md bg-white/[0.03] border border-white/[0.08] text-zinc-300 shadow-[inset_0_1px_0_rgb(255_255_255/0.05)] not-aria-disabled:hover:border-white/[0.16] not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white not-aria-disabled:active:scale-95 transition-[color,background-color,border-color,transform] duration-150 aria-disabled:cursor-default aria-disabled:opacity-35 focus-visible:ring-(--accent-nav)/60 motion-reduce:transition-none motion-reduce:active:scale-100';
+  'flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 transition-[color,background-color,transform,opacity] duration-150 ease-out not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white not-aria-disabled:active:scale-95 aria-disabled:cursor-default aria-disabled:opacity-25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/60 motion-reduce:transition-none motion-reduce:active:scale-100';
 const DEFAULT_ITEM_CLASS_NAME = `flex-none ${MEDIA_CARD_SLOT_CLASS_NAME} snap-start`;
 const DEFAULT_SCROLLER_CLASS_NAME =
   'flex overflow-x-auto gap-4 px-1 pt-1 pb-8 scrollbar-hide snap-x snap-proximity';
@@ -91,7 +94,7 @@ export function HorizontalMediaRail<T>({
   const lastScrollLeftRef = useRef(0);
   const pendingFocusKeyRef = useRef<Key | null>(null);
   const [focusedKey, setFocusedKey] = useState<Key | null>(null);
-  const [slotWidth, setSlotWidth] = useState(190);
+  const [slotWidth, setSlotWidth] = useState(MEDIA_CARD_SLOT_WIDTH_PX);
   const shouldVirtualize = !isLoading && !hasNotice && items.length > RAIL_VIRTUALIZATION_THRESHOLD;
   const itemIndices = useMemo(
     () => new Map(items.map((item, index) => [getItemKey(item, index), index])),
@@ -257,7 +260,14 @@ export function HorizontalMediaRail<T>({
                 strokeWidth={2.25}
               />
             ) : null}
-            <span className='min-w-0 line-clamp-2 wrap-break-word'>{title}</span>
+            <span
+              className={cn(
+                'min-w-0 line-clamp-2 wrap-break-word',
+                typeof title === 'string' && 'page-heading-sheen',
+              )}
+            >
+              {title}
+            </span>
           </h2>
           <span
             aria-hidden='true'
@@ -265,13 +275,12 @@ export function HorizontalMediaRail<T>({
           />
 
           {!hasNotice && !isLoading && scrollState.hasOverflow && (
-            <div className='ml-auto flex shrink-0 items-center gap-2'>
-              <Button
+            <div className='ml-auto flex shrink-0 items-center gap-1'>
+              <button
+                type='button'
                 aria-label='Scroll rail left'
                 aria-describedby={titleId}
                 aria-controls={scrollerId}
-                size='icon'
-                variant={null}
                 className={SCROLL_BUTTON_CLASS_NAME}
                 // Keep keyboard focus when reaching an edge.
                 aria-disabled={!scrollState.canScrollLeft || undefined}
@@ -279,22 +288,21 @@ export function HorizontalMediaRail<T>({
                   if (scrollState.canScrollLeft) scroll('left');
                 }}
               >
-                <ChevronLeft aria-hidden='true' className='h-4 w-4' />
-              </Button>
-              <Button
+                <ChevronLeft aria-hidden='true' className='h-[18px] w-[18px]' />
+              </button>
+              <button
+                type='button'
                 aria-label='Scroll rail right'
                 aria-describedby={titleId}
                 aria-controls={scrollerId}
-                size='icon'
-                variant={null}
                 className={SCROLL_BUTTON_CLASS_NAME}
                 aria-disabled={!scrollState.canScrollRight || undefined}
                 onClick={() => {
                   if (scrollState.canScrollRight) scroll('right');
                 }}
               >
-                <ChevronRight aria-hidden='true' className='h-4 w-4' />
-              </Button>
+                <ChevronRight aria-hidden='true' className='h-[18px] w-[18px]' />
+              </button>
             </div>
           )}
         </div>

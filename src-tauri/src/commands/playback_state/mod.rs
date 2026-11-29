@@ -22,7 +22,8 @@ use self::stream_health::{
 };
 use super::history_helpers::should_skip_watch_progress_save;
 use super::resume_store::{
-    ContinueWatchingDismissal, HistoryMergeError, ProgressWrite, ResumeStore, ResumeTitleIdentity,
+    ContinueWatchingDismissal, DismissalSource, HistoryMergeError, ProgressWrite, ResumeStore,
+    ResumeTitleIdentity,
 };
 use super::store_helpers::{clear_index_domain, decode_string_list};
 use super::{normalize_media_id, normalize_watch_progress_type, DurableStore, WatchProgress};
@@ -338,18 +339,31 @@ impl PlaybackStateService {
     pub(crate) fn load_continue_watching_entries(
         &self,
         app: &AppHandle,
+        terminal_status_ids: &[&str],
     ) -> Result<Vec<(String, WatchProgress)>, String> {
         self.with_resume_store(app, |resume_store| {
-            resume_store.load_continue_watching_entries()
+            resume_store.load_continue_watching_entries(terminal_status_ids)
         })
     }
 
     pub(crate) fn load_continue_watching_dismissals(
         &self,
         app: &AppHandle,
+        source: DismissalSource,
     ) -> Result<Vec<ContinueWatchingDismissal>, String> {
         self.with_resume_store(app, |resume_store| {
-            resume_store.load_continue_watching_dismissals()
+            resume_store.load_continue_watching_dismissals(source)
+        })
+    }
+
+    pub(crate) fn set_watch_status_dismissals(
+        &self,
+        app: &AppHandle,
+        targets: &[(String, String)],
+        dismissed: bool,
+    ) -> Result<(), String> {
+        self.with_resume_store(app, |store| {
+            store.set_watch_status_dismissals(targets, dismissed)
         })
     }
 

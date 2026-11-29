@@ -246,6 +246,32 @@ pub(crate) async fn set_player_pip(
 }
 
 #[tauri::command]
+pub(crate) async fn set_player_fullscreen(
+    window: Window,
+    enabled: bool,
+    restore_maximized: bool,
+) -> Result<(), String> {
+    if enabled {
+        if restore_maximized && window.is_maximized().map_err(|error| error.to_string())? {
+            window.unmaximize().map_err(|error| error.to_string())?;
+        }
+        window
+            .set_fullscreen(true)
+            .map_err(|error| error.to_string())?;
+    } else {
+        if window.is_fullscreen().map_err(|error| error.to_string())? {
+            window
+                .set_fullscreen(false)
+                .map_err(|error| error.to_string())?;
+        }
+        if restore_maximized {
+            window.maximize().map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub(crate) async fn snap_player_pip(
     window: Window,
     state: State<'_, PlayerPipState>,

@@ -23,7 +23,6 @@ import {
 } from 'react-router';
 import { toast } from 'sonner';
 import { AppCloseManager } from '@/components/app-close-manager';
-import { AppUpdateCard, APP_UPDATE_TOAST_ID } from '@/components/app-update-card';
 import { Layout } from '@/components/layout';
 import { Toaster } from '@/components/ui/sonner';
 import { DetailsSkeleton, RouteLoadingBar, Skeleton } from '@/components/ui/skeleton';
@@ -53,10 +52,10 @@ import {
   clearTimer,
   SIDEBAR_PAGE_COLUMN_INSETS,
 } from '@/lib/utils';
-import { Home } from '@/pages/home';
 
 function createRoutePages() {
   return {
+    Home: lazy(() => routeChunks.home().then((module) => ({ default: module.Home }))),
     Search: lazy(() => routeChunks.search().then((module) => ({ default: module.Search }))),
     Details: lazy(() => routeChunks.details().then((module) => ({ default: module.Details }))),
     Settings: lazy(() => routeChunks.settings().then((module) => ({ default: module.Settings }))),
@@ -299,6 +298,7 @@ function RouteScrollManager() {
 
 const UPDATE_STARTUP_DELAY_MS = 3_000;
 const UPDATE_RECHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const loadAppUpdateCard = () => import('@/components/app-update-card');
 
 function AppUpdateManager() {
   const queryClient = useQueryClient();
@@ -359,6 +359,8 @@ function AppUpdateManager() {
           announcedVersionRef.current === update.version
         )
           return;
+        const { AppUpdateCard, APP_UPDATE_TOAST_ID } = await loadAppUpdateCard();
+        if (disposed || isDeferred() || getUpdateState().status === 'installing') return;
         announcedVersionRef.current = update.version;
         toast.custom(
           () => <AppUpdateCard onViewNotes={() => navigateApp('/settings?section=updates')} />,
@@ -427,7 +429,7 @@ function ProfileAccentSync() {
 }
 
 function App() {
-  const [{ Search, Details, Settings, Profile, Calendar }, setRoutePages] =
+  const [{ Home, Search, Details, Settings, Profile, Calendar }, setRoutePages] =
     useState(createRoutePages);
   const retryRoute = () => setRoutePages(createRoutePages());
 
@@ -453,7 +455,6 @@ function App() {
     <PlayerSessionProvider>
       <Routes>
         <Route element={<Layout onRouteRetry={retryRoute} />}>
-          <Route path='/' element={<Home />} />
           <Route
             element={
               <RouteSuspense>
@@ -461,6 +462,7 @@ function App() {
               </RouteSuspense>
             }
           >
+            <Route path='/' element={<Home />} />
             <Route path='/search' element={<Search />} />
             <Route path='/details/:type/:id' element={<Details />} />
             <Route path='/settings' element={<Settings />} />

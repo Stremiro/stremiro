@@ -143,19 +143,38 @@ export function navigateOnAnchorClick(
   event: ReactMouseEvent<HTMLAnchorElement>,
   to: To,
   options?: NavigateOptions,
+  prefetch?: () => void,
 ): boolean {
   if (!isAppAnchorClick(event)) return false;
   event.preventDefault();
+  if (event.detail > 1) return true;
+  prefetch?.();
   return navigateApp(to, options);
 }
 
-const DETAILS_SOURCE_TRANSITION = 'details-source';
 const DETAILS_HERO_TRANSITION = 'details-hero';
-// Warm opens claim the hero within a frame or two; cold opens skip the effect after this.
-const DETAILS_HERO_WAIT_MS = 150;
+// Warm opens claim the hero within a frame or two; cold chunk or large-season opens
+// get enough headroom to mount the seeded hero before falling back to the route fade.
+const DETAILS_HERO_WAIT_MS = 450;
 let releaseDetailsHero: (() => void) | null = null;
 let detailsHeroTarget: HTMLElement | null = null;
-let activeDetailsTransition: Pick<ViewTransition, 'finished'> | null = null;
+let activeDetailsTransition: Pick<ViewTransition, 'finished' | 'skipTransition'> | null = null;
+
+function clearActiveDetailsTransition(): void {
+  if (releaseDetailsHero) {
+    releaseDetailsHero();
+    releaseDetailsHero = null;
+  }
+  if (detailsHeroTarget) {
+    detailsHeroTarget.style.viewTransitionName = '';
+    detailsHeroTarget = null;
+  }
+  if (activeDetailsTransition) {
+    activeDetailsTransition.skipTransition();
+    activeDetailsTransition = null;
+  }
+  document.documentElement.removeAttribute('data-vt-pin');
+}
 
 // The docked mini player's native surface sits under the webview, so no snapshot crossfades over it.
 function canMorphToDetails(): boolean {
@@ -166,26 +185,30 @@ function canMorphToDetails(): boolean {
   );
 }
 
-/** Opens details while the clicked artwork zooms through and the details hero settles in. */
+/** Opens details while the clicked hover card or artwork expands seamlessly into the details hero. */
 export function navigateToDetailsMorph(
   event: ReactMouseEvent<HTMLAnchorElement>,
   to: To,
   options: NavigateOptions,
-  artwork: HTMLElement | null | undefined,
+  source: HTMLElement | null | undefined,
+  prefetch: () => void,
 ): boolean {
-  if (!artwork || !canMorphToDetails()) return navigateOnAnchorClick(event, to, options);
   if (!isAppAnchorClick(event)) return false;
   event.preventDefault();
-  artwork.style.viewTransitionName = DETAILS_SOURCE_TRANSITION;
+  if (event.detail > 1) return true;
+  prefetch();
+  if (!source || !canMorphToDetails()) return navigateApp(to, options);
+  // Clear any prior hero transition name so Chromium never aborts on duplicate names.
+  clearActiveDetailsTransition();
+  source.style.viewTransitionName = DETAILS_HERO_TRANSITION;
   const transition = document.startViewTransition(() => {
-    artwork.style.viewTransitionName = '';
+    source.style.viewTransitionName = '';
     // Shell chrome is named only in the new state so its groups paint above the hero.
     document.documentElement.toggleAttribute('data-vt-pin', true);
-    navigateApp(to, options);
-    return new Promise<void>((resolve) => {
+    const heroReady = new Promise<void>((resolve) => {
       const release = () => {
         window.clearTimeout(timer);
-        releaseDetailsHero = null;
+        if (releaseDetailsHero === release) releaseDetailsHero = null;
         resolve();
       };
       // A stale new-state capture would play the effect over the old page and then pop the details
@@ -196,10 +219,15 @@ export function navigateToDetailsMorph(
       }, DETAILS_HERO_WAIT_MS);
       releaseDetailsHero = release;
     });
+    navigateApp(to, options);
+    return heroReady;
   });
   activeDetailsTransition = transition;
-  transition.ready.catch(() => undefined);
+  transition.ready.catch(() => {
+    source.style.viewTransitionName = '';
+  });
   void transition.finished.finally(() => {
+    source.style.viewTransitionName = '';
     if (activeDetailsTransition !== transition) return;
     activeDetailsTransition = null;
     document.documentElement.removeAttribute('data-vt-pin');

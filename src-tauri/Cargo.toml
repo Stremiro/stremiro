@@ -1,6 +1,6 @@
 [package]
 name = "stremiro"
-version = "0.9.6-beta"
+version = "0.9.7-beta"
 description = "Lightweight addon-compatible desktop client"
 authors = ["Stremiro contributors"]
 edition = "2021"
@@ -21,7 +21,8 @@ tauri-build = { version = "2.7.0", features = [] }
 [dependencies]
 tauri = { version = "2.12.0", features = ["tray-icon"] }
 tauri-plugin-opener = "2.7.2"
-tauri-plugin-updater = "2.14.1"
+# The Windows release manifest points to the signed NSIS executable.
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # Enable Windows proxy settings without relying on transitive feature unification.
@@ -34,7 +35,7 @@ percent-encoding = "2.3"
 uuid = { version = "1.26.1", features = ["v4"] }
 futures-util = "0.3.34"
 tauri-plugin-dialog = "2.8.0"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 sha2 = "0.10"
 image = { version = "0.25.4", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 base64 = "0.22"

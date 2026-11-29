@@ -3,7 +3,7 @@ use super::{
         catalog_dedup_key, catalog_page_hash, collect_with_deadline, interleave_catalog_items,
         BrowseCursorClaims, CatalogFetchPage, SearchSourceCursor, CATALOG_STRAGGLER_GRACE,
     },
-    config_store::AddonConfig,
+    config_store::{strip_ascii_prefix_ignore_case, AddonConfig},
     normalize_non_empty, normalize_query,
     stream_commands::StreamRequestRegistry,
     MEDIA_ID_MAX_CHARS,
@@ -56,6 +56,8 @@ pub struct SearchCatalogContinuation {
     all_cursors: Option<AllBrowseCursors>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search_cursors: Option<Vec<SearchSourceCursor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_query: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_pages: Vec<String>,
     seen_keys: Vec<String>,
@@ -256,7 +258,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
         .genres
         .as_deref()
         .is_some_and(|genres| !genres.is_empty());
-    let continuation = request.continuation.unwrap_or_else(|| {
+    let mut continuation = request.continuation.unwrap_or_else(|| {
         if all_browse {
             SearchCatalogContinuation {
                 all_cursors: Some(AllBrowseCursors {
@@ -305,6 +307,27 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
         }
     } else if normalized_query.is_some() && continuation.skip.is_some_and(|skip| skip > 0) {
         return Err("Search continuation requires source cursors.".into());
+    }
+    if let Some(sent_query) = continuation.sent_query.take() {
+        let trimmed = sent_query.trim();
+        if continuation.search_cursors.is_none()
+            || trimmed.is_empty()
+            || trimmed.chars().nth(super::MAX_SEARCH_QUERY_CHARS).is_some()
+        {
+            return Err("Invalid catalog continuation sent query.".into());
+        }
+        let Some(normalized) = normalize_query(&sent_query) else {
+            return Err("Invalid catalog continuation sent query.".into());
+        };
+        if strip_ascii_prefix_ignore_case(
+            super::js_trim(&normalized),
+            super::app_links::APP_LINK_SCHEME,
+        )
+        .is_some()
+        {
+            return Err("Stremiro links cannot be sent to catalog search.".into());
+        }
+        continuation.sent_query = Some(normalized);
     }
     if continuation.source_pages.len() > MAX_CATALOG_SEEN_KEYS
         || continuation.source_pages.iter().any(|page| {
@@ -578,6 +601,43 @@ fn rank_search_results(
     ranked.into_iter().map(|(item, ..)| item).collect()
 }
 
+fn search_page_has_match(query: &str, items: &[MediaItem]) -> bool {
+    let normalized_query = normalize_search_text(query);
+    if normalized_query.is_empty() {
+        return false;
+    }
+    let year_query = split_search_year_query(&normalized_query);
+    items.iter().any(|item| {
+        item.matches_search_credit
+            || search_relevance_tier(
+                &normalize_search_text(&item.title),
+                item.primary_year,
+                &normalized_query,
+                year_query,
+            ) > 0
+    })
+}
+
+fn relaxed_search_query(query: &str) -> Option<String> {
+    let normalized = normalize_query(&normalize_search_text(query))?;
+    if normalized != query {
+        return Some(normalized);
+    }
+    // shortcut: half-prefix recovery misses middle-word typos, upgrade if metrics justify fuzzy matching.
+    let last = normalized.split_whitespace().last()?;
+    let keep = last.chars().count().div_ceil(2);
+    if keep >= 3 {
+        let prefix: String = last.chars().take(keep).collect();
+        return Some(match normalized.rsplit_once(' ') {
+            Some((head, _)) => format!("{head} {prefix}"),
+            None => prefix,
+        });
+    }
+    normalized
+        .rsplit_once(' ')
+        .map(|(head, _)| head.to_string())
+}
+
 fn item_has_genre(item: &MediaItem, genre: &str) -> bool {
     let genre = genre.trim();
     item.genres.as_ref().is_some_and(|genres| {
@@ -645,6 +705,15 @@ async fn fetch_query_results(
     client: &AddonResourceClient,
     criteria: SearchCatalogCriteria,
 ) -> Result<SearchCatalogPage, String> {
+    let snapshot = super::addon_registry::load_enabled_addons_snapshot(app).await?;
+    fetch_query_results_from_snapshot(&snapshot, client, criteria).await
+}
+
+async fn fetch_query_results_from_snapshot(
+    snapshot: &[AddonConfig],
+    client: &AddonResourceClient,
+    criteria: SearchCatalogCriteria,
+) -> Result<SearchCatalogPage, String> {
     let query = criteria.query.as_deref().expect("text search criteria");
     let media_types: &[&str] = match criteria.media_type {
         Some(SearchMediaType::Movie) => &["movie"],
@@ -661,53 +730,97 @@ async fn fetch_query_results(
         fetch_genres.into_iter().map(Some).collect()
     };
 
-    let snapshot = super::addon_registry::load_enabled_addons_snapshot(app).await?;
-    let page = super::addon_registry::search_catalog_pages_for_genres(
-        &snapshot,
+    let cursors = criteria.continuation.search_cursors.as_deref();
+    let first_page = cursors.is_none();
+    let pinned_query = if first_page {
+        query
+    } else {
+        criteria.continuation.sent_query.as_deref().unwrap_or(query)
+    };
+    let mut page = super::addon_registry::search_catalog_pages_for_genres(
+        snapshot,
         client,
-        query,
+        pinned_query,
         media_types,
         &genre_extras,
-        criteria.continuation.search_cursors.as_deref(),
+        cursors,
         // All tab: reach addon-declared types' search catalogs too. Typed tabs
         // (movie/series/anime) keep their own type so results stay in-category.
         criteria.media_type.is_none(),
     )
     .await?;
-    let mut items = retain_titled_catalog_items(page.items);
-    if !criteria.continuation.seen_keys.is_empty() {
-        let seen: HashSet<_> = criteria.continuation.seen_keys.iter().collect();
-        items.retain(|item| !seen.contains(&catalog_dedup_key(&item.type_, &item.id)));
-    }
-    if criteria.year_range.is_active() {
-        items.retain(|item| {
-            item.primary_year
-                .is_some_and(|year| criteria.year_range.contains(year))
-        });
-    }
-    let needs_genres =
-        !criteria.genres.is_empty() || criteria.media_type == Some(SearchMediaType::Anime);
-    let unverified = if needs_genres && items.iter().any(|item| item.genres.is_none()) {
-        resolve_search_genres_for_query(
-            &snapshot,
-            client,
-            &mut items,
-            criteria.media_type,
-            Some(query),
+    let rank_page = async |items| {
+        let mut items = retain_titled_catalog_items(items);
+        if !criteria.continuation.seen_keys.is_empty() {
+            let seen: HashSet<_> = criteria.continuation.seen_keys.iter().collect();
+            items.retain(|item| !seen.contains(&catalog_dedup_key(&item.type_, &item.id)));
+        }
+        if criteria.year_range.is_active() {
+            items.retain(|item| {
+                item.primary_year
+                    .is_some_and(|year| criteria.year_range.contains(year))
+            });
+        }
+        let needs_genres =
+            !criteria.genres.is_empty() || criteria.media_type == Some(SearchMediaType::Anime);
+        let unverified = if needs_genres && items.iter().any(|item| item.genres.is_none()) {
+            resolve_search_genres_for_query(
+                snapshot,
+                client,
+                &mut items,
+                criteria.media_type,
+                Some(query),
+            )
+            .await
+        } else {
+            false
+        };
+        let items = retain_matching_search_items(items, &criteria.genres, criteria.media_type);
+        (
+            rank_search_results(query, items, criteria.year_range),
+            unverified,
         )
-        .await
-    } else {
-        false
     };
-    let items = retain_matching_search_items(items, &criteria.genres, criteria.media_type);
+    let (mut items, mut unverified) = rank_page(std::mem::take(&mut page.items)).await;
+    let mut sent_query = pinned_query.to_string();
+    let recovery = (first_page && !search_page_has_match(query, &items))
+        .then(|| relaxed_search_query(query))
+        .flatten()
+        .filter(|relaxed| relaxed != query);
+    if let Some(relaxed) = recovery {
+        let recovered = super::addon_registry::search_catalog_pages_for_genres(
+            snapshot,
+            client,
+            &relaxed,
+            media_types,
+            &genre_extras,
+            None,
+            criteria.media_type.is_none(),
+        )
+        .await;
+        if let Ok(mut relaxed_page) = recovered {
+            let (relaxed_items, relaxed_unverified) =
+                rank_page(std::mem::take(&mut relaxed_page.items)).await;
+            // Keep provider alias matches and their continuation when recovery yields no usable rows.
+            if !relaxed_items.is_empty() {
+                page = relaxed_page;
+                sent_query = relaxed;
+                items = relaxed_items;
+                unverified = relaxed_unverified;
+            } else if items.is_empty() {
+                page.partial |= relaxed_page.partial || relaxed_unverified;
+            }
+        }
+    }
     let mut result = finish_catalog_page(
-        rank_search_results(query, items, criteria.year_range),
+        items,
         criteria.continuation,
         None,
         None,
         Some(page.cursors),
         HashMap::new(),
     );
+    result.continuation.sent_query = (sent_query != query).then_some(sent_query);
     result.partial = page.partial || unverified;
     Ok(result)
 }
@@ -1232,6 +1345,7 @@ pub(super) fn finish_catalog_page(
     search_cursors: Option<Vec<SearchSourceCursor>>,
     claims: BrowseCursorClaims,
 ) -> SearchCatalogPage {
+    let sent_query = previous.sent_query;
     let mut seen: HashSet<String> = previous.seen_keys.into_iter().collect();
     let mut source_pages: HashSet<String> = previous.source_pages.into_iter().collect();
     // A fresh page can overlap titles already displayed by another branch.
@@ -1295,6 +1409,7 @@ pub(super) fn finish_catalog_page(
                 })
                 .collect()
         }),
+        sent_query,
         source_pages: source_pages.into_iter().collect(),
         seen_keys: seen.into_iter().collect(),
     };

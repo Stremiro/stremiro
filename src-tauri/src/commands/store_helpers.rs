@@ -386,11 +386,61 @@ pub(super) fn read_watch_status_snapshot(
     )
 }
 
+/// Order known IDs, then append omitted IDs in their current order so a stale
+/// reorder cannot discard newer entries.
+pub(super) fn reorder_known_ids(current: &[String], requested: Vec<String>) -> Vec<String> {
+    let mut remaining: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut merged: Vec<String> = Vec::with_capacity(current.len());
+
+    for id in requested {
+        if remaining.remove(id.as_str()) {
+            merged.push(id);
+        }
+    }
+    for id in current {
+        if remaining.remove(id.as_str()) {
+            merged.push(id.clone());
+        }
+    }
+
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::library_commands::resolve_library_items;
     use super::*;
     use crate::test_helpers::{test_media_item, test_store};
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn reorder_known_ids_appends_omissions_and_deduplicates() {
+        for (current, request, expected) in [
+            // Omitted ids keep their items, appended in current order — a stale
+            // snapshot payload must not drop entries added after it was captured.
+            (
+                ids(&["a", "b", "c"]),
+                ids(&["c", "a"]),
+                ids(&["c", "a", "b"]),
+            ),
+            // Unknown and duplicate requested ids are ignored.
+            (
+                ids(&["a", "b", "c"]),
+                ids(&["ghost", "b", "b", "a"]),
+                ids(&["b", "a", "c"]),
+            ),
+            // An empty request preserves current order.
+            (ids(&["a", "b"]), Vec::new(), ids(&["a", "b"])),
+            // Corrupt repeated current ids dedupe; an empty request cannot resurrect one.
+            (ids(&["a", "b", "a"]), ids(&["b", "a"]), ids(&["b", "a"])),
+            (ids(&["a", "b", "a"]), Vec::new(), ids(&["a", "b"])),
+        ] {
+            assert_eq!(reorder_known_ids(&current, request), expected);
+        }
+    }
 
     #[test]
     fn bulk_library_resolution_is_bounded_deduplicated_and_read_only() {

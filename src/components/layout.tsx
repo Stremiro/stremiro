@@ -113,7 +113,7 @@ export function Layout({ onRouteRetry }: { onRouteRetry: () => void }) {
         <Sidebar className='vt-pin-sidebar fixed left-0 top-0 z-50 flex' />
         <div
           data-mini-mask
-          className='relative flex min-h-[calc(100vh-2rem)] min-w-0 flex-col pt-8 overflow-x-clip'
+          className='relative flex min-h-screen min-w-0 flex-col pt-8 overflow-x-clip'
         >
           {/* Route pushes land keyboard focus here (see RouteScrollManager). */}
           <main id='app-main' tabIndex={-1} className='flex-1 focus:outline-none'>

@@ -110,7 +110,7 @@ export function ProfileSettingsPopover({
           title='Customize profile'
           aria-label='Customize profile'
           disabled={isHydrating}
-          className='flex h-8 items-center gap-1.5 rounded-md border border-white/[0.07] bg-white/[0.03] px-2.5 text-zinc-400 transition-colors duration-150 enabled:hover:border-white/[0.14] enabled:hover:bg-white/[0.07] enabled:hover:text-zinc-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/25 disabled:cursor-not-allowed disabled:opacity-50'
+          className='flex h-8 items-center gap-1.5 rounded-md px-2 text-zinc-400 transition-colors duration-150 enabled:hover:bg-white/[0.07] enabled:hover:text-zinc-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/25 disabled:cursor-not-allowed disabled:opacity-50'
         >
           <span
             aria-hidden='true'

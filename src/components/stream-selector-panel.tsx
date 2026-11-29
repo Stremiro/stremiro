@@ -256,7 +256,7 @@ export function StreamSelectorHeader({
         <div className='absolute inset-0 z-0'>
           <RemoteImage
             src={backdrop}
-            loading='lazy'
+            loading='eager'
             fadeIn
             className='w-full h-full object-cover opacity-40'
             alt=''
@@ -298,7 +298,7 @@ export function StreamSelectorHeader({
           {poster && (
             <RemoteImage
               src={poster}
-              loading='lazy'
+              loading='eager'
               fadeIn
               className='hidden h-[132px] w-[88px] shrink-0 rounded-md object-cover shadow-[0_18px_36px_-14px_rgb(0_0_0/0.92)] ring-1 ring-white/15 sm:block [@media(max-height:800px)]:h-[108px] [@media(max-height:800px)]:w-[72px]'
               alt=''
