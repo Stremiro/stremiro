@@ -44,6 +44,11 @@ fn lower_genres(item: &MediaItem) -> BTreeSet<String> {
         .collect()
 }
 
+/// Anime-database metadata (Kitsu, MAL, AniList) rarely tags `Animation` itself.
+fn is_animated(id: &str, genres: &BTreeSet<String>) -> bool {
+    genres.contains("animation") || genres.contains("anime") || parse_anime_id(id).is_some()
+}
+
 fn tokens(value: &str) -> BTreeSet<String> {
     value
         .to_lowercase()
@@ -174,7 +179,7 @@ fn rank_similar_titles(
     }
     let source_year = primary_year(source);
     let source_type = normalize_watch_progress_type(&source.type_);
-    let source_animated = source_genres.contains("animation");
+    let source_animated = is_animated(&source.id, &source_genres);
     let source_description = tokens(source.description.as_deref().unwrap_or_default());
     let source_title = tokens(&source.title);
     let mut aliases = HashMap::<String, Option<usize>>::new();
@@ -194,22 +199,18 @@ fn rank_similar_titles(
         }
     }
     // A title alias cannot choose between two distinct addon identities.
-    let ambiguous_titles = if aliases.is_empty() {
-        HashSet::new()
-    } else {
+    if !aliases.is_empty() {
         let mut ids = HashMap::<String, &str>::new();
-        let mut ambiguous = HashSet::new();
         for item in lists.iter().flatten() {
             let key = recommendation_title_key(&item.title);
-            if ids
-                .insert(key.clone(), &item.id)
-                .is_some_and(|id| id != item.id)
-            {
-                ambiguous.insert(key);
+            let Some(rank) = aliases.get_mut(&key) else {
+                continue;
+            };
+            if rank.is_some() && ids.insert(key, &item.id).is_some_and(|id| id != item.id) {
+                *rank = None;
             }
         }
-        ambiguous
-    };
+    }
     let mut candidates = Vec::new();
     for list in lists {
         for (index, candidate) in list.into_iter().enumerate() {
@@ -233,7 +234,7 @@ fn rank_similar_titles(
             };
             let genres = lower_genres(&candidate);
             if direct_rank.is_none()
-                && (genres.contains("animation") != source_animated
+                && (is_animated(&candidate.id, &genres) != source_animated
                     || genres.is_disjoint(&source_genres))
             {
                 continue;
@@ -243,11 +244,10 @@ fn rank_similar_titles(
                     if aliases.is_empty() {
                         return None;
                     }
-                    let title_key = recommendation_title_key(&candidate.title);
-                    if ambiguous_titles.contains(&title_key) {
-                        return None;
-                    }
-                    aliases.get(&title_key).copied().flatten()
+                    aliases
+                        .get(&recommendation_title_key(&candidate.title))
+                        .copied()
+                        .flatten()
                 })
                 .unwrap_or(recommendations.len());
             candidates.push(Candidate {
@@ -381,7 +381,7 @@ fn ranked_catalog_pages(
 fn similar_titles_media_type(source: &MediaItem, source_genres: &BTreeSet<String>) -> &'static str {
     if normalize_watch_progress_type(&source.type_).as_deref() == Some("movie") {
         "movie"
-    } else if source_genres.contains("animation") {
+    } else if is_animated(&source.id, source_genres) {
         "anime"
     } else {
         "series"
@@ -529,18 +529,15 @@ pub async fn query_similar_titles(
     }
     let resume_path = super::resolve_store_path(&app, PLAYBACK_RESUME_STORE_FILE);
     let source_type = source.type_.clone();
-    let store_app = app.clone();
-    let mut watched = std::pin::pin!(super::run_blocking_store_op(move || {
-        let status_store = super::open_store(&store_app, super::WATCH_STATUS_STORE_FILE)?;
-        watched_title_ids(&resume_path?, &source_type, &status_store)
-    }));
+    let mut watched = std::pin::pin!(super::with_store(
+        app.clone(),
+        super::WATCH_STATUS_STORE_FILE,
+        move |status_store| watched_title_ids(&resume_path?, &source_type, &status_store),
+    ));
     let (pages, watched) = {
         let fetch_pages = fetch_genre_catalog_pages(&addons, &client, media_type, seed_genres);
         let fetch_recommendations = async {
-            if parse_anime_id(&source.id).is_none()
-                && !source_genres.contains("animation")
-                && !source_genres.contains("anime")
-            {
+            if !is_animated(&source.id, &source_genres) {
                 return Vec::new();
             }
             tokio::time::timeout(
@@ -729,6 +726,23 @@ mod tests {
         assert_eq!(ranked.len(), 3);
         let ranked = rank_similar_titles(
             &source,
+            vec![
+                vec![
+                    make("base", "A different title", &["Animation", "Adventure"]),
+                    make("playable", "NARUTO", &["Animation", "Adventure"]),
+                ],
+                vec![MediaItem {
+                    type_: "movie".into(),
+                    ..make("movie", "Naruto", &["Animation", "Adventure"])
+                }],
+            ],
+            &HashSet::new(),
+            &recommendations,
+        );
+        assert_eq!(ranked[0].id, "base");
+        assert_eq!(ranked.len(), 2);
+        let ranked = rank_similar_titles(
+            &source,
             vec![vec![
                 make("base", "A different title", &["Animation", "Adventure"]),
                 make("playable", "NARUTO", &["Animation", "Adventure"]),
@@ -737,6 +751,28 @@ mod tests {
             &recommendations,
         );
         assert_eq!(ranked[0].id, "playable");
+    }
+
+    #[test]
+    fn anime_database_sources_stay_animated_without_an_animation_genre() {
+        let source = item("kitsu:1376", &["Action", "Adventure"], None);
+        assert_eq!(
+            similar_titles_media_type(&source, &lower_genres(&source)),
+            "anime"
+        );
+        let ranked = rank_similar_titles(
+            &source,
+            vec![vec![
+                item("live", &["Action", "Adventure"], None),
+                item("animated", &["Animation", "Action"], None),
+                item("kitsu:12", &["Adventure"], None),
+            ]],
+            &HashSet::new(),
+            &[],
+        );
+        let mut ids: Vec<_> = ranked.iter().map(|item| item.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["animated", "kitsu:12"]);
     }
 
     #[test]

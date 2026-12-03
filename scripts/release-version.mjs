@@ -22,9 +22,10 @@ function readJson(filePath) {
 }
 
 function readTextVersion(filePath, pattern) {
-  const match = fs.readFileSync(filePath, 'utf8').match(pattern);
+  const content = fs.readFileSync(filePath, 'utf8');
+  const match = content.match(pattern);
   if (!match) fail(`Unable to locate the package version in ${path.relative(rootDir, filePath)}.`);
-  return match[2];
+  return { content, version: match[2] };
 }
 
 function readVersions() {
@@ -32,8 +33,8 @@ function readVersions() {
   const tauriConfig = readJson(tauriConfigPath);
 
   return {
-    cargo: readTextVersion(cargoTomlPath, cargoVersionPattern),
-    cargoLock: readTextVersion(cargoLockPath, cargoLockVersionPattern),
+    cargo: readTextVersion(cargoTomlPath, cargoVersionPattern).version,
+    cargoLock: readTextVersion(cargoLockPath, cargoLockVersionPattern).version,
     packageJson: packageJson.version,
     tauriConfig: tauriConfig.version,
   };
@@ -77,9 +78,6 @@ function checkVersions(tagName) {
 function setVersion(nextVersion) {
   validateVersion(nextVersion);
 
-  // Read and validate every source before writing: a missing Cargo version
-  // must not leave the JSON manifests bumped on their own.
-  readVersions();
   const packageJson = readJson(packageJsonPath);
   packageJson.version = nextVersion;
   const tauriConfig = readJson(tauriConfigPath);
@@ -93,9 +91,10 @@ function setVersion(nextVersion) {
       [cargoLockPath, cargoLockVersionPattern],
     ].map(([filePath, pattern]) => [
       filePath,
-      fs
-        .readFileSync(filePath, 'utf8')
-        .replace(pattern, (_match, before, _version, after) => `${before}${nextVersion}${after}`),
+      readTextVersion(filePath, pattern).content.replace(
+        pattern,
+        (_match, before, _version, after) => `${before}${nextVersion}${after}`,
+      ),
     ]),
   ];
   for (const [filePath, content] of writes) fs.writeFileSync(filePath, content);

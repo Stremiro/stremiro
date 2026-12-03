@@ -1,11 +1,19 @@
-import { ArrowLeft, Play, RotateCcw, TriangleAlert, X } from 'lucide-react';
-import { useRef, useSyncExternalStore } from 'react';
+import { ArrowLeft, ChevronsRight, Play, RotateCcw, TriangleAlert, X } from 'lucide-react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { CHROME_CLOSE_BUTTON_CLASS, CHROME_ICON_STROKE } from '@/components/player-chrome-styles';
 import { RemoteImage } from '@/components/remote-image';
+import { ShortcutTable } from '@/components/shortcut-table';
 import { usePlayerKeymap } from '@/hooks/use-app-ui-preferences';
 import { useDelayedUnmount } from '@/hooks/use-delayed-unmount';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import type { Episode } from '@/lib/api';
-import { ariaKeyShortcuts, formatBindingKey, withShortcutHint } from '@/lib/player-keybindings';
+import type { PlaybackClock } from '@/lib/player-clock';
+import {
+  ariaKeyShortcuts,
+  buildPlayerShortcutRows,
+  formatBindingKey,
+  type PlayerKeymap,
+} from '@/lib/player-keybindings';
 import type { SubscribableStore } from '@/lib/subscribable-store';
 import { clamp, cn, formatEpisodeHeading, getEpisodeTitle, isHttpUrl } from '@/lib/utils';
 
@@ -177,7 +185,6 @@ export function PlayerPauseResumeButton({ visible, onResume }: PlayerPauseResume
         type='button'
         aria-label='Resume playback'
         aria-keyshortcuts={ariaKeyShortcuts(keymap, 'togglePlay')}
-        title={withShortcutHint('Resume playback', keymap, 'togglePlay')}
         tabIndex={visible ? 0 : -1}
         onClick={(e) => {
           e.stopPropagation();
@@ -310,7 +317,6 @@ export function PlayerUpNextCard({
           ref={cancelButtonRef}
           type='button'
           aria-label='Cancel autoplay'
-          title='Cancel autoplay'
           onClick={(e) => {
             e.stopPropagation();
             onCancelAutoPlay();
@@ -378,7 +384,6 @@ export function PlayerEndCard({
         <button
           type='button'
           aria-label='Back to title'
-          title='Back to title'
           onClick={(e) => {
             e.stopPropagation();
             onBackToTitle();
@@ -399,12 +404,7 @@ export function PlayerEndCard({
       {imageSrc && <EofCardThumbnail src={imageSrc} fallbackSrc={fallbackThumbnail} />}
       <div className='min-w-0 flex-1'>
         <p className={EOF_EYEBROW_CLASS}>Playback finished</p>
-        <p
-          className='mt-1.5 line-clamp-2 text-sm font-semibold leading-snug text-white'
-          title={title}
-        >
-          {title}
-        </p>
+        <p className='mt-1.5 line-clamp-2 text-sm font-semibold leading-snug text-white'>{title}</p>
         <div className='mt-3 flex flex-wrap items-center gap-2'>
           <button
             type='button'
@@ -428,6 +428,186 @@ export function PlayerEndCard({
             Back to title
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+const SKIP_BUTTON_SURFACE_CLASS =
+  'border border-white/[0.12] bg-zinc-950/80 text-white/95 shadow-[0_10px_24px_-14px_rgb(0_0_0/0.8),inset_0_1px_0_rgb(255_255_255/0.08)] backdrop-blur-md transition-colors duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/20 hover:bg-zinc-900/90 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--accent-skip)/60 motion-reduce:transition-none';
+
+interface PlayerSkipAction {
+  label: string;
+  onSkip: () => void;
+}
+
+export function PlayerSkipButton({
+  action,
+  keymap,
+  variant = 'full',
+  className,
+  tabIndex,
+  clock,
+  segmentStart,
+  segmentEnd,
+}: {
+  action: PlayerSkipAction;
+  keymap: PlayerKeymap;
+  variant?: 'full' | 'compact';
+  className?: string;
+  tabIndex?: number;
+  clock?: PlaybackClock;
+  segmentStart?: number;
+  segmentEnd?: number;
+}) {
+  return (
+    <button
+      type='button'
+      data-player-interactive
+      tabIndex={tabIndex}
+      onClick={(event) => {
+        event.stopPropagation();
+        action.onSkip();
+      }}
+      aria-label={action.label}
+      aria-keyshortcuts={ariaKeyShortcuts(keymap, 'skipSegment')}
+      className={cn(
+        'relative flex min-w-0 max-w-full cursor-pointer items-center overflow-hidden',
+        variant === 'compact'
+          ? 'gap-1.5 rounded-lg px-2.5 py-1.5 text-xs'
+          : 'min-h-10 gap-2 rounded-lg px-3.5 py-2 text-[13px] font-medium tracking-tight animate-in fade-in duration-200 motion-reduce:animate-none',
+        SKIP_BUTTON_SURFACE_CLASS,
+        className,
+      )}
+    >
+      <ChevronsRight
+        aria-hidden='true'
+        className={cn(
+          'shrink-0 text-(--accent-skip)',
+          variant === 'compact' ? 'h-3.5 w-3.5' : 'h-4 w-4',
+        )}
+        strokeWidth={CHROME_ICON_STROKE}
+      />
+      <span className='truncate'>{action.label}</span>
+      {clock &&
+        segmentStart !== undefined &&
+        segmentEnd !== undefined &&
+        segmentEnd > segmentStart && (
+          <SkipSegmentProgress clock={clock} start={segmentStart} end={segmentEnd} />
+        )}
+    </button>
+  );
+}
+
+// Only this leaf subscribes to the clock, so ticks never re-render the button.
+function SkipSegmentProgress({
+  clock,
+  start,
+  end,
+}: {
+  clock: PlaybackClock;
+  start: number;
+  end: number;
+}) {
+  const time = useSyncExternalStore(clock.subscribe, clock.getSnapshot);
+  const pct = clamp(((time - start) / (end - start)) * 100, 0, 100);
+  return (
+    <span
+      aria-hidden='true'
+      className='pointer-events-none absolute inset-x-2.5 bottom-1.5 h-[2px] overflow-hidden rounded-[1px] bg-white/15'
+    >
+      <span
+        className='block h-full origin-left bg-(--accent-skip)'
+        style={{ transform: `scaleX(${pct / 100})` }}
+      />
+    </span>
+  );
+}
+
+interface PlayerShortcutsOverlayProps {
+  keymap: PlayerKeymap;
+  onClose: () => void;
+}
+
+// The shortcuts binding toggles this from the hotkey layer; the Escape chain in
+// usePlayerHotkeys closes it before panels, fullscreen, or back-nav.
+export function PlayerShortcutsOverlay({ keymap, onClose }: PlayerShortcutsOverlayProps) {
+  const rows = buildPlayerShortcutRows(keymap);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+
+  // `aria-modal` must be honest: grab focus on open so Tab starts inside the
+  // dialog instead of reaching the chrome under it, and hand focus back to
+  // whatever had it (the player chrome) when the overlay closes.
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => previouslyFocused?.focus();
+  }, []);
+
+  return (
+    <div
+      data-player-interactive
+      className='absolute inset-0 z-90 flex items-center justify-center px-6'
+    >
+      {/* Click-anywhere dismiss — the surface under it stays put. */}
+      <button
+        type='button'
+        tabIndex={-1}
+        aria-label='Close shortcuts'
+        onClick={onClose}
+        className='absolute inset-0 cursor-default bg-black/60 animate-in fade-in duration-200 motion-reduce:animate-none'
+      />
+      {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
+      <div
+        ref={dialogRef}
+        role='dialog'
+        aria-modal='true'
+        aria-label='Keyboard shortcuts'
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key !== 'Tab') return;
+          event.preventDefault();
+          const target =
+            document.activeElement === closeButtonRef.current ||
+            (document.activeElement === dialogRef.current && event.shiftKey)
+              ? viewportRef.current
+              : closeButtonRef.current;
+          target?.focus();
+        }}
+        className='relative flex min-h-0 max-h-[calc(100%-3rem)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-zinc-950/95 shadow-2xl shadow-black/70 animate-in fade-in zoom-in-95 duration-200 outline-hidden motion-reduce:animate-none'
+      >
+        <div className='flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.07] px-5 pb-3 pt-4'>
+          <h2 className='text-[15px] font-semibold tracking-tight text-white'>
+            Keyboard shortcuts
+          </h2>
+          <button
+            ref={closeButtonRef}
+            type='button'
+            onClick={onClose}
+            aria-label='Close shortcuts'
+            aria-keyshortcuts='Escape'
+            className={CHROME_CLOSE_BUTTON_CLASS}
+          >
+            <X aria-hidden='true' className='h-4 w-4' strokeWidth={CHROME_ICON_STROKE} />
+          </button>
+        </div>
+        {/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- Keyboard-scrollable viewport. */}
+        <div
+          ref={viewportRef}
+          role='region'
+          aria-label='Player shortcuts'
+          tabIndex={0}
+          className='@container min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/40'
+        >
+          <ShortcutTable shortcuts={rows} />
+        </div>
+        {/* eslint-enable jsx-a11y/no-noninteractive-tabindex */}
+        <p className='shrink-0 border-t border-white/[0.07] px-5 py-3 text-[12px] text-zinc-500'>
+          Change these keys in Settings → Shortcuts.
+        </p>
       </div>
     </div>
   );

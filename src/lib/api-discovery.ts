@@ -132,7 +132,7 @@ const getDetailsPrefetchBundle = (type: string, id: string) =>
 
 const getCalendarEvents = async (
   range: CalendarRange,
-  onCached: (schedule: CalendarSchedule) => void,
+  onCached: ((schedule: CalendarSchedule) => void) | undefined,
   signal?: AbortSignal,
 ) => {
   signal?.throwIfAborted();

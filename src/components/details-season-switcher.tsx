@@ -8,7 +8,7 @@ import {
 import { useSlidingIndicator } from '@/hooks/use-sliding-indicator';
 import type { SeasonEpisodeState } from '@/lib/details-episode-state';
 import { isPlainKeyEvent } from '@/lib/dom';
-import { clamp, cn, pluralize, scrollBehavior } from '@/lib/utils';
+import { clamp, cn, formatSeasonLabel, pluralize, scrollBehavior } from '@/lib/utils';
 
 interface SeasonSwitcherProps {
   seasons: { number: number; episodeCount: number }[];
@@ -189,7 +189,7 @@ export function SeasonSwitcher({
         )}
         {seasons.map((season) => {
           const isActive = activeSeason === season.number;
-          const label = season.number === 0 ? 'Specials' : `Season ${season.number}`;
+          const label = formatSeasonLabel(season.number);
           const watched = watchedCounts.get(season.number) ?? 0;
 
           return (

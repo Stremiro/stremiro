@@ -42,12 +42,16 @@ export function usePlayerVolumeControls({
     if (!muted) setVolume(volumeRef.current);
   };
 
+  const commitVolume = useCallback((value: number, updateState = true) => {
+    volumeRef.current = value;
+    if (value > 0) lastPositiveVolumeRef.current = value;
+    if (updateState) setVolume(value);
+  }, []);
+
   const applyNativeVolume = (value: number) => {
     nativeVolumeRef.current = value;
     if (hasVolumeIntentRef.current && value !== volumeRef.current) return;
-    if (!isMutedRef.current) setVolume(value);
-    volumeRef.current = value;
-    if (value > 0) lastPositiveVolumeRef.current = value;
+    commitVolume(value, !isMutedRef.current);
   };
   const applyNativeMute = (muted: boolean) => {
     nativeMutedRef.current = muted;
@@ -60,11 +64,9 @@ export function usePlayerVolumeControls({
   const rollbackVolume = useCallback(() => {
     hasVolumeIntentRef.current = false;
     const restored = nativeVolumeRef.current;
-    volumeRef.current = restored;
-    if (restored > 0) lastPositiveVolumeRef.current = restored;
-    setVolume(restored);
+    commitVolume(restored);
     scheduleVolumePersist({ playerVolume: restored });
-  }, [scheduleVolumePersist]);
+  }, [commitVolume, scheduleVolumePersist]);
   const rollbackMute = () => {
     hasMuteIntentRef.current = false;
     setIsMuted(nativeMutedRef.current);
@@ -73,15 +75,13 @@ export function usePlayerVolumeControls({
   useEffect(() => {
     // Locally persisted volume already matches the live ref; apply only external changes.
     const volumeChanged = volumeRef.current !== playerVolume;
-    setVolume(playerVolume);
-    volumeRef.current = playerVolume;
-    if (playerVolume > 0) lastPositiveVolumeRef.current = playerVolume;
+    commitVolume(playerVolume);
 
     if (volumeChanged) {
       hasVolumeIntentRef.current = true;
       if (mpvInitializedRef.current) void scheduleMpvSet('volume', playerVolume, rollbackVolume);
     }
-  }, [playerVolume, mpvInitializedRef, scheduleMpvSet, rollbackVolume]);
+  }, [playerVolume, commitVolume, mpvInitializedRef, scheduleMpvSet, rollbackVolume]);
 
   const handleVolumeChange = async (newVol: number) => {
     newVol = clamp(newVol, 0, 100);
@@ -89,9 +89,7 @@ export function usePlayerVolumeControls({
       triggerOsd({ kind: 'volume', level: newVol });
       return;
     }
-    setVolume(newVol);
-    volumeRef.current = newVol;
-    if (newVol > 0) lastPositiveVolumeRef.current = newVol;
+    commitVolume(newVol);
     scheduleVolumePersist({ playerVolume: newVol });
     // Between instances nothing can take the write; init re-applies the live refs.
     const native = mpvInitializedRef.current;

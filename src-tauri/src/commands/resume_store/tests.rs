@@ -169,6 +169,10 @@ fn watch_status_and_manual_dismissals_keep_independent_cutoffs_through_restore()
         .dismiss_continue_watching(&progress.type_, &progress.id)
         .unwrap();
     store.set_watch_status_dismissals(&targets, true).unwrap();
+    assert!(store
+        .load_continue_watching_entries(&terminal_ids)
+        .unwrap()
+        .is_empty());
     store.set_watch_status_dismissals(&targets, false).unwrap();
     assert!(store
         .load_continue_watching_entries(&[])
@@ -600,6 +604,7 @@ fn latest_title_identities_keep_recency_alias_ties_and_skip_unrequested_or_corru
         "corrupt",
         "unsupported",
         "negative",
+        "tie",
     ];
     let mut expected = Vec::new();
     let entries = store.load_entries().unwrap();
@@ -624,6 +629,7 @@ fn latest_title_identities_keep_recency_alias_ties_and_skip_unrequested_or_corru
             ("corrupt", "series"),
             ("unsupported", "channel"),
             ("negative", "anime"),
+            ("tie", "anime"),
         ]
     );
     assert!(store.load_latest_title_identities(&[]).unwrap().is_empty());
@@ -1363,11 +1369,11 @@ fn history_merge_rejects_per_title_growth_without_losing_local_or_incoming_progr
             );
 
             let update = episode_row(1, 2_000, 900.0);
-            let (imported, pruned) = store
+            let imported = store
                 .merge_entries(vec![update.clone(), update], is_backup_import, Vec::new())
                 .expect("same-key updates fit at the per-title limit");
-            assert!(!imported.is_empty() && !pruned);
-            let (imported, pruned) = store
+            assert!(!imported.is_empty());
+            let imported = store
                 .merge_entries(
                     vec![episode_row(limit + 1, 3_000, 3_600.0)],
                     is_backup_import,
@@ -1375,7 +1381,6 @@ fn history_merge_rejects_per_title_growth_without_losing_local_or_incoming_progr
                 )
                 .expect("completed watched marks do not consume the in-progress limit");
             assert_eq!(imported.len(), 1);
-            assert!(!pruned);
             assert_eq!(store.counts().unwrap().0, limit as usize + 1);
         }
     }

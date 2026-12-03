@@ -89,7 +89,13 @@ export function prefetchDetailsRouteData(
         queryClient.setQueryData(detailsKey, bundle.details);
       }
       // A warm logo paints with the page instead of fading in after it.
-      if (isHttpUrl(bundle.details?.logo)) new Image().src = bundle.details.logo;
+      if (isHttpUrl(bundle.details?.logo)) {
+        const image = new Image();
+        image.decoding = 'async';
+        image.fetchPriority = 'low';
+        image.referrerPolicy = 'no-referrer';
+        image.src = bundle.details.logo;
+      }
       const progressCurrent =
         progressEpoch === getWatchProgressEpoch() &&
         progressRevision === getWatchProgressSnapshotRevision();

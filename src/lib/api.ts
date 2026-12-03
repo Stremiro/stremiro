@@ -1,19 +1,19 @@
 import { discoveryApi } from '@/lib/api-discovery';
 import { playbackApi } from '@/lib/api-playback';
 import { storeApi } from '@/lib/api-store';
+import type { StreamRankingOptions } from '@/lib/api-cache';
 import type { PlayerRouteMediaType, PlayerRouteState } from '@/lib/player-navigation';
 import type { PlayerStreamRequest, PreferredStreamIdentity } from '@/lib/resolve-player-stream';
-import type { StreamRankingOptions } from '@/lib/stream-ranking-cache-key';
 
 export {
   getBackupImportErrorMessage,
   getErrorKind,
-  getErrorMessage,
   getListErrorMessage,
   getWatchStatusErrorMessage,
   isNoCapableAddonError,
 } from '@/lib/api-core';
 export { toMediaItem } from '@/lib/api-store';
+export { getErrorMessage } from '@/lib/utils';
 
 export interface MediaItem {
   id: string;
@@ -72,9 +72,6 @@ export interface MediaDetails extends MediaItem {
   rating?: string;
   ratingPercent?: number;
   runtime?: string;
-  cast?: string[];
-  directors?: string[];
-  writers?: string[];
   country?: string;
   awards?: string;
   /** Rust-derived anime classification; addon payloads never set it. */
@@ -772,7 +769,7 @@ export interface TitleWatchProgress {
   latestMovieEntry?: WatchProgress;
 }
 
-export interface EpisodeWatchStatusChange {
+interface EpisodeWatchStatusChange {
   previousStatus: WatchStatus | null;
   status: WatchStatus;
 }

@@ -10,8 +10,7 @@ pub(crate) use stream_match::{
     language_mention_is_audio, normalize_separators, stream_conflicts_with_episode_targets,
     stream_conflicts_with_work_years, stream_contains_batch_texts, stream_episode_match_texts,
     stream_year_match, StreamEpisodeMatch, StreamEpisodeMatchKind, StreamFlags, StreamMatchSummary,
-    StreamMatchText, StreamPackCoverage, StreamReleaseKind, StreamResolutionTier, StreamTitleMatch,
-    StreamYearMatch,
+    StreamMatchText, StreamPackCoverage, StreamReleaseKind, StreamResolutionTier, StreamYearMatch,
 };
 // Only test code calls this directly; production reads `StreamMatchText::flags`.
 #[cfg(test)]
@@ -150,7 +149,7 @@ pub(crate) struct AddonStream {
     /// Backend-derived ranking reasons, ignored on ingress; the UI owns the labels.
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     pub recommendation_reasons: Vec<StreamRecommendationReason>,
-    /// Structured episode/title match facts, set during coordinator ranking.
+    /// Pack coverage used by the selector's episode picker.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub match_summary: Option<StreamMatchSummary>,
     #[serde(skip_deserializing)]
@@ -263,16 +262,11 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
-    .filter(|size| *size > 0))
+    Ok(super::json_u64(Some(&value)).filter(|size| *size > 0))
 }
 
 /// `proxyHeaders.request` entries honored per stream; the cap blocks unbounded lists.
-const MAX_PROXY_REQUEST_HEADERS: usize = 8;
+pub(crate) const MAX_PROXY_REQUEST_HEADERS: usize = 8;
 const MAX_PROXY_HEADER_NAME_CHARS: usize = 128;
 const MAX_PROXY_HEADER_VALUE_CHARS: usize = 4 * 1024;
 pub(crate) const MAX_PROXY_HEADERS_BYTES: usize = 8 * 1024;
@@ -286,7 +280,7 @@ fn is_http_token(name: &str) -> bool {
 /// Transport-owned headers an addon hint must not override — they'd collide
 /// with framing (`Range`), misroute (`Host`), or leak proxy credentials.
 /// Content headers (`Authorization`, `Cookie`, custom tokens) pass through.
-fn is_transport_owned_header(name: &str) -> bool {
+pub(crate) fn is_transport_owned_header(name: &str) -> bool {
     // Case-insensitive without allocating: probe headers run per stream.
     [
         "host",

@@ -9,12 +9,20 @@ import {
   Library,
   Search,
 } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { Link, type SetURLSearchParams, useLocation, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import {
   MEDIA_CARD_GRID_CLASS_NAME,
-  MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX,
   MediaCard,
   MediaCardSkeleton,
   mediaCardRailKey,
@@ -41,7 +49,6 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/dialog';
 import { SearchInput } from '@/components/ui/search-input';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { WindowVirtualizedGrid } from '@/components/window-virtualized-grid';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDocumentTitle } from '@/hooks/use-document-title';
@@ -76,6 +83,7 @@ import {
   WATCH_STATUSES,
   type WatchStatus,
 } from '@/lib/api';
+import { handleRovingGroupKeyDown } from '@/lib/dom';
 import { watchProgressItemKey } from '@/lib/history-playback';
 import { notifyAction } from '@/lib/notify';
 import {
@@ -167,6 +175,7 @@ export function Profile() {
   } = useLocalProfile();
 
   // Preserve collection controls across details navigation.
+  const tabsId = useId();
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
   const activeTab = isProfileTabId(tabParam) ? tabParam : 'library';
@@ -255,11 +264,12 @@ export function Profile() {
           onOpenTab={setActiveTab}
         />
 
-        <Tabs value={activeTab} onValueChange={setActiveTab} className='space-y-4'>
+        <div className='w-full space-y-4'>
           <div className='flex justify-center'>
-            <TabsList
+            <div
+              role='tablist'
               aria-label='Profile collections'
-              className='relative isolate grid h-auto w-full max-w-lg grid-cols-3 rounded-lg border border-white/[0.08] bg-white/[0.03] p-1'
+              className='relative isolate grid h-auto w-full max-w-lg grid-cols-3 rounded-lg border border-white/[0.08] bg-white/[0.03] p-1 text-muted-foreground'
             >
               <SegmentPill
                 index={activeTabIndex}
@@ -271,14 +281,21 @@ export function Profile() {
                 const isActive = tab.id === activeTab;
                 const count = tabCounts[tab.id];
                 return (
-                  <TabsTrigger
+                  <button
                     key={tab.id}
+                    type='button'
+                    role='tab'
+                    id={`${tabsId}-trigger-${tab.id}`}
+                    aria-controls={`${tabsId}-panel-${tab.id}`}
+                    aria-selected={isActive}
+                    tabIndex={isActive ? 0 : -1}
                     ref={tab.id === 'library' ? libraryTabRef : undefined}
-                    value={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    onKeyDown={(event) => handleRovingGroupKeyDown(event, 'tab')}
                     onPointerEnter={tab.id === 'lists' ? warmListsManager : undefined}
                     onFocus={tab.id === 'lists' ? warmListsManager : undefined}
                     className={cn(
-                      'nav-switch-item relative z-10 h-10 min-w-0 gap-1.5 rounded-md border-0 bg-transparent px-1.5 py-2 text-[13px] font-medium shadow-none focus-visible:ring-inset focus-visible:ring-offset-0 sm:gap-2 sm:px-4 sm:text-sm',
+                      'nav-switch-item relative z-10 inline-flex h-10 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border-0 bg-transparent px-1.5 py-2 text-[13px] font-medium shadow-none transition-[color,background-color,box-shadow,opacity] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:ring-offset-0 sm:gap-2 sm:px-4 sm:text-sm',
                       isActive
                         ? 'text-white'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100',
@@ -302,53 +319,61 @@ export function Profile() {
                         {count}
                       </span>
                     )}
-                  </TabsTrigger>
+                  </button>
                 );
               })}
-            </TabsList>
+            </div>
           </div>
 
-          <TabsContent value='library'>
-            <ProfileLibraryTab
-              filters={libraryFilters}
-              profileLibraryQuery={profileLibraryQuery}
-              libraryIds={tabLibrary?.allIds}
-              viewMode={viewMode}
-              onViewModeChange={handleViewModeChange}
-              libraryTabRef={libraryTabRef}
-            />
-          </TabsContent>
+          <div
+            key={activeTab}
+            role='tabpanel'
+            id={`${tabsId}-panel-${activeTab}`}
+            aria-labelledby={`${tabsId}-trigger-${activeTab}`}
+            className='mt-2 animate-surface-in motion-reduce:animate-none'
+          >
+            {activeTab === 'library' && (
+              <ProfileLibraryTab
+                filters={libraryFilters}
+                profileLibraryQuery={profileLibraryQuery}
+                libraryIds={tabLibrary?.allIds}
+                viewMode={viewMode}
+                onViewModeChange={handleViewModeChange}
+                libraryTabRef={libraryTabRef}
+              />
+            )}
 
-          <TabsContent value='lists'>
-            <Suspense
-              fallback={
-                <div role='status' aria-busy='true' className='space-y-4'>
-                  <span className='sr-only'>Loading lists…</span>
-                  <div aria-hidden='true' className='flex items-center justify-between gap-3'>
-                    <Skeleton className='h-5 w-36 rounded-md' />
-                    <Skeleton className='h-9 w-28 rounded-lg' />
+            {activeTab === 'lists' && (
+              <Suspense
+                fallback={
+                  <div role='status' aria-busy='true' className='space-y-4'>
+                    <span className='sr-only'>Loading lists…</span>
+                    <div aria-hidden='true' className='flex items-center justify-between gap-3'>
+                      <Skeleton className='h-5 w-36 rounded-md' />
+                      <Skeleton className='h-9 w-28 rounded-lg' />
+                    </div>
+                    <div aria-hidden='true' className='space-y-2.5'>
+                      <Skeleton className='h-[74px] w-full rounded-lg' />
+                      <Skeleton className='h-[74px] w-full rounded-lg' />
+                      <Skeleton className='h-[74px] w-full rounded-lg' />
+                    </div>
                   </div>
-                  <div aria-hidden='true' className='space-y-2.5'>
-                    <Skeleton className='h-[74px] w-full rounded-lg' />
-                    <Skeleton className='h-[74px] w-full rounded-lg' />
-                    <Skeleton className='h-[74px] w-full rounded-lg' />
-                  </div>
-                </div>
-              }
-            >
-              <ListsManager expectedCount={dataStats?.lists_count} />
-            </Suspense>
-          </TabsContent>
+                }
+              >
+                <ListsManager expectedCount={dataStats?.lists_count} />
+              </Suspense>
+            )}
 
-          <TabsContent value='history'>
-            <ProfileHistoryTab
-              historyQuery={historyQuery}
-              expectedCount={historyCount}
-              viewMode={viewMode}
-              onViewModeChange={handleViewModeChange}
-            />
-          </TabsContent>
-        </Tabs>
+            {activeTab === 'history' && (
+              <ProfileHistoryTab
+                historyQuery={historyQuery}
+                expectedCount={historyCount}
+                viewMode={viewMode}
+                onViewModeChange={handleViewModeChange}
+              />
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -398,7 +423,7 @@ function ProfileLibraryTab({
     setLibrarySearch(librarySearchParam);
   }
   const librarySearchTimerRef = useRef<number | undefined>(undefined);
-  const flushLibrarySearch = useCallback(() => {
+  const flushLibrarySearch = useEffectEvent(() => {
     window.clearTimeout(librarySearchTimerRef.current);
     librarySearchTimerRef.current = undefined;
     if (librarySearch === librarySearchParam || window.location.pathname !== location.pathname)
@@ -408,18 +433,14 @@ function ProfileLibraryTab({
     if (librarySearch) next.set('q', librarySearch);
     else next.delete('q');
     setSearchParams(next, { replace: true });
-  }, [librarySearch, librarySearchParam, location.pathname, setSearchParams]);
+  });
   useEffect(() => {
     if (librarySearch === librarySearchParam) return;
     librarySearchTimerRef.current = window.setTimeout(flushLibrarySearch, 250);
     return () => window.clearTimeout(librarySearchTimerRef.current);
-  }, [librarySearch, librarySearchParam, flushLibrarySearch]);
+  }, [librarySearch, librarySearchParam]);
   // Keep an unfinished search when switching tabs unmounts this owner.
-  const flushLibrarySearchRef = useRef(flushLibrarySearch);
-  useLayoutEffect(() => {
-    flushLibrarySearchRef.current = flushLibrarySearch;
-  }, [flushLibrarySearch]);
-  useEffect(() => () => flushLibrarySearchRef.current(), []);
+  useEffect(() => () => flushLibrarySearch(), []);
   const [confirmBulkRemoveOpen, setConfirmBulkRemoveOpen] = useState(false);
   const bulkRemoveFromLibrary = useBulkRemoveFromLibrary();
   const bulkSetWatchStatus = useBulkSetWatchStatus();
@@ -446,7 +467,6 @@ function ProfileLibraryTab({
   const { triggerRef: librarySelectionTriggerRef, ...librarySelection } = useCollectionSelection(
     librarySelectionIds,
     filteredLibraryIds,
-    true,
     isBulkBusy,
     confirmBulkRemoveOpen,
     libraryTabRef,
@@ -461,8 +481,6 @@ function ProfileLibraryTab({
   };
 
   const selectedLibraryIds = [...selectedIds];
-  const allFilteredSelected =
-    filteredLibrary.length > 0 && filteredLibrary.every((item) => selectedIds.has(item.id));
 
   const handleToggleSelect = (item: MediaItem, shiftKey = false) =>
     librarySelection.toggle(item.id, shiftKey);
@@ -593,9 +611,9 @@ function ProfileLibraryTab({
             selectedIds={selectedLibraryIds}
             filteredCount={filteredLibrary.length}
             selectAllDisabled={selectAllDisabled}
-            allFilteredSelected={allFilteredSelected}
-            onSelectAllFiltered={() => librarySelection.selectAll(filteredLibraryIds)}
-            onInvertSelection={() => librarySelection.invert(filteredLibraryIds)}
+            allFilteredSelected={librarySelection.allVisibleSelected}
+            onSelectAllFiltered={librarySelection.selectAll}
+            onInvertSelection={librarySelection.invert}
             onClearSelection={librarySelection.clear}
             onExitSelectionMode={exitSelectionMode}
             onBulkSetStatus={(status) => void handleBulkSetStatus(status)}
@@ -754,7 +772,6 @@ function ProfileHistoryTab({
   const { triggerRef: historySelectionTriggerRef, ...historySelection } = useCollectionSelection(
     historySelectionIds,
     filteredHistoryIds,
-    true,
     bulkRemoveHistory.isPending,
     confirmHistoryRemoveOpen,
     historySearchRef,
@@ -877,14 +894,11 @@ function ProfileHistoryTab({
         <CollectionBulkActionBar
           selectedCount={historySelection.selectedIds.size}
           filteredCount={visibleHistory.length}
-          allFilteredSelected={
-            filteredHistoryIds.length > 0 &&
-            filteredHistoryIds.every((id) => historySelection.selectedIds.has(id))
-          }
+          allFilteredSelected={historySelection.allVisibleSelected}
           selectAllDisabled={selectAllDisabled}
           isBusy={bulkRemoveHistory.isPending}
-          onSelectAll={() => historySelection.selectAll(filteredHistoryIds)}
-          onInvert={() => historySelection.invert(filteredHistoryIds)}
+          onSelectAll={historySelection.selectAll}
+          onInvert={historySelection.invert}
           onClear={historySelection.clear}
           onDone={historySelection.exit}
           onRemove={() => setConfirmHistoryRemoveOpen(true)}
@@ -1042,7 +1056,6 @@ function ProfileHeader({
                   <div className='flex min-w-0 items-center gap-2'>
                     <h1
                       dir='auto'
-                      title={profile.username}
                       className='truncate text-[22px] font-semibold tracking-[-0.03em] text-white'
                     >
                       {profile.username}
@@ -1104,7 +1117,7 @@ function ProfileHeader({
               label='Hours watched'
               isLoading={watchTimeLoading}
               valueClassName='text-white'
-              title='Estimated from saved playback progress, including seeks and episodes marked watched.'
+              description='Estimated from saved playback progress, including seeks and episodes marked watched.'
             />
           </div>
         </div>
@@ -1140,7 +1153,7 @@ function StatChip({
   label,
   active = false,
   valueClassName,
-  title,
+  description,
   onClick,
 }: {
   value: number | string | undefined;
@@ -1148,7 +1161,7 @@ function StatChip({
   label: string;
   active?: boolean;
   valueClassName?: string;
-  title?: string;
+  description?: string;
   onClick?: () => void;
 }) {
   const Root = onClick ? 'button' : 'div';
@@ -1157,7 +1170,7 @@ function StatChip({
       type={onClick ? 'button' : undefined}
       onClick={onClick}
       aria-current={onClick && active ? 'page' : undefined}
-      title={title ?? (onClick ? `Open ${label}` : undefined)}
+      aria-description={description}
       className={cn(
         'group/stat flex min-w-[92px] flex-col items-start gap-1.5 rounded-md px-3.5 py-2 text-left',
         onClick &&
@@ -1288,12 +1301,7 @@ function CollectionTabContent<T>({
       <>
         {retryBanner}
         {viewMode === 'grid' ? (
-          <WindowVirtualizedGrid
-            items={items}
-            getItemKey={getItemKey}
-            renderItem={renderItem}
-            estimateItemHeight={(itemWidth) => itemWidth * 1.5 + MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX}
-          />
+          <WindowVirtualizedGrid items={items} getItemKey={getItemKey} renderItem={renderItem} />
         ) : (
           renderList(items)
         )}

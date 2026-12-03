@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Cloud,
   Copy,
+  ListVideo,
   Maximize,
   Minimize,
   PictureInPicture2,
@@ -29,15 +30,41 @@ import {
   PlayerPlayButton,
   PlayerPreviousButton,
 } from '@/components/player-control-buttons';
-import { PlayerEpisodesToggleButton } from '@/components/player-episodes-panel';
+import { warmPlayerEpisodesPanelChunk } from '@/lib/route-chunks';
 import { PlayerTimeDisplay } from '@/components/player-progress-bar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ContextMenuContent, ContextMenuItem } from '@/components/ui/context-menu';
 import { usePlayerKeymap } from '@/hooks/use-app-ui-preferences';
 import type { PlaybackClock } from '@/lib/player-clock';
-import { ariaKeyShortcuts, formatBindingKey, withShortcutHint } from '@/lib/player-keybindings';
+import { ariaKeyShortcuts } from '@/lib/player-keybindings';
 import { preserveOpenPlayerMenuFocus } from '@/lib/player-dom';
 import { cn, formatSeasonEpisode } from '@/lib/utils';
+
+function PlayerEpisodesToggleButton({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+  const keymap = usePlayerKeymap();
+  return (
+    <button
+      type='button'
+      aria-label={open ? 'Close episodes panel' : 'Open episodes panel'}
+      aria-keyshortcuts={ariaKeyShortcuts(keymap, 'episodes')}
+      aria-expanded={open}
+      aria-controls={open ? 'player-episodes-panel' : undefined}
+      className={CHROME_ICON_BUTTON_CLASS}
+      onPointerEnter={warmPlayerEpisodesPanelChunk}
+      onFocus={warmPlayerEpisodesPanelChunk}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+    >
+      <ListVideo
+        aria-hidden='true'
+        className={CHROME_ICON_CLASS}
+        strokeWidth={CHROME_ICON_STROKE}
+      />
+    </button>
+  );
+}
 
 // Preset ladder shared by the popover and the speed hotkeys — one owner keeps them from drifting.
 export const SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -73,6 +100,7 @@ export function PlayerContextActions({
   ];
   return (
     <ContextMenuContent
+      data-player-interactive
       data-player-popover
       side='top'
       align='center'
@@ -104,7 +132,6 @@ export function PlayerContextActions({
           disabled={disabled}
           onSelect={run}
           aria-label={label}
-          title={label}
           className={cn(
             'size-11 justify-center rounded-xl border border-white/12 p-0 shadow-lg backdrop-blur-md transition-colors motion-reduce:transition-none',
             index === 1
@@ -162,7 +189,6 @@ export function PlayerTopChrome({
         type='button'
         aria-label='Back'
         aria-keyshortcuts='Escape'
-        title='Back (Esc)'
         onClick={() => void onBack().catch(() => undefined)}
         className={CHROME_CORNER_BUTTON_CLASS}
       >
@@ -176,7 +202,7 @@ export function PlayerTopChrome({
         <h1 className='truncate text-center text-[16px] leading-6 font-semibold tracking-[-0.015em] text-white'>
           <button
             type='button'
-            title='View details'
+            aria-label={`View details for ${title}`}
             onClick={(event) => {
               event.stopPropagation();
               onOpenDetails();
@@ -212,11 +238,6 @@ export function PlayerTopChrome({
         className={cn(CHROME_CORNER_BUTTON_CLASS, 'justify-self-end')}
         aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
         aria-keyshortcuts={ariaKeyShortcuts(keymap, 'toggleFullscreen')}
-        title={withShortcutHint(
-          isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
-          keymap,
-          'toggleFullscreen',
-        )}
       >
         {isFullscreen ? (
           <Minimize
@@ -272,8 +293,8 @@ interface PlayerControlsRowProps {
 }
 
 const SEEK_BUTTONS = [
-  { action: 'seekBackward', label: 'Rewind 10 seconds', hint: 'Rewind 10s', delta: -10 },
-  { action: 'seekForward', label: 'Forward 10 seconds', hint: 'Forward 10s', delta: 10 },
+  { action: 'seekBackward', label: 'Rewind 10 seconds', delta: -10 },
+  { action: 'seekForward', label: 'Forward 10 seconds', delta: 10 },
 ] as const;
 
 function SeekTenIcon({ forward }: { forward: boolean }) {
@@ -322,9 +343,6 @@ export function PlayerControlsRow({
 }: PlayerControlsRowProps) {
   const keymap = usePlayerKeymap();
   const speedHeadingId = useId();
-  const speedKeys = [keymap.keys.speedDown[0], keymap.keys.speedUp[0]]
-    .filter((key) => key !== undefined)
-    .map(formatBindingKey);
   return (
     <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-2'>
       <div className='flex min-w-0 max-w-full flex-wrap items-center gap-2'>
@@ -362,7 +380,7 @@ export function PlayerControlsRow({
               }}
             />
           )}
-          {SEEK_BUTTONS.map(({ action, label, hint, delta }) => (
+          {SEEK_BUTTONS.map(({ action, label, delta }) => (
             <button
               key={action}
               type='button'
@@ -372,7 +390,6 @@ export function PlayerControlsRow({
                 void onSeekRelative(delta).catch(() => undefined);
               }}
               className={CHROME_ICON_BUTTON_CLASS}
-              title={withShortcutHint(hint, keymap, action)}
             >
               <SeekTenIcon forward={delta > 0} />
             </button>
@@ -413,11 +430,6 @@ export function PlayerControlsRow({
                   .filter(Boolean)
                   .join(' ') || undefined
               }
-              title={
-                speedKeys.length > 0
-                  ? `Playback speed (${speedKeys.join(' / ')})`
-                  : 'Playback speed'
-              }
               className={cn(CHROME_ICON_BUTTON_CLASS, playbackSpeed !== 1 && 'text-(--accent-nav)')}
               onClick={(event) => {
                 event.stopPropagation();
@@ -434,13 +446,13 @@ export function PlayerControlsRow({
             aria-labelledby={speedHeadingId}
             className={cn(
               CHROME_POPOVER_CLASS,
-              'max-h-(--radix-popover-content-available-height) w-64 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain',
+              'max-h-(--radix-popover-content-available-height) w-56 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain',
             )}
             onClick={(event) => {
               event.stopPropagation();
             }}
           >
-            <h4 id={speedHeadingId} className={CHROME_MENU_HEADING_CLASS}>
+            <h4 id={speedHeadingId} className={cn(CHROME_MENU_HEADING_CLASS, 'mb-1 px-1.5')}>
               Speed
             </h4>
             <div className='grid grid-cols-3 gap-1'>
@@ -456,7 +468,7 @@ export function PlayerControlsRow({
                   }}
                   className={cn(
                     CHROME_MENU_ROW_FOCUS_CLASS,
-                    'flex h-10 items-center justify-center rounded-md text-[13px] font-medium tabular-nums transition-colors',
+                    'flex h-8.5 cursor-pointer items-center justify-center rounded-lg text-[13px] tabular-nums transition-[background-color,color,box-shadow] duration-120 motion-reduce:transition-none',
                     s === playbackSpeed
                       ? cn(CHROME_MENU_ITEM_SELECTED_CLASS, 'font-semibold')
                       : CHROME_MENU_ITEM_IDLE_CLASS,
@@ -476,7 +488,6 @@ export function PlayerControlsRow({
             aria-keyshortcuts={ariaKeyShortcuts(keymap, 'streamSelector')}
             aria-expanded={streamSelectorOpen}
             className={CHROME_ICON_BUTTON_CLASS}
-            title={withShortcutHint('Choose stream / quality', keymap, 'streamSelector')}
             onClick={(e) => {
               e.stopPropagation();
               onOpenStreamSelector();
@@ -494,7 +505,6 @@ export function PlayerControlsRow({
             type='button'
             className={CHROME_ICON_BUTTON_CLASS}
             aria-label='Picture in picture'
-            title='Picture in picture'
             onClick={() => void onTogglePip().catch(() => undefined)}
           >
             <PictureInPicture2 className={CHROME_ICON_CLASS} strokeWidth={CHROME_ICON_STROKE} />

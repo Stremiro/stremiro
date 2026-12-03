@@ -7,10 +7,14 @@ fn track(id: i64, track_type: PlayerTrackType) -> PlayerTrack {
         display_label: format!("Track {id}"),
         lang: None,
         title: None,
+        codec: None,
+        channel_count: None,
         selected: false,
         default_track: false,
         forced: false,
         hearing_impaired: false,
+        commentary: false,
+        original: false,
         external: false,
         external_filename: None,
     }
@@ -75,6 +79,29 @@ fn player_track_serializes_with_frontend_field_names() {
     assert!(minimal.get("lang").is_none());
     assert!(minimal.get("title").is_none());
     assert!(minimal.get("externalFilename").is_none());
+    assert!(minimal.get("codec").is_none());
+    assert!(minimal.get("channelCount").is_none());
+    assert!(minimal.get("commentary").is_none());
+    assert!(minimal.get("original").is_none());
+
+    let enriched = serde_json::to_value(PlayerTrack {
+        codec: normalize_track_codec("eac3"),
+        channel_count: Some(6),
+        commentary: true,
+        original: true,
+        ..track(2, PlayerTrackType::Audio)
+    })
+    .unwrap();
+    assert_eq!(enriched["codec"], "EAC3");
+    assert_eq!(enriched["channelCount"], 6);
+    assert_eq!(enriched["commentary"], true);
+    assert_eq!(enriched["original"], true);
+    assert_eq!(
+        normalize_track_codec("hdmv_pgs_subtitle").as_deref(),
+        Some("PGS")
+    );
+    assert_eq!(normalize_track_codec("subrip").as_deref(), Some("SRT"));
+    assert_eq!(normalize_track_codec("srv3").as_deref(), Some("SRV3"));
 }
 
 #[test]

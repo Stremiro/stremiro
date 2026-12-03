@@ -26,9 +26,9 @@ interface UseSubtitleAdjustmentsArgs {
 const SUBTITLE_DELAY_MAX_ABS = 5;
 
 const SUBTITLE_FIELDS = {
-  delay: { property: 'sub-delay', preference: 'subtitleDelay' },
-  pos: { property: 'sub-pos', preference: 'subtitlePos' },
-  scale: { property: 'sub-scale', preference: 'subtitleScale' },
+  delay: { property: 'sub-delay', preference: 'subtitleDelay', defaultValue: 0 },
+  pos: { property: 'sub-pos', preference: 'subtitlePos', defaultValue: 100 },
+  scale: { property: 'sub-scale', preference: 'subtitleScale', defaultValue: 1.0 },
 } as const;
 
 type SubtitleSetting = keyof SubtitleAdjustmentSettings;
@@ -81,11 +81,6 @@ export function useSubtitleAdjustments({
     [scheduleMpvSet, schedulePrefsPersist],
   );
 
-  const applySubtitleDelay = useCallback(
-    (value: number, persist = true) => applySubtitleSetting('delay', value, persist),
-    [applySubtitleSetting],
-  );
-
   useEffect(() => {
     const previous = preferencesRef.current;
     preferencesRef.current = preferences;
@@ -97,11 +92,10 @@ export function useSubtitleAdjustments({
         value !== settingsRef.current[key] &&
         !pendingRef.current.has(key)
       ) {
-        if (key === 'delay') void applySubtitleDelay(value, false);
-        else void applySubtitleSetting(key, value, false);
+        void applySubtitleSetting(key, value, false);
       }
     }
-  }, [preferences, applySubtitleDelay, applySubtitleSetting]);
+  }, [preferences, applySubtitleSetting]);
 
   useEffect(
     () => () => {
@@ -113,6 +107,9 @@ export function useSubtitleAdjustments({
     [],
   );
 
+  const applySubtitleDelay = (value: number, persist = true) =>
+    applySubtitleSetting('delay', value, persist);
+
   const applySubtitlePos = (value: number) => applySubtitleSetting('pos', value);
 
   const applySubtitleScale = (value: number) => applySubtitleSetting('scale', value);
@@ -121,14 +118,11 @@ export function useSubtitleAdjustments({
     applySubtitleSetting('delay', stepSubtitleDelayValue(settingsRef.current.delay, direction));
 
   const resetSubtitleSettings = () => {
-    if (settingsRef.current.delay !== 0 || pendingRef.current.has('delay')) {
-      void applySubtitleDelay(0);
-    }
-    if (settingsRef.current.pos !== 100 || pendingRef.current.has('pos')) {
-      void applySubtitlePos(100);
-    }
-    if (settingsRef.current.scale !== 1.0 || pendingRef.current.has('scale')) {
-      void applySubtitleScale(1.0);
+    for (const key of Object.keys(SUBTITLE_FIELDS) as SubtitleSetting[]) {
+      const { defaultValue } = SUBTITLE_FIELDS[key];
+      if (settingsRef.current[key] !== defaultValue || pendingRef.current.has(key)) {
+        void applySubtitleSetting(key, defaultValue);
+      }
     }
   };
 

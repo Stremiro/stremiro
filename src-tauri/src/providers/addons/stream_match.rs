@@ -12,10 +12,8 @@ static STREAM_AV1_REGEX: LazyLock<Regex> =
 static STREAM_DUAL_AUDIO_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)dual[.\-\s]?audio").expect("valid stream dual-audio regex"));
 static STREAM_MULTI_AUDIO_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)multi[.\-\s]?audio").expect("valid stream multi-audio regex")
+    Regex::new(r"(?i)multi[.\-\s]?(?:audio|lang)").expect("valid stream multi-audio regex")
 });
-static STREAM_MULTI_LANG_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)multi[.\-\s]?lang").expect("valid stream multi-lang regex"));
 static STREAM_MULTI_SUB_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)multi[.\-\s]?sub").expect("valid stream multi-sub regex"));
 static STREAM_ENGLISH_REGEX: LazyLock<Regex> =
@@ -52,12 +50,24 @@ static STREAM_EAC3_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static STREAM_AAC_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\baac(?:\d+(?:\.\d+)?)?\b").expect("valid stream aac regex"));
-// Strip `[57].1<size>` spans before probing — size text isn't a channel layout.
 static STREAM_SURROUND_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b[57]\.1\b").expect("valid stream surround regex"));
-static STREAM_SURROUND_SIZE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[57]\.1\s*(?:k|m|g|t)i?b\b").expect("valid stream surround size regex")
-});
+
+/// Rejects `[57].1 <size>` spans (e.g. `"5.1 gb"`) — size text isn't a channel layout.
+fn has_surround_channels(haystack: &str) -> bool {
+    STREAM_SURROUND_REGEX.find_iter(haystack).any(|matched| {
+        let rest = haystack[matched.end()..].trim_start().as_bytes();
+        let unit_len = match rest {
+            [b'k' | b'm' | b'g' | b't' | b'K' | b'M' | b'G' | b'T', b'i' | b'I', b'b' | b'B', ..] => {
+                3
+            }
+            [b'k' | b'm' | b'g' | b't' | b'K' | b'M' | b'G' | b'T', b'b' | b'B', ..] => 2,
+            _ => return true,
+        };
+        rest.get(unit_len)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    })
+}
 
 /// Detects season packs/batches/multi-episode collections — intentionally
 /// conservative against single-episode false positives.
@@ -166,25 +176,10 @@ pub(crate) enum StreamEpisodeMatchKind {
     Exact,
 }
 
-/// Title-overlap tier derived from the coordinator's relevance score:
-/// `Close` is a full reference-token overlap, `Partial` a strong one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamTitleMatch {
-    Partial,
-    Close,
-}
-
-/// Structured match facts for the selector UI. The coordinator owns the
-/// tiers; the frontend renders them as badges without parsing reason text.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StreamMatchSummary {
-    #[serde(skip_serializing)]
-    pub episode: Option<StreamEpisodeMatchKind>,
-    #[serde(skip_serializing)]
-    pub title: Option<StreamTitleMatch>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pack_coverage: Option<StreamPackCoverage>,
+    pub pack_coverage: StreamPackCoverage,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -588,7 +583,7 @@ fn is_batch_text(text: &str, has_episode_range: bool) -> bool {
 
 /// Batch check over the per-field memo filled in `lower` — no regex re-run.
 pub(crate) fn stream_contains_batch_texts(texts: &StreamMatchText) -> bool {
-    texts.batch.name || texts.batch.title || texts.batch.filename
+    texts.batch.iter().any(|&is_batch| is_batch)
 }
 
 /// Resolution tier shared by quality score and presentation badge — one classifier.
@@ -727,8 +722,7 @@ pub(crate) fn detect_stream_flags(haystack: &str) -> StreamFlags {
             || haystack.contains("dub + sub")
             || haystack.contains("sub + dub")
             || (haystack.contains("dubbed") && haystack.contains("sub")),
-        multi_audio: STREAM_MULTI_AUDIO_REGEX.is_match(haystack)
-            || STREAM_MULTI_LANG_REGEX.is_match(haystack),
+        multi_audio: STREAM_MULTI_AUDIO_REGEX.is_match(haystack),
         multi_sub: STREAM_MULTI_SUB_REGEX.is_match(haystack),
         english_japanese_pair: STREAM_ENGLISH_REGEX
             .find_iter(haystack)
@@ -781,9 +775,7 @@ pub(crate) fn detect_stream_flags(haystack: &str) -> StreamFlags {
         dts: STREAM_DTS_REGEX.is_match(haystack),
         eac3: STREAM_EAC3_REGEX.is_match(haystack),
         aac: STREAM_AAC_REGEX.is_match(haystack),
-        surround: haystack.contains("dd5.1")
-            || STREAM_SURROUND_REGEX
-                .is_match(&STREAM_SURROUND_SIZE_REGEX.replace_all(haystack, " ")),
+        surround: haystack.contains("dd5.1") || has_surround_channels(haystack),
         hevc: haystack.contains("x265")
             || haystack.contains("hevc")
             || haystack.contains("h265")
@@ -843,29 +835,19 @@ pub(crate) struct StreamMatchText {
     pub(crate) filename: Option<String>,
     /// Joined once so probes never re-allocate the haystack per pass.
     name_title: String,
-    /// Per-field batch memo filled in `lower` — SeasonPack re-asks per coordinate without re-running regexes.
-    batch: BatchTextFlags,
-    episode_range: BatchTextFlags,
+    /// Per-field memos indexed `[filename, title, name]` — SeasonPack re-asks per
+    /// coordinate without re-running regexes.
+    batch: [bool; 3],
     claims: [Option<EpisodeClaimProfile>; 3],
-    /// Per-field claim batteries indexed like `claims` (filename, title, name):
-    /// the season markers stay lazy for movie pools; the episode-range listing
-    /// is built eagerly so `episode_range`/`claims`/pack coverage share it.
-    /// The stripped copy (`text`, whether ranges were blanked) is lazily shared
-    /// across every target probe instead of being rebuilt per coordinate.
+    /// Season markers stay lazy for movie pools; episode-range listings are built
+    /// eagerly so batch/claims/pack coverage share them. Stripped copies store
+    /// `None` when `strip_episode_ranges` left the field untouched (zero allocation).
     season_claims: [OnceLock<Box<SeasonClaims>>; 3],
     episode_ranges: [Box<[EpisodeRangeClaim]>; 3],
-    stripped_ranges: [OnceLock<(Box<str>, bool)>; 3],
+    stripped_ranges: [OnceLock<Option<Box<str>>>; 3],
     pub(crate) pack_coverage: Option<StreamPackCoverage>,
     /// Display-field flags with filename-only technical evidence as a fallback.
     pub(crate) flags: StreamFlags,
-}
-
-/// Batch-text memo for `StreamMatchText`'s three fields — see `is_batch_text`.
-#[derive(Debug, Clone, Copy, Default)]
-struct BatchTextFlags {
-    name: bool,
-    title: bool,
-    filename: bool,
 }
 
 impl StreamMatchText {
@@ -884,29 +866,17 @@ impl StreamMatchText {
             name.as_deref().unwrap_or(""),
             title.as_deref().unwrap_or("")
         );
-        // One `episode_range_claims` pass per field serves the range memo, the
-        // batch flags, the claim profiles and every later target probe.
-        let episode_ranges: [Box<[EpisodeRangeClaim]>; 3] =
-            [filename.as_deref(), title.as_deref(), name.as_deref()].map(|text| match text {
-                Some(text) => episode_range_claims(text).collect(),
-                None => Box::default(),
-            });
-        let episode_range = BatchTextFlags {
-            name: !episode_ranges[2].is_empty(),
-            title: !episode_ranges[1].is_empty(),
-            filename: !episode_ranges[0].is_empty(),
-        };
-        let batch = BatchTextFlags {
-            name: name
-                .as_deref()
-                .is_some_and(|text| is_batch_text(text, episode_range.name)),
-            title: title
-                .as_deref()
-                .is_some_and(|text| is_batch_text(text, episode_range.title)),
-            filename: filename
-                .as_deref()
-                .is_some_and(|text| is_batch_text(text, episode_range.filename)),
-        };
+        let field_texts = [filename.as_deref(), title.as_deref(), name.as_deref()];
+        // One `episode_range_claims` pass per field serves the batch flags,
+        // the claim profiles, and every later target probe.
+        let episode_ranges: [Box<[EpisodeRangeClaim]>; 3] = field_texts.map(|text| match text {
+            Some(text) => episode_range_claims(text).collect(),
+            None => Box::default(),
+        });
+        let batch = std::array::from_fn(|index| {
+            field_texts[index]
+                .is_some_and(|text| is_batch_text(text, !episode_ranges[index].is_empty()))
+        });
         let mut flags = detect_stream_flags(&name_title);
         let fallback_groups = StreamFlags::RESOLUTION
             | StreamFlags::RELEASE
@@ -922,19 +892,15 @@ impl StreamMatchText {
                 filename.strip_suffix(".ts").unwrap_or(filename),
             ));
         }
-        let claims = [
-            (filename.as_deref(), &episode_ranges[0]),
-            (title.as_deref(), &episode_ranges[1]),
-            (name.as_deref(), &episode_ranges[2]),
-        ]
-        .map(|(text, ranges)| text.and_then(|text| episode_claim_profile(text, ranges)));
+        let claims = std::array::from_fn(|index| {
+            field_texts[index].and_then(|text| episode_claim_profile(text, &episode_ranges[index]))
+        });
         let mut texts = Self {
             name,
             title,
             filename,
             name_title,
             batch,
-            episode_range,
             claims,
             season_claims: Default::default(),
             episode_ranges,
@@ -948,8 +914,15 @@ impl StreamMatchText {
         texts
     }
 
-    /// Field-indexed like `claims` (filename, title, name): the season battery
-    /// runs once per field, ever; absent fields stay unclaimed.
+    fn field_texts(&self) -> [Option<&str>; 3] {
+        [
+            self.filename.as_deref(),
+            self.title.as_deref(),
+            self.name.as_deref(),
+        ]
+    }
+
+    /// Field-indexed `[filename, title, name]`: the season battery runs once per field, ever.
     fn field_season_claims(&self, index: usize, text: &str) -> &SeasonClaims {
         self.season_claims[index].get_or_init(|| Box::new(SeasonClaims::of(text)))
     }
@@ -960,67 +933,50 @@ impl StreamMatchText {
     }
 
     /// (ranges-blanked text, whether anything was stripped) — one `strip_episode_ranges`
-    /// pass per field, ever; `false` means the text survived untouched (borrowed).
-    fn field_stripped_ranges(&self, index: usize, text: &str) -> (&str, bool) {
-        let (stripped, changed) = self.stripped_ranges[index].get_or_init(|| {
-            let stripped = strip_episode_ranges(text);
-            let changed = matches!(stripped, Cow::Owned(_));
-            (stripped.into(), changed)
-        });
-        (stripped, *changed)
+    /// pass per field, ever; `None` in the cell means the text survived untouched (borrowed).
+    fn field_stripped_ranges<'a>(&'a self, index: usize, text: &'a str) -> (&'a str, bool) {
+        match self.stripped_ranges[index].get_or_init(|| match strip_episode_ranges(text) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(stripped) => Some(stripped.into_boxed_str()),
+        }) {
+            Some(stripped) => (stripped, true),
+            None => (text, false),
+        }
     }
 
     fn build_pack_coverage(&self) -> Option<StreamPackCoverage> {
-        // Enumerate index = claim-battery slot: fields are filename, title, name.
-        let fields = [
-            (
-                self.filename.as_deref(),
-                self.batch.filename,
-                self.episode_range.filename,
-            ),
-            (
-                self.title.as_deref(),
-                self.batch.title,
-                self.episode_range.title,
-            ),
-            (
-                self.name.as_deref(),
-                self.batch.name,
-                self.episode_range.name,
-            ),
-        ];
+        let field_texts = self.field_texts();
         // A pack's per-episode filename must not narrow its season-wide title.
-        let (index, text, has_range) = fields
-            .iter()
-            .copied()
+        let (index, text, has_range) = field_texts
+            .into_iter()
             .enumerate()
-            .find(|(index, (text, batch, range))| {
-                *batch
-                    && text.is_some_and(|text| {
-                        *range || !self.field_season_claims(*index, text).ranges.is_empty()
-                    })
+            .find_map(|(index, text)| {
+                let text = text.filter(|_| self.batch[index])?;
+                let has_range = !self.episode_ranges[index].is_empty();
+                (has_range || !self.field_season_claims(index, text).ranges.is_empty())
+                    .then_some((index, text, has_range))
             })
             .or_else(|| {
-                fields
-                    .iter()
-                    .copied()
+                field_texts
+                    .into_iter()
                     .enumerate()
-                    .find(|(index, (text, _, _))| {
-                        text.is_some_and(|text| {
-                            !self.field_season_claims(*index, text).ranges.is_empty()
-                        })
+                    .find_map(|(index, text)| {
+                        let text = text?;
+                        (!self.field_season_claims(index, text).ranges.is_empty()).then_some((
+                            index,
+                            text,
+                            !self.episode_ranges[index].is_empty(),
+                        ))
                     })
-            })
-            .map(|(index, (text, _, range))| (index, text, range))?;
-        let text = text?;
+            })?;
         let (season_index, season_text) =
             if !self.field_season_claims(index, text).ranges.is_empty() {
                 (index, text)
             } else {
-                fields
-                    .iter()
+                field_texts
+                    .into_iter()
                     .enumerate()
-                    .filter_map(|(index, (text, _, _))| text.map(|text| (index, text)))
+                    .filter_map(|(index, text)| Some((index, text?)))
                     .find(|(index, text)| !self.field_season_claims(*index, text).ranges.is_empty())
                     .unwrap_or((index, text))
             };
@@ -1094,38 +1050,20 @@ impl StreamMatchText {
         &self.name_title
     }
 
-    /// (field text, season context, batch-without-range memo) per field — the season
-    /// battery memoizes per field, so repeated targets probe claim slices, not regexes.
-    /// Absent fields stay `None`.
-    pub(super) fn fields_with_season_context(
+    /// (field text, season context, batch-without-range memo) indexed `[filename, title, name]`.
+    fn fields_with_season_context(
         &self,
         season: u32,
         final_season: bool,
-    ) -> [Option<(&String, Option<bool>, bool)>; 3] {
-        [
-            (
-                self.name.as_ref(),
-                self.batch.name && !self.episode_range.name,
-                2,
-            ),
-            (
-                self.title.as_ref(),
-                self.batch.title && !self.episode_range.title,
-                1,
-            ),
-            (
-                self.filename.as_ref(),
-                self.batch.filename && !self.episode_range.filename,
-                0,
-            ),
-        ]
-        .map(|(text, is_batch, index)| {
-            let text = text?;
+    ) -> [Option<(&str, Option<bool>, bool)>; 3] {
+        let field_texts = self.field_texts();
+        std::array::from_fn(|index| {
+            let text = field_texts[index]?;
             Some((
                 text,
                 self.field_season_claims(index, text)
                     .matches(season, final_season),
-                is_batch,
+                self.batch[index] && self.episode_ranges[index].is_empty(),
             ))
         })
     }
@@ -1161,12 +1099,7 @@ pub(crate) fn stream_episode_match_texts(
     // Keep scanning matching fields until one carries a verified season claim.
     let mut matched_exact = false;
     let mut episode_token = String::new();
-    let has_ranges = [
-        texts.episode_range.name,
-        texts.episode_range.title,
-        texts.episode_range.filename,
-    ];
-    for (index, (field, has_range)) in fields.iter().zip(has_ranges).enumerate() {
+    for (index, field) in fields.iter().enumerate() {
         let Some((text, season_context, _)) = field else {
             continue;
         };
@@ -1180,11 +1113,10 @@ pub(crate) fn stream_episode_match_texts(
         ) {
             continue;
         }
-        // `fields` is (name, title, filename) — claim batteries index the reverse.
-        let (standalone, changed) = if has_range {
-            texts.field_stripped_ranges(2 - index, text)
+        let (standalone, changed) = if !texts.field_episode_ranges(index).is_empty() {
+            texts.field_stripped_ranges(index, text)
         } else {
-            (text.as_str(), false)
+            (*text, false)
         };
         if !changed
             || episode_matches_lowered_with_scratch(
@@ -1213,17 +1145,12 @@ pub(crate) fn stream_episode_match_texts(
 
     let mut matched_range = false;
     let mut range_claim_verified = false;
-    for (index, (field, has_range)) in fields.iter().zip(has_ranges).enumerate() {
-        let Some((_, season_context, _)) = field.filter(|_| has_range) else {
+    for (index, field) in fields.iter().enumerate() {
+        let ranges = texts.field_episode_ranges(index);
+        let Some((_, season_context, _)) = field.filter(|_| !ranges.is_empty()) else {
             continue;
         };
-        // `fields` is (name, title, filename) — claim batteries index the reverse.
-        if episode_range_claims_cover(
-            texts.field_episode_ranges(2 - index),
-            season,
-            episode,
-            season_context,
-        ) {
+        if episode_range_claims_cover(ranges, season, episode, season_context) {
             matched_range = true;
             range_claim_verified |= matches!(season_context, Some(true));
         }
@@ -1271,7 +1198,6 @@ pub(crate) fn stream_episode_match_texts(
 struct EpisodeClaimProfile {
     has_season: bool,
     has_episode: bool,
-    has_range: bool,
 }
 
 fn episode_claim_profile(
@@ -1312,15 +1238,14 @@ fn episode_claim_profile(
     Some(EpisodeClaimProfile {
         has_season,
         has_episode,
-        has_range,
     })
 }
 
 fn numeric_episode_claim_matches(
+    texts: &StreamMatchText,
+    index: usize,
     profile: &EpisodeClaimProfile,
     text: &str,
-    stripped: &str,
-    episode_ranges: &[EpisodeRangeClaim],
     season: u32,
     episode: u32,
     season_context: Option<bool>,
@@ -1328,10 +1253,16 @@ fn numeric_episode_claim_matches(
     if profile.has_season && season_context == Some(false) {
         return false;
     }
-    if profile.has_range {
+    let episode_ranges = texts.field_episode_ranges(index);
+    if !episode_ranges.is_empty() {
         // A standalone token beside a range still claims its episode.
         return episode_range_claims_cover(episode_ranges, season, episode, season_context)
-            || episode_matches_lowered(stripped, season, episode, season_context);
+            || episode_matches_lowered(
+                texts.field_stripped_ranges(index, text).0,
+                season,
+                episode,
+                season_context,
+            );
     }
     if profile.has_episode {
         episode_matches_lowered(text, season, episode, season_context)
@@ -1351,14 +1282,11 @@ pub(crate) fn stream_conflicts_with_episode_targets(
         && targets.iter().all(|&(season, episode)| {
             let mut season_claimed = false;
             let mut numeric_season_claimed = false;
-            for (index, (text, profile)) in [
-                texts.filename.as_deref(),
-                texts.title.as_deref(),
-                texts.name.as_deref(),
-            ]
-            .into_iter()
-            .zip(&texts.claims)
-            .enumerate()
+            for (index, (text, profile)) in texts
+                .field_texts()
+                .into_iter()
+                .zip(&texts.claims)
+                .enumerate()
             {
                 let (Some(text), Some(profile)) = (text, profile) else {
                     continue;
@@ -1371,10 +1299,10 @@ pub(crate) fn stream_conflicts_with_episode_targets(
                     return !numeric_season_claimed
                         && !targets.iter().any(|&(source_season, source_episode)| {
                             numeric_episode_claim_matches(
+                                texts,
+                                index,
                                 profile,
                                 text,
-                                texts.field_stripped_ranges(index, text).0,
-                                texts.field_episode_ranges(index),
                                 source_season,
                                 source_episode,
                                 season_claims.matches(
@@ -1385,10 +1313,10 @@ pub(crate) fn stream_conflicts_with_episode_targets(
                         });
                 }
                 if !numeric_episode_claim_matches(
+                    texts,
+                    index,
                     profile,
                     text,
-                    texts.field_stripped_ranges(index, text).0,
-                    texts.field_episode_ranges(index),
                     season,
                     episode,
                     season_context,

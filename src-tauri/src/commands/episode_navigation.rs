@@ -45,22 +45,23 @@ pub(crate) fn coordinate_neighbours<T: Copy>(
     current: (u32, u32),
     coordinates: impl Fn(T) -> (u32, u32),
 ) -> (Option<T>, Option<T>) {
-    let mut previous = None;
-    let mut next = None;
+    let mut previous: Option<((u32, u32), T)> = None;
+    let mut next: Option<((u32, u32), T)> = None;
     for candidate in episodes {
         let coordinate = coordinates(candidate);
         if (coordinate.0 == 0) != (current.0 == 0) {
             continue;
         }
-        if coordinate < current
-            && previous.is_none_or(|previous| coordinate >= coordinates(previous))
-        {
-            previous = Some(candidate);
-        } else if coordinate > current && next.is_none_or(|next| coordinate < coordinates(next)) {
-            next = Some(candidate);
+        if coordinate < current && previous.is_none_or(|(best, _)| coordinate >= best) {
+            previous = Some((coordinate, candidate));
+        } else if coordinate > current && next.is_none_or(|(best, _)| coordinate < best) {
+            next = Some((coordinate, candidate));
         }
     }
-    (previous, next)
+    (
+        previous.map(|(_, candidate)| candidate),
+        next.map(|(_, candidate)| candidate),
+    )
 }
 
 /// Undated and unparseable release dates count as aired.

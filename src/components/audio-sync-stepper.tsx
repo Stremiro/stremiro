@@ -13,25 +13,16 @@ function nudgeAudioDelay(audioDelay: number, delta: number) {
 interface StepButtonProps {
   className: string;
   label: string;
-  title?: string;
   disabled: boolean;
   onStep: () => void;
   children: ReactNode;
 }
 
-export function StepButton({
-  className,
-  label,
-  title,
-  disabled,
-  onStep,
-  children,
-}: StepButtonProps) {
+export function StepButton({ className, label, disabled, onStep, children }: StepButtonProps) {
   return (
     <button
       type='button'
       aria-label={label}
-      title={title}
       aria-disabled={disabled || undefined}
       onClick={() => {
         if (!disabled) onStep();
@@ -51,7 +42,6 @@ interface AudioSyncStepperProps {
   resetClassName: string;
   outputClassName: string;
   resetContent: ReactNode;
-  resetTitle?: string;
   live?: boolean;
 }
 
@@ -63,7 +53,6 @@ export function AudioSyncStepper({
   resetClassName,
   outputClassName,
   resetContent,
-  resetTitle,
   live,
 }: AudioSyncStepperProps) {
   return (
@@ -91,7 +80,6 @@ export function AudioSyncStepper({
       <StepButton
         className={resetClassName}
         label='Reset audio sync'
-        title={resetTitle}
         disabled={isHydrating || audioDelay === 0}
         onStep={() => updatePreferences({ audioDelay: 0 })}
       >

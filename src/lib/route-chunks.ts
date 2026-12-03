@@ -40,3 +40,20 @@ export function warmDetailsChunk() {
 export function warmPlayerChunk() {
   warmChunk(routeChunks.player);
 }
+
+export const panelChunks = {
+  streamSelector: () =>
+    import('@/components/stream-selector').then((module) => ({ default: module.StreamSelector })),
+  playerEpisodesPanel: () =>
+    import('@/components/player-episodes-panel').then((module) => ({
+      default: module.PlayerEpisodesPanel,
+    })),
+};
+
+export function warmStreamSelectorChunk() {
+  warmChunk(panelChunks.streamSelector);
+}
+
+export function warmPlayerEpisodesPanelChunk() {
+  warmChunk(panelChunks.playerEpisodesPanel);
+}

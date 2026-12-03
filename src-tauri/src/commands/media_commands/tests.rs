@@ -338,7 +338,6 @@ fn intrinsic_normalization_is_idempotent_and_requested_identity_stays_outside_sh
         release_date: Some("2024-02-30".into()),
         description: Some(format!("{} tail", "d".repeat(4095))),
         rating: Some(format!("{} tail", "r".repeat(63))),
-        cast: Some(vec![format!("{} tail", "c".repeat(127))]),
         genres: Some(vec![format!("{} tail", "g".repeat(63))]),
         episodes: Some(vec![Episode {
             id: format!("{} tail", "i".repeat(255)),

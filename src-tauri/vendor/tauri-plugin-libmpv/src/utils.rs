@@ -2,7 +2,7 @@ use log::error;
 
 pub fn get_wid(raw_window_handle: raw_window_handle::RawWindowHandle) -> crate::Result<i64> {
     match raw_window_handle {
-        raw_window_handle::RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as i64),
+        raw_window_handle::RawWindowHandle::Win32(handle) => Ok(i64::from(handle.hwnd.get() as u32)),
         raw_window_handle::RawWindowHandle::Xlib(handle) => Ok(handle.window as i64),
         raw_window_handle::RawWindowHandle::Xcb(handle) => Ok(handle.window.get() as i64),
         raw_window_handle::RawWindowHandle::AppKit(handle) => Ok(handle.ns_view.as_ptr() as i64),

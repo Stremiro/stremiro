@@ -107,10 +107,7 @@ function UpdateError({
           <p className='text-[13px] font-medium leading-5 tracking-[-0.005em] text-white/95'>
             {isChecking ? 'Checking for updates' : 'Update failed'}
           </p>
-          <p
-            title={message}
-            className='mt-1 line-clamp-3 break-words text-[12px] leading-4 text-white/50'
-          >
+          <p className='mt-1 line-clamp-3 break-words text-[12px] leading-4 text-white/50'>
             {message}
           </p>
           <button
@@ -218,7 +215,7 @@ export function AppUpdateCard({ onViewNotes }: { onViewNotes: () => void }) {
       {/* A re-armed failed install keeps the update available — surface that the last attempt didn't land. */}
       {updateState.errorMessage ? (
         <p
-          title={updateState.errorMessage}
+          aria-description={updateState.errorMessage}
           className='mt-2.5 flex items-center gap-1.5 text-[12px] font-medium leading-4 text-amber-400/90'
         >
           <CircleAlert className='h-3 w-3 shrink-0' />

@@ -1,4 +1,4 @@
-import { useCallback, type RefObject, useEffect, useRef } from 'react';
+import { useCallback, type RefObject, useEffect, useEffectEvent, useRef } from 'react';
 import { api } from '@/lib/api';
 import { MIN_RESUME_POSITION_SECS } from '@/lib/history-playback';
 import { type PlayerSeekTarget, seekAbsoluteSeconds, setMpvProperty } from '@/lib/player-mpv';
@@ -131,6 +131,8 @@ export function usePlayerResumeController({
     return owned;
   };
 
+  const notifyResumeMessage = useEffectEvent(onResumeMessage);
+
   const finalizeResume = useCallback(
     async (resumeTime: number, didSeek: boolean) => {
       resumeAppliedRef.current = true;
@@ -143,12 +145,12 @@ export function usePlayerResumeController({
       // Announce any applied resume — a plain Play silently jumping to a saved position needs the explanation.
       if (didSeek && resumeTime > 60 && !resumeOsdShownRef.current) {
         resumeOsdShownRef.current = true;
-        onResumeMessage(`Resuming from ${formatTime(resumeTime)}`);
+        notifyResumeMessage(`Resuming from ${formatTime(resumeTime)}`);
       }
 
       await releaseResumePause();
     },
-    [clearResumeRetryTimer, onResumeMessage, releaseResumePause],
+    [clearResumeRetryTimer, releaseResumePause],
   );
 
   const cancelAutomaticResume = () => {
@@ -231,22 +233,20 @@ export function usePlayerResumeController({
     const seekEpoch = resumeSessionEpochRef.current;
     resumeSeekTargetRef.current = { seconds: resumeTime, startedAt: performance.now() };
 
-    await (async () => {
-      try {
-        await seekAbsoluteSeconds(resumeTime);
-        if (resumeSessionEpochRef.current === seekEpoch) {
-          resumeSeekSettleUntilRef.current = performance.now() + RESUME_SEEK_SETTLE_TIMEOUT_MS;
-        }
-      } catch {
-        // MPV may reject early seeks before metadata is ready.
-        if (import.meta.env.DEV) console.warn('[player] resume seek deferred');
+    try {
+      await seekAbsoluteSeconds(resumeTime);
+      if (resumeSessionEpochRef.current === seekEpoch) {
+        resumeSeekSettleUntilRef.current = performance.now() + RESUME_SEEK_SETTLE_TIMEOUT_MS;
       }
-    })().finally(() => {
+    } catch {
+      // MPV may reject early seeks before metadata is ready.
+      if (import.meta.env.DEV) console.warn('[player] resume seek deferred');
+    } finally {
       // Only the issuing session may release the flag — a stale completion must not clear a newer seek.
       if (resumeSessionEpochRef.current === seekEpoch) {
         resumeSeekInFlightRef.current = false;
       }
-    });
+    }
 
     // Cancellation or a session change invalidates the seek continuation.
     if (

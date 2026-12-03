@@ -194,6 +194,7 @@ export function HoverTrailerPreview({
           style={{ animationDuration: `${REVEAL_SETTLE_MS}ms` }}
         />
       )}
+      {/* eslint-disable-next-line jsx-a11y/iframe-has-title -- the noninteractive preview is hidden from assistive technology. */}
       <iframe
         ref={iframeRef}
         src={buildYouTubeEmbedUrl(videoId, {
@@ -212,7 +213,6 @@ export function HoverTrailerPreview({
         sandbox='allow-scripts allow-same-origin allow-presentation allow-popups'
         allow='accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture'
         referrerPolicy='strict-origin-when-cross-origin'
-        title='Trailer preview'
         tabIndex={-1}
         aria-hidden
       />

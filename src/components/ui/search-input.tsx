@@ -69,6 +69,7 @@ export function SearchInput({
       )}
       <Input
         ref={inputRef}
+        data-search-field=''
         value={value}
         autoComplete='off'
         autoCorrect='off'
@@ -100,7 +101,6 @@ export function SearchInput({
             inputRef.current?.focus({ preventScroll: true });
           }}
           aria-label={clearLabel}
-          title={clearLabel}
           className='absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 animate-surface-in transition-colors duration-150 hover:bg-white/[0.06] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 motion-reduce:animate-none motion-reduce:transition-none'
         >
           <X className='w-3.5 h-3.5' />

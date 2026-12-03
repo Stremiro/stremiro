@@ -12,10 +12,9 @@ import {
   Star,
   Trophy,
 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavigationType, useLocation, useNavigationType, useParams } from 'react-router';
 import { EpisodeCard, type EpisodeEmphasis } from '@/components/details-episode-card';
-import { DetailsCredits } from '@/components/details-credits';
 import {
   creditsMediaType,
   DETAILS_RAIL_BUTTON_CLASS,
@@ -28,10 +27,10 @@ import { DetailsTrailer } from '@/components/details-trailer-dialog';
 import { GenreIcon } from '@/components/genre-icon';
 import { CreateListDialog } from '@/components/list/list-editor-dialog';
 import { SaveToCollectionPanel } from '@/components/list/save-to-collection';
-import { RemoteImage } from '@/components/remote-image';
+import { RemoteImage, useSettledImageLayers } from '@/components/remote-image';
 import { RetryBanner } from '@/components/retry-banner';
 import { ScrollToTop } from '@/components/scroll-to-top';
-import { StreamSelector } from '@/components/stream-selector';
+import { panelChunks, warmPlayerChunk, warmStreamSelectorChunk } from '@/lib/route-chunks';
 import { Button, CopyButton, SaveIndicator } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { SearchInput } from '@/components/ui/search-input';
@@ -53,10 +52,9 @@ import {
 import { useDetailsStreamSelector } from '@/hooks/use-details-stream-selector';
 import { useDetailsWatchStatus } from '@/hooks/use-details-watch-status';
 import {
-  useMarkSeasonWatched,
   useMediaCollectionActions,
   useTitleWatchProgress,
-  useToggleEpisodeWatched,
+  useSetEpisodesWatched,
 } from '@/hooks/use-media-library';
 import { useMediaPrimaryPlayback } from '@/hooks/use-media-primary-playback';
 import {
@@ -72,7 +70,6 @@ import {
 import { buildEpisodeShareLink, buildTitleShareLink } from '@/lib/app-links';
 import { getDetailsEpisodeState } from '@/lib/details-episode-state';
 import { PLAYER_RESTART_START_TIME } from '@/lib/player-navigation';
-import { warmPlayerChunk } from '@/lib/route-chunks';
 import { episodeMatchesCoordinates, isEpisodeSpoiler } from '@/lib/episode-stream-target';
 import { claimDetailsHero } from '@/lib/navigation';
 import { copyText } from '@/lib/notify';
@@ -113,7 +110,7 @@ const EPISODE_SKELETON_TILES = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((index) => (
 ));
 
 const ICON_ACTION_CLASS =
-  'group/action flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-white/75 transition-[background-color,color,transform] duration-150 ease-out hover:bg-white/[0.09] hover:text-white not-aria-disabled:active:scale-95 not-aria-disabled:active:bg-white/[0.14] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/50 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100';
+  'group/action action-accent-hover flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-white/80 transition-[color,transform] duration-150 ease-out hover:text-white not-aria-disabled:active:scale-95 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/50 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100';
 
 const DETAILS_COLUMN_CLASS = `mx-auto w-full max-w-[1440px] ${SIDEBAR_PAGE_COLUMN_INSETS}`;
 const DETAILS_HERO_CLASS =
@@ -132,6 +129,8 @@ function locationCoordinate(state: unknown, key: 'season' | 'episode'): number |
 }
 
 const getEpisodeListId = createObjectIdentity();
+
+const LazyStreamSelector = lazy(panelChunks.streamSelector);
 
 export function Details() {
   const { type, id } = useParams<{ type: string; id: string }>();
@@ -252,7 +251,6 @@ function DetailsContent() {
   } = useDetailsWatchStatus(item, baseRouteId);
   const collectionActions = useMediaCollectionActions({ item, isInLibrary });
   const { toggleLibrary, addItemToNewList } = collectionActions;
-  const savePendingLabel = watchStateError ? 'Saved state unavailable' : 'Loading saved state';
   const [saveOpen, setSaveOpen] = useState(false);
   const [createListOpen, setCreateListOpen] = useState(false);
   const saveTriggerRef = useRef<HTMLButtonElement>(null);
@@ -265,6 +263,8 @@ function DetailsContent() {
   const heroBackdropSrc = item?.backdrop || item?.poster;
   const previewBackdropSrc = previewItem?.backdrop || previewItem?.poster;
   const heroBackdropLayers = [...new Set([previewBackdropSrc, heroBackdropSrc].filter(isHttpUrl))];
+  const { visibleLayers: visibleHeroBackdrops, onTopLayerReady: onTopHeroBackdropReady } =
+    useSettledImageLayers(heroBackdropLayers);
   const [posterSrc, onPosterError] = useFailedSrc(item?.poster);
   // A painted logo stays put; an unpainted or failed one follows refetched metadata.
   const [loadedLogo, setLoadedLogo] = useState<string | null>(null);
@@ -282,7 +282,8 @@ function DetailsContent() {
     ...api.titleCreditsQueryOptions(creditsType, baseRouteId, item?.imdbId),
     enabled: canEnrich && creditsNearViewport,
   });
-  const localToday = toLocalDate(useLocalDay()).toString();
+  const localDay = useLocalDay();
+  const localToday = toLocalDate(localDay).toString();
   const descriptionRef = useRef<HTMLParagraphElement | null>(null);
 
   const {
@@ -393,22 +394,17 @@ function DetailsContent() {
     return () => window.removeEventListener('resize', measure);
   }, [item?.description, descriptionExpanded, posterSrc]);
 
-  const markSeasonWatched = useMarkSeasonWatched({ item });
   const {
-    mutate: mutateEpisodeWatched,
-    isPending: episodeWatchedPending,
-    variables: episodeWatchedVariables,
-  } = useToggleEpisodeWatched({ item });
+    mutate: setEpisodesWatched,
+    isPending: episodesWatchedPending,
+    variables: episodesWatchedVariables,
+  } = useSetEpisodesWatched(item);
   const watchActionsBusy =
-    toggleLibrary.isPending ||
-    watchStatusMutation.isPending ||
-    episodeWatchedPending ||
-    markSeasonWatched.isPending;
-  const pendingWatchedMutation = episodeWatchedPending
-    ? episodeWatchedVariables
-    : markSeasonWatched.isPending
-      ? markSeasonWatched.variables
-      : undefined;
+    toggleLibrary.isPending || watchStatusMutation.isPending || episodesWatchedPending;
+  const pendingWatchedMutation = episodesWatchedPending ? episodesWatchedVariables : undefined;
+  const pendingSeasonAction = pendingWatchedMutation?.seasonAction
+    ? pendingWatchedMutation
+    : undefined;
   // The resumable episode leads; otherwise Rust's aired successor of the furthest watched one.
   const nextUpEpisode = seriesCanResume ? resumeEpisodeCoords : upNextEpisode;
   const {
@@ -450,9 +446,8 @@ function DetailsContent() {
 
   // Once every aired episode is watched the season action reverses; a pending
   // mutation keeps its own direction so the label can't flip mid-write.
-  const seasonActionMarksWatched = markSeasonWatched.isPending
-    ? markSeasonWatched.variables.watched
-    : !airStatesReady || seasonWatchTargets.length > 0;
+  const seasonActionMarksWatched =
+    pendingSeasonAction?.watched ?? (!airStatesReady || seasonWatchTargets.length > 0);
   const seasonActionTargets = seasonActionMarksWatched ? seasonWatchTargets : seasonUnwatchTargets;
 
   const episodeScrollerRef = useRef<HTMLDivElement>(null);
@@ -573,15 +568,16 @@ function DetailsContent() {
     openEpisodeStreamSelector(ep, epProgress?.resume_start_time);
   };
 
-  const handlePlayEpisodeFromStart = (ep: Episode) =>
+  const handlePlayEpisodeFromStart = (ep: Episode) => {
+    warmStreamSelectorChunk();
     openEpisodeStreamSelector(ep, PLAYER_RESTART_START_TIME);
+  };
 
   // Read through a ref so the handler stays stable for `EpisodeCard`.
   const seasonWatchTargetsRef = useRef(seasonWatchTargets);
   useLayoutEffect(() => {
     seasonWatchTargetsRef.current = seasonWatchTargets;
   });
-  const { mutate: mutateSeasonWatched } = markSeasonWatched;
   const handleMarkWatchedThrough = (ep: Episode) => {
     if (watchActionsBusy) return;
     const episodes = seasonWatchTargetsRef.current.filter(
@@ -589,9 +585,10 @@ function DetailsContent() {
     );
     if (!episodes.length) return;
     retainEpisodePosition();
-    mutateSeasonWatched({
+    setEpisodesWatched({
       episodes,
       watched: true,
+      seasonAction: true,
       label: `Marked watched through E${ep.episode}`,
     });
   };
@@ -602,7 +599,7 @@ function DetailsContent() {
     if (!item || !hasWatchProgress || watchActionsBusy) return;
     const epProgress = episodeProgress?.[episodeProgressKey(baseRouteId, ep.season, ep.episode)];
     retainEpisodePosition();
-    mutateEpisodeWatched({
+    setEpisodesWatched({
       episodes: [ep],
       watched: !epProgress?.is_watched,
     });
@@ -668,6 +665,11 @@ function DetailsContent() {
     hasNoSeriesResume && !!titleProgress?.upNextSource && upNextQuery.isError && !upNextEpisode;
   const primaryActionSelectsEpisode =
     hasNoSeriesResume && !upNextTarget && !upNextPending && !historyPending;
+  const warmPrimaryAction = () => {
+    if (primaryActionPending || historyUnavailable || primaryActionSelectsEpisode) return;
+    if (primaryPlayback.canReturnToActivePlayer || primaryPlaybackHistoryEntry) warmPlayerChunk();
+    else warmStreamSelectorChunk();
+  };
 
   const handleRetryDetails = async () => {
     if (!baseRouteId || isFetching) return;
@@ -816,17 +818,22 @@ function DetailsContent() {
           <div className='absolute inset-0 bg-linear-to-t from-background via-background/75 to-background/20 z-10' />
           <div className='absolute inset-0 bg-linear-to-r from-background/90 via-background/55 to-background/10 z-10' />
           <div className='details-hero-vignette absolute inset-0 z-10' />
-          {heroBackdropLayers.map((src, index) => (
+          {visibleHeroBackdrops.map((src, index) => (
             <RemoteImage
               key={src}
               src={src}
-              fallbackSrc={index === 0 ? item.poster : undefined}
+              fallbackSrc={src === heroBackdropLayers[0] ? item.poster : undefined}
               alt=''
               className='details-hero-drift absolute inset-0 h-full w-full object-cover'
-              fadeIn={index > 0 || !previewBackdropSrc}
+              fadeIn={src !== previewBackdropSrc}
               loading='eager'
               fetchPriority='high'
               style={{ objectPosition: 'center 20%' }}
+              onFadeReady={
+                visibleHeroBackdrops.length > 1 && index === visibleHeroBackdrops.length - 1
+                  ? onTopHeroBackdropReady
+                  : undefined
+              }
             />
           ))}
         </div>
@@ -959,7 +966,6 @@ function DetailsContent() {
                       <Link
                         key={genre}
                         to={searchGenrePath(baseRouteType, genre)}
-                        title={`Browse ${genre}`}
                         className={GENRE_LINK_CLASS}
                       >
                         <GenreIcon genre={genre} />
@@ -975,7 +981,7 @@ function DetailsContent() {
                   id='details-description'
                   ref={descriptionRef}
                   className={cn(
-                    'max-w-[68ch] text-pretty break-words text-[15px] font-normal leading-7 text-zinc-300',
+                    'details-description-sheen max-w-[68ch] text-pretty break-words text-[15px] font-normal leading-7',
                     !descriptionExpanded && 'line-clamp-3',
                   )}
                 >
@@ -992,11 +998,6 @@ function DetailsContent() {
                     {descriptionExpanded ? 'Show less' : 'Read more'}
                   </button>
                 )}
-                <DetailsCredits
-                  cast={item.cast}
-                  directors={item.directors}
-                  writers={item.writers}
-                />
               </div>
 
               {upNextUnavailable && (
@@ -1053,7 +1054,7 @@ function DetailsContent() {
                         aria-pressed={
                           isWatchStateReady || watchStatusMutation.isPending ? isActive : undefined
                         }
-                        title={isActive ? 'Clear status' : undefined}
+                        aria-label={isActive ? `Clear ${WATCH_STATUS_LABELS[status]}` : undefined}
                         onClick={() => {
                           if (!watchActionsBusy && isWatchStateReady) {
                             watchStatusMutation.mutate(isActive ? null : status);
@@ -1099,19 +1100,15 @@ function DetailsContent() {
               aria-controls={
                 primaryActionSelectsEpisode && !isPlaceholderData ? 'episodes-section' : undefined
               }
-              onPointerEnter={() => {
-                if (!primaryActionSelectsEpisode) warmPlayerChunk();
-              }}
-              onFocus={() => {
-                if (!primaryActionSelectsEpisode) warmPlayerChunk();
-              }}
+              onPointerEnter={warmPrimaryAction}
+              onFocus={warmPrimaryAction}
               onClick={() => {
                 if (primaryActionPending) return;
                 if (historyUnavailable) void retryWatchHistory();
                 else void primaryPlayback.handlePrimaryAction();
               }}
             >
-              <span className='flex h-11 min-w-[172px] items-center justify-center gap-2 rounded-lg bg-white px-5 text-black shadow-[0_1px_2px_rgb(0_0_0/0.35),0_6px_18px_-10px_rgb(255_255_255/0.16),inset_0_1px_0_rgb(255_255_255/0.9),inset_0_-1px_0_rgb(0_0_0/0.08)] transition-[background-color,box-shadow,opacity] duration-200 ease-out group-hover:bg-zinc-100 group-hover:shadow-[0_1px_2px_rgb(0_0_0/0.35),0_10px_26px_-10px_rgb(var(--accent-act-rgb)/0.28),inset_0_1px_0_rgb(255_255_255/0.95),inset_0_-1px_0_rgb(0_0_0/0.08)] group-not-aria-disabled:group-active:bg-zinc-200 group-not-aria-disabled:group-active:shadow-[0_1px_1px_rgb(0_0_0/0.3),inset_0_1px_2px_rgb(0_0_0/0.08)] group-aria-disabled:opacity-80 motion-reduce:transition-none'>
+              <span className='play-action-primary flex h-11 min-w-[172px] items-center justify-center gap-2 rounded-lg px-5 group-aria-disabled:opacity-80 motion-reduce:transition-none'>
                 {primaryPlayback.showResolvingFeedback ? (
                   <Loader2
                     aria-hidden='true'
@@ -1125,12 +1122,7 @@ function DetailsContent() {
                   <Play aria-hidden='true' className='w-5 h-5 fill-current' />
                 )}
                 {/* Unknown history must not flash a label it is about to replace. */}
-                <span
-                  className={cn(
-                    'text-sm font-semibold tracking-tight',
-                    historyPending && 'invisible',
-                  )}
-                >
+                <span className={cn('text-[15px]', historyPending && 'invisible')}>
                   {historyUnavailable
                     ? 'Retry watch progress'
                     : primaryActionSelectsEpisode
@@ -1156,12 +1148,11 @@ function DetailsContent() {
                     aria-busy={
                       watchActionsBusy || (!isWatchStateReady && !watchStateError) || undefined
                     }
-                    title={!isWatchStateReady ? savePendingLabel : isInLibrary ? 'Saved' : 'Save'}
                     className={cn(
                       ICON_ACTION_CLASS,
                       'group/save w-auto min-w-24 gap-2 px-3 data-[state=open]:bg-white/[0.1] data-[state=open]:text-white',
                       isWatchStateReady && 'details-save',
-                      isInLibrary && 'bg-white/[0.08] text-white hover:bg-white/[0.13]',
+                      isInLibrary && 'bg-white/[0.08] text-white',
                     )}
                   >
                     <SaveIndicator saved={isInLibrary} className='size-5' />
@@ -1211,7 +1202,6 @@ function DetailsContent() {
 
               <CopyButton
                 aria-label='Copy link to this title'
-                title='Copy link'
                 className={cn(ICON_ACTION_CLASS, '[&>span]:size-5')}
                 onCopy={() =>
                   copyText(buildTitleShareLink(baseRouteType, baseRouteId), {
@@ -1343,20 +1333,21 @@ function DetailsContent() {
                           </button>
                         )}
                       {!isLoadingWatchHistoryForItem &&
-                        (seasonActionTargets.length > 0 || markSeasonWatched.isPending) && (
+                        (seasonActionTargets.length > 0 || pendingSeasonAction) && (
                           <button
                             type='button'
                             aria-disabled={
                               !hasWatchProgress || !airStatesReady || watchActionsBusy || undefined
                             }
-                            aria-busy={markSeasonWatched.isPending || undefined}
+                            aria-busy={pendingSeasonAction ? true : undefined}
                             onClick={(event) => {
                               if (hasWatchProgress && airStatesReady && !watchActionsBusy) {
                                 holdEpisodeActionFocus(event.currentTarget, 'heading');
                                 retainEpisodePosition();
-                                markSeasonWatched.mutate({
+                                setEpisodesWatched({
                                   episodes: seasonActionTargets,
                                   watched: seasonActionMarksWatched,
+                                  seasonAction: true,
                                 });
                               }
                             }}
@@ -1519,6 +1510,7 @@ function DetailsContent() {
 
                         return (
                           <EpisodeCard
+                            localDay={localDay}
                             key={`${ep.id}:${ep.season}:${ep.episode}`}
                             episode={ep}
                             emphasis={emphasis}
@@ -1593,13 +1585,15 @@ function DetailsContent() {
       <DetailsSimilarTitles item={item} contentInsetsClassName={DETAILS_COLUMN_CLASS} />
 
       {streamTarget && (
-        <StreamSelector
-          open={streamSelectorOpen}
-          onClose={handleSelectorClose}
-          onClosed={handleSelectorClosed}
-          target={streamTarget}
-          getStartTime={() => streamTarget.startTime}
-        />
+        <Suspense fallback={null}>
+          <LazyStreamSelector
+            open={streamSelectorOpen}
+            onClose={handleSelectorClose}
+            onClosed={handleSelectorClosed}
+            target={streamTarget}
+            getStartTime={() => streamTarget.startTime}
+          />
+        </Suspense>
       )}
     </div>
   );

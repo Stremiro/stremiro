@@ -1,7 +1,5 @@
 use super::{normalize_media_image_url, MEDIA_ID_MAX_CHARS, MEDIA_TITLE_MAX_CHARS};
-use crate::providers::{
-    bound_optional, extract_primary_year, trim_to_max, Episode, MediaDetails, MediaItem,
-};
+use crate::providers::{bound_optional, extract_primary_year, Episode, MediaDetails, MediaItem};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -15,9 +13,6 @@ const MEDIA_GENRE_MAX_CHARS: usize = 64;
 /// Details-only bounds for pathological meta payloads — response-size caps already
 /// keep them unreachable for honest addons, so they bound hostile input only.
 const MEDIA_DETAILS_RATING_MAX_CHARS: usize = 64;
-const MEDIA_DETAILS_CAST_MAX: usize = 64;
-const MEDIA_DETAILS_CREDITS_MAX: usize = 8;
-const MEDIA_DETAILS_CAST_NAME_MAX_CHARS: usize = 128;
 const MEDIA_DETAILS_COUNTRY_MAX_CHARS: usize = 128;
 const MEDIA_DETAILS_AWARDS_MAX_CHARS: usize = 256;
 const EPISODE_ID_MAX_CHARS: usize = 256;
@@ -25,8 +20,7 @@ const EPISODE_TITLE_MAX_CHARS: usize = 512;
 const EPISODE_RELEASED_MAX_CHARS: usize = 64;
 const EPISODE_OVERVIEW_MAX_CHARS: usize = 4_096;
 
-// `\b` after the day fails on ISO datetimes (`2024-07-18T00:00…` — `8T` is
-// word-to-word), the exact Cinemeta `released` shape; a non-digit terminator accepts it.
+// A nondigit terminator also accepts the 'T' in a full ISO timestamp.
 static RELEASE_DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})(?:[^\d]|$)").expect("valid release date regex")
 });
@@ -71,7 +65,7 @@ fn normalize_runtime(value: Option<String>) -> Option<String> {
 fn normalize_rating(value: Option<String>) -> Option<(String, u8)> {
     let value = value?;
     let trimmed = value.trim();
-    if trimmed.chars().count() > MEDIA_DETAILS_RATING_MAX_CHARS {
+    if trimmed.len() > MEDIA_DETAILS_RATING_MAX_CHARS {
         return None;
     }
     let rating = trimmed.parse::<f64>().ok()?;
@@ -92,8 +86,28 @@ pub(crate) fn build_display_year(value: Option<&str>) -> Option<String> {
 
 /// Trim + char-bound a required field; the field stays present even when the
 /// payload collapses to empty (callers that need a title reject separately).
-fn bound_required(value: &str, max_chars: usize) -> String {
-    trim_to_max(value, max_chars).unwrap_or_default()
+fn bound_required(value: String, max_chars: usize) -> String {
+    bound_optional(Some(value), max_chars).unwrap_or_default()
+}
+
+fn is_clean_title(value: &str, max_chars: usize) -> bool {
+    let mut length = 0usize;
+    let mut previous_space = false;
+    for ch in value.chars() {
+        length += 1;
+        if length > max_chars || ch.is_control() || ch == '\u{feff}' {
+            return false;
+        }
+        if ch.is_whitespace() {
+            if ch != ' ' || length == 1 || previous_space {
+                return false;
+            }
+            previous_space = true;
+        } else {
+            previous_space = false;
+        }
+    }
+    !previous_space
 }
 
 // Display text only: preserve punctuation, language and emoji sequences.
@@ -126,28 +140,57 @@ fn normalize_title(value: &str, max_chars: usize) -> String {
     title
 }
 
+fn normalize_title_owned(value: String, max_chars: usize) -> String {
+    if is_clean_title(&value, max_chars) {
+        value
+    } else {
+        normalize_title(&value, max_chars)
+    }
+}
+
 fn bound_string_list(
     values: Option<Vec<String>>,
     max_items: usize,
     max_chars: usize,
 ) -> Option<Vec<String>> {
-    let mut seen = HashSet::new();
-    let bounded: Vec<String> = values
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|value| bound_optional(Some(value), max_chars))
+    let values = values?;
+    if values.is_empty() || max_items == 0 {
+        return None;
+    }
+    let use_hash_set = values.len() > 16;
+    let mut seen = if use_hash_set {
+        HashSet::with_capacity(values.len().min(max_items))
+    } else {
+        HashSet::new()
+    };
+    let mut bounded = Vec::with_capacity(values.len().min(max_items));
+    for raw in values {
+        let Some(value) = bound_optional(Some(raw), max_chars) else {
+            continue;
+        };
         // ASCII fold: the same equivalence genre filters and menus match with.
-        .filter(|value| seen.insert(value.to_ascii_lowercase()))
-        .take(max_items)
-        .collect();
+        let is_new = if use_hash_set {
+            seen.insert(value.to_ascii_lowercase())
+        } else {
+            !bounded
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&value))
+        };
+        if is_new {
+            bounded.push(value);
+            if bounded.len() == max_items {
+                break;
+            }
+        }
+    }
     (!bounded.is_empty()).then_some(bounded)
 }
 
 fn normalize_episode_metadata(mut episode: Episode) -> Episode {
-    episode.id = bound_required(&episode.id, EPISODE_ID_MAX_CHARS);
+    episode.id = bound_required(episode.id, EPISODE_ID_MAX_CHARS);
     episode.title = episode
         .title
-        .map(|title| normalize_title(&title, EPISODE_TITLE_MAX_CHARS))
+        .map(|title| normalize_title_owned(title, EPISODE_TITLE_MAX_CHARS))
         .filter(|title| !title.is_empty());
     episode.released = bound_optional(episode.released, EPISODE_RELEASED_MAX_CHARS);
     episode.release_date = build_release_date(episode.released.as_deref());
@@ -177,27 +220,37 @@ pub(crate) fn days_in_month(year: u32, month: u32) -> Option<u32> {
     Some(days)
 }
 
-pub(crate) fn build_release_date(value: Option<&str>) -> Option<String> {
-    let value = value?.trim();
-    if value.is_empty() {
-        return None;
-    }
+fn parse_release_date(value: Option<&str>) -> (Option<String>, bool) {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (None, false);
+    };
 
     // Invalid full dates must not fall through to the year-only fallback.
     if let Some(captures) = RELEASE_DATE_REGEX.captures(value) {
-        let year = captures.get(1)?.as_str().parse::<u32>().ok()?;
-        let month = captures.get(2)?.as_str().parse::<u32>().ok()?;
-        let day = captures.get(3)?.as_str().parse::<u32>().ok()?;
-        return ((1889..=2100).contains(&year)
-            && days_in_month(year, month).is_some_and(|max_day| (1..=max_day).contains(&day)))
-        .then(|| format!("{year:04}-{month:02}-{day:02}"));
+        let (_, [year, month, day]) = captures.extract();
+        let (Ok(year), Ok(month), Ok(day)) = (year.parse(), month.parse(), day.parse()) else {
+            return (None, false);
+        };
+        let valid = (1889..=2100).contains(&year)
+            && days_in_month(year, month).is_some_and(|max_day| (1..=max_day).contains(&day));
+        return (
+            valid.then(|| format!("{year:04}-{month:02}-{day:02}")),
+            valid && captures.get(0).is_some_and(|matched| matched.start() == 0),
+        );
     }
 
-    extract_primary_year(Some(value)).map(|year| format!("{year:04}-01-01"))
+    (
+        extract_primary_year(Some(value)).map(|year| format!("{year:04}-01-01")),
+        false,
+    )
+}
+
+pub(crate) fn build_release_date(value: Option<&str>) -> Option<String> {
+    parse_release_date(value).0
 }
 
 pub(crate) fn normalize_media_item(mut item: MediaItem) -> MediaItem {
-    item.title = normalize_title(&item.title, MEDIA_TITLE_MAX_CHARS);
+    item.title = normalize_title_owned(item.title, MEDIA_TITLE_MAX_CHARS);
     item.poster = item.poster.and_then(|s| normalize_media_image_url(&s));
     item.backdrop = item.backdrop.and_then(|s| normalize_media_image_url(&s));
     item.logo = item.logo.and_then(|s| normalize_media_image_url(&s));
@@ -212,8 +265,9 @@ pub(crate) fn normalize_media_item(mut item: MediaItem) -> MediaItem {
 
 /// Anime classification is derived, never trusted from the payload: explicit
 /// anime types and anime-database ids always qualify; the generic `Animation`
-/// genre only does when paired with a Japanese `country` token. Titles are
-/// never matched — Japanese live action and US animation stay non-anime.
+/// genre only does when Japan is the primary (first-listed) `country`, so
+/// Western co-productions like `United States, France, Japan` stay non-anime.
+/// Titles are never matched — Japanese live action and US animation stay non-anime.
 fn is_anime_details(details: &MediaDetails) -> bool {
     if details.type_.trim().eq_ignore_ascii_case("anime") {
         return true;
@@ -234,7 +288,9 @@ fn is_anime_details(details: &MediaDetails) -> bool {
         && details.country.as_deref().is_some_and(|country| {
             country
                 .split([',', ';', '/'])
-                .any(|token| token.trim().eq_ignore_ascii_case("japan"))
+                .map(str::trim)
+                .find(|token| !token.is_empty())
+                .is_some_and(|token| token.eq_ignore_ascii_case("japan"))
         })
 }
 
@@ -251,8 +307,13 @@ pub(crate) fn with_requested_media_id(
 }
 
 pub(crate) fn normalize_media_details(mut details: MediaDetails) -> MediaDetails {
-    details.type_ = details.type_.trim().to_ascii_lowercase();
-    details.title = normalize_title(&details.title, MEDIA_TITLE_MAX_CHARS);
+    let trimmed_type = details.type_.trim();
+    if trimmed_type.len() == details.type_.len() {
+        details.type_.make_ascii_lowercase();
+    } else {
+        details.type_ = trimmed_type.to_ascii_lowercase();
+    }
+    details.title = normalize_title_owned(details.title, MEDIA_TITLE_MAX_CHARS);
     details.imdb_id = bound_optional(details.imdb_id, MEDIA_ID_MAX_CHARS);
     details.poster = details.poster.and_then(|s| normalize_media_image_url(&s));
     details.backdrop = details.backdrop.and_then(|s| normalize_media_image_url(&s));
@@ -261,35 +322,17 @@ pub(crate) fn normalize_media_details(mut details: MediaDetails) -> MediaDetails
     (details.rating, details.rating_percent) = normalize_rating(details.rating).unzip();
     details.runtime = normalize_runtime(details.runtime);
     details.year = bound_optional(details.year, MEDIA_YEAR_MAX_CHARS);
-    details.cast = bound_string_list(
-        details.cast,
-        MEDIA_DETAILS_CAST_MAX,
-        MEDIA_DETAILS_CAST_NAME_MAX_CHARS,
-    );
-    details.directors = bound_string_list(
-        details.directors,
-        MEDIA_DETAILS_CREDITS_MAX,
-        MEDIA_DETAILS_CAST_NAME_MAX_CHARS,
-    );
-    details.writers = bound_string_list(
-        details.writers,
-        MEDIA_DETAILS_CREDITS_MAX,
-        MEDIA_DETAILS_CAST_NAME_MAX_CHARS,
-    );
     details.genres = bound_string_list(details.genres, MEDIA_GENRES_MAX, MEDIA_GENRE_MAX_CHARS);
     details.country = bound_optional(details.country, MEDIA_DETAILS_COUNTRY_MAX_CHARS);
     details.awards = bound_optional(details.awards, MEDIA_DETAILS_AWARDS_MAX_CHARS);
     details.is_anime = is_anime_details(&details);
     // Trailers need no bounding here: `parse_trailers` is the only producer
     // and already caps the list and admits strict 11-char YouTube ids only.
-    let release_date = build_release_date(details.release_date.as_deref());
+    let (release_date, matched_at_start) = parse_release_date(details.release_date.as_deref());
     details.display_year = build_display_year(details.year.as_deref()).or_else(|| {
-        let released = details.release_date.as_deref()?.trim();
-        let stamp = RELEASE_DATE_REGEX.find(released)?;
-        if stamp.start() != 0 {
-            return None;
-        }
-        release_date.as_ref().map(|date| date[..4].to_string())
+        matched_at_start
+            .then(|| release_date.as_ref().map(|date| date[..4].to_string()))
+            .flatten()
     });
     // A parsed meta `released` (full ISO date) wins over the year-only
     // fallback so calendar movie events land on the real day, not Jan 1.

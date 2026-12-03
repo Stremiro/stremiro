@@ -1,5 +1,6 @@
 use super::addon_registry::load_enabled_addons_snapshot;
 use super::config_store::AddonConfig;
+use crate::providers::addon_manifest::AddonCatalogCapability;
 use crate::providers::addon_resource::{
     catalog_request_extras, snapshot_supports_catalog, CatalogExtra,
 };
@@ -71,9 +72,11 @@ fn is_browsable_feed_catalog(catalog_id: &str) -> bool {
     trimmed.eq_ignore_ascii_case("top") || trimmed.eq_ignore_ascii_case("imdbRating")
 }
 
-/// Union of manifest-declared `genre` extra options across enabled addons for one
-/// catalog type, deduped case-insensitively (first spelling wins); Cinemeta is the fallback.
-fn collect_catalog_genres(addons: &[AddonConfig], catalog_type: &str) -> Vec<String> {
+/// Collect queryable genre options in manifest order, retaining the first spelling.
+fn collect_catalog_genres(
+    addons: &[AddonConfig],
+    include: impl Fn(&AddonCatalogCapability) -> bool,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut options = Vec::new();
     let catalogs = addons
@@ -85,10 +88,7 @@ fn collect_catalog_genres(addons: &[AddonConfig], catalog_type: &str) -> Vec<Str
                 .iter()
                 .map(move |catalog| (manifest, catalog))
         })
-        .filter(|(_, catalog)| {
-            catalog.type_.trim().eq_ignore_ascii_case(catalog_type)
-                && is_browsable_feed_catalog(&catalog.id)
-        });
+        .filter(|(_, catalog)| include(catalog));
     for (manifest, catalog) in catalogs {
         let genre_options = catalog
             .extras
@@ -118,74 +118,25 @@ fn collect_catalog_genres(addons: &[AddonConfig], catalog_type: &str) -> Vec<Str
         }
     }
 
-    if options.is_empty() {
-        options.extend(
-            MOVIE_GENRE_FALLBACK
-                .iter()
-                .map(|genre| (*genre).to_string()),
-        );
-        if catalog_type == "series" {
-            options.extend(SERIES_ONLY_GENRES.iter().map(|genre| (*genre).to_string()));
-        }
-    }
-    options
-}
-
-/// Union of `genre` extra options across enabled addon catalogs whose type is
-/// neither `movie` nor `series`; the `All` option is a manifest sentinel, not a
-/// genre, so it is skipped. No fallback — custom types only exist when declared.
-fn collect_addon_catalog_genres(addons: &[AddonConfig]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut options = Vec::new();
-    let catalogs = addons
-        .iter()
-        .filter_map(|addon| addon.capabilities.as_ref())
-        .flat_map(|manifest| {
-            manifest
-                .catalogs
-                .iter()
-                .map(move |catalog| (manifest, catalog))
-        })
-        .filter(|(_, catalog)| {
-            !matches!(
-                catalog.type_.trim().to_ascii_lowercase().as_str(),
-                "movie" | "series"
-            )
-        });
-    for (manifest, catalog) in catalogs {
-        let genre_options = catalog
-            .extras
-            .iter()
-            .filter(|extra| extra.name.trim().eq_ignore_ascii_case("genre"))
-            .flat_map(|extra| &extra.options);
-        for option in genre_options {
-            let option = option.trim();
-            if option.is_empty() || is_year_option(option) || option.eq_ignore_ascii_case("all") {
-                continue;
-            }
-            let extras = catalog_request_extras(
-                Some(manifest),
-                &catalog.type_,
-                &catalog.id,
-                vec![CatalogExtra {
-                    name: "genre".to_string(),
-                    value: option.to_string(),
-                }],
-            );
-            if snapshot_supports_catalog(manifest, &catalog.type_, &catalog.id, &extras).is_err() {
-                continue;
-            }
-            if seen.insert(option.to_ascii_lowercase()) {
-                options.push(option.to_string());
-            }
-        }
-    }
     options
 }
 
 pub(crate) fn build_browse_genres(addons: &[AddonConfig]) -> BrowseGenres {
-    let movie = collect_catalog_genres(addons, "movie");
-    let series = collect_catalog_genres(addons, "series");
+    let feed_genres = |catalog_type: &str| {
+        let mut options = collect_catalog_genres(addons, |catalog| {
+            catalog.type_.trim().eq_ignore_ascii_case(catalog_type)
+                && is_browsable_feed_catalog(&catalog.id)
+        });
+        if options.is_empty() {
+            options.extend(MOVIE_GENRE_FALLBACK.into_iter().map(str::to_owned));
+            if catalog_type == "series" {
+                options.extend(SERIES_ONLY_GENRES.into_iter().map(str::to_owned));
+            }
+        }
+        options
+    };
+    let movie = feed_genres("movie");
+    let series = feed_genres("series");
     let mut seen = HashSet::new();
     let all: Vec<_> = movie
         .iter()
@@ -204,11 +155,13 @@ pub(crate) fn build_browse_genres(addons: &[AddonConfig]) -> BrowseGenres {
         .cloned()
         .collect();
     // `all` already covers genres shared with movie/series catalogs.
-    let all_lower: HashSet<String> = all.iter().map(|genre| genre.to_ascii_lowercase()).collect();
-    let addon = collect_addon_catalog_genres(addons)
-        .into_iter()
-        .filter(|genre| !all_lower.contains(&genre.to_ascii_lowercase()))
-        .collect();
+    let addon = collect_catalog_genres(addons, |catalog| {
+        let catalog_type = catalog.type_.trim();
+        !catalog_type.eq_ignore_ascii_case("movie") && !catalog_type.eq_ignore_ascii_case("series")
+    })
+    .into_iter()
+    .filter(|genre| !seen.contains(&genre.to_ascii_lowercase()))
+    .collect();
     BrowseGenres {
         all,
         movie,
@@ -227,9 +180,7 @@ pub async fn get_browse_genres(app: AppHandle) -> Result<BrowseGenres, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::addon_manifest::{
-        AddonCatalogCapability, AddonCatalogExtra, AddonManifest,
-    };
+    use crate::providers::addon_manifest::{AddonCatalogExtra, AddonManifest};
 
     fn addon(catalogs: Vec<(&str, Vec<&str>)>) -> AddonConfig {
         AddonConfig {

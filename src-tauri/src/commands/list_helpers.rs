@@ -146,10 +146,10 @@ pub(super) const MAX_LIST_ITEMS: usize = 2_000;
 /// Read paths stay lenient for legacy data.
 pub(super) fn normalize_list_id(input: &str) -> Option<String> {
     let id = input.trim();
-    if id.chars().nth(MAX_LIST_ID_CHARS).is_some()
+    if id.len() > MAX_LIST_ID_CHARS
         || !id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
     {
         return None;
     }

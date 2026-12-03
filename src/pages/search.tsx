@@ -1,6 +1,12 @@
-import { keepPreviousData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   Check,
+  ChevronRight,
   ChevronsUpDown,
   Clock3,
   Compass,
@@ -26,6 +32,7 @@ import { Link, NavigationType, useNavigationType } from 'react-router';
 import { CompactFloatingBar } from '@/components/compact-floating-bar';
 import { GenreIcon } from '@/components/genre-icon';
 import { PageCard } from '@/components/page-section';
+import { PosterThumb } from '@/components/poster-thumb';
 import { StatePanel } from '@/components/state-panel';
 import {
   DropdownMenu,
@@ -38,9 +45,6 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   MEDIA_CARD_GRID_CLASS_NAME,
-  MEDIA_CARD_GRID_GAP_PX,
-  MEDIA_CARD_GRID_ROW_GAP_PX,
-  MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX,
   MediaCard,
   MediaCardSkeleton,
   mediaCardRailKey,
@@ -50,7 +54,6 @@ import { IndeterminateBar, Skeleton } from '@/components/ui/skeleton';
 import { SegmentPill } from '@/components/ui/segmented-control';
 import { WindowVirtualizedGrid } from '@/components/window-virtualized-grid';
 import { ScrollToTop } from '@/components/scroll-to-top';
-import { useBrowseGenres } from '@/hooks/use-addon-configs';
 import { useRecentSearches } from '@/hooks/use-app-ui-preferences';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDocumentTitle } from '@/hooks/use-document-title';
@@ -58,15 +61,19 @@ import { useLocalDay } from '@/hooks/use-local-day';
 import { useOnlineStatus } from '@/hooks/use-online-status';
 import { useScrolledPastTitlebar } from '@/hooks/use-scroll-edge-indicators';
 import { useSearchPageState } from '@/hooks/use-search-page-state';
-import { getErrorMessage, isNoCapableAddonError, type MediaItem } from '@/lib/api';
+import { api, getErrorMessage, isNoCapableAddonError, type MediaItem } from '@/lib/api';
 import { foldAsciiCase } from '@/lib/api-cache';
 import { isAppLinkText, openAppLinkText } from '@/lib/app-links';
+import { prefetchDetailsOnOpen } from '@/lib/details-prefetch';
 import { handleRovingGroupKeyDown, isPlainKeyEvent, whenRowMounted } from '@/lib/dom';
-import { navigateBack } from '@/lib/navigation';
+import { currentPathWithSearch, navigateApp, navigateBack } from '@/lib/navigation';
+import { buildDetailsRoute } from '@/lib/player-navigation';
+import { ADDON_CONFIGS_STALE_TIME_MS, BROWSE_GENRES_QUERY_KEY } from '@/lib/query-invalidation';
 import { prefetchSearchCatalog, searchCatalogQueryOptions } from '@/lib/search-catalog';
-import { type SearchFeed, type SearchMediaType } from '@/lib/search-page-state';
+import { MAX_SEARCH_GENRES, type SearchFeed, type SearchMediaType } from '@/lib/search-page-state';
 import {
   cn,
+  mediaTypeLabel,
   PAGE_NOTICE_CLASS,
   pluralize,
   queryNeedsRetry,
@@ -106,15 +113,16 @@ const renderSearchResult = (item: MediaItem, index: number) => (
     <MediaCard item={item} showLibraryMark />
   </div>
 );
-const estimateSearchItemHeight = (itemWidth: number) =>
-  itemWidth * 1.5 + MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX;
 const SEARCH_PILL_BUTTON_CLASS =
   'h-9 rounded-md border border-white/[0.08] bg-white/[0.04] px-3.5 text-[13px] font-medium text-zinc-300 transition-colors duration-150 motion-reduce:transition-none hover:enabled:not-aria-disabled:bg-white/[0.08] hover:enabled:not-aria-disabled:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 aria-disabled:cursor-default aria-disabled:opacity-50';
 const SEARCH_FACET_BUTTON_CLASS =
   'nav-switch-item group flex h-10 shrink-0 items-center justify-between gap-2.5 rounded-md border px-3 text-[13.5px] font-medium transition-[color,background-color,border-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none';
 const FACET_ICON_CLASS = 'size-4 shrink-0';
-const RECENT_SEARCH_ROW_BUTTON_CLASS =
+const SEARCH_PANEL_CLASS =
+  'absolute inset-x-0 top-full z-30 mt-1.5 overflow-hidden rounded-md border border-white/[0.09] bg-[#09090b] shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)] animate-surface-in motion-reduce:animate-none';
+const SEARCH_PANEL_ROW_CLASS =
   'flex h-9 items-center rounded-sm text-zinc-200 transition-colors duration-100 hover:bg-white/[0.07] hover:text-white focus-visible:bg-white/[0.08] focus-visible:text-white focus-visible:outline-none';
+const SEARCH_SUGGESTION_LIMIT = 5;
 // Mouse picks keep focus in the field so the panel stays put and typing continues.
 const keepSearchInputFocus = (event: ReactMouseEvent) => event.preventDefault();
 const SEARCH_FACET_IDLE_CLASS =
@@ -152,7 +160,7 @@ function SearchPanel({
 }
 
 interface SearchResultsProps {
-  activeGenre?: string;
+  activeGenres: readonly string[];
   errorObj: unknown;
   fetchNextPage: () => Promise<unknown>;
   hasActiveFilters: boolean;
@@ -175,7 +183,7 @@ interface SearchResultsProps {
 }
 
 function SearchResults({
-  activeGenre,
+  activeGenres,
   errorObj,
   fetchNextPage,
   hasActiveFilters,
@@ -327,9 +335,11 @@ function SearchResults({
         title={
           trimmedDebouncedQuery
             ? `No results for \u201c${trimmedDebouncedQuery}\u201d`
-            : activeGenre
-              ? `No ${activeGenre} titles found`
-              : 'No content available'
+            : activeGenres.length === 1
+              ? `No ${activeGenres[0]} titles found`
+              : activeGenres.length
+                ? 'No titles found for the selected genres'
+                : 'No content available'
         }
         titleRole='status'
         description={
@@ -337,7 +347,7 @@ function SearchResults({
             ? completionMessage
             : trimmedDebouncedQuery
               ? 'Try a shorter title, check the spelling, or include the release year.'
-              : activeGenre
+              : activeGenres.length
                 ? 'Try another genre or feed.'
                 : 'Try changing the category.'
         }
@@ -393,9 +403,6 @@ function SearchResults({
           items={results}
           getItemKey={mediaCardRailKey}
           renderItem={renderSearchResult}
-          estimateItemHeight={estimateSearchItemHeight}
-          gap={MEDIA_CARD_GRID_GAP_PX}
-          rowGap={MEDIA_CARD_GRID_ROW_GAP_PX}
         />
       </div>
       <div ref={loadMoreRef} aria-hidden='true' className='h-1' />
@@ -454,29 +461,29 @@ function SearchResults({
 // Facet switches swap the whole grid; land on the first row, not mid-list.
 const resetScroll = () => window.scrollTo({ top: 0 });
 
-// Shadcn-style checkbox-indicator row; optional `allowToggle` lets active genres clear on re-click.
 function FacetMenuItem({
-  allowToggle = false,
+  multiple = false,
   checked,
   children,
+  disabled,
   icon,
   onSelect,
-  title,
 }: {
-  allowToggle?: boolean;
+  multiple?: boolean;
   checked: boolean;
   children: ReactNode;
+  disabled?: boolean;
   icon?: ReactNode;
   onSelect: () => void;
-  title?: string;
 }) {
   return (
     <DropdownMenuItem
-      role='menuitemradio'
+      role={multiple ? 'menuitemcheckbox' : 'menuitemradio'}
       aria-checked={checked}
-      title={title}
-      onSelect={() => {
-        if (checked && !allowToggle) return;
+      disabled={disabled}
+      onSelect={(event) => {
+        if (multiple) event.preventDefault();
+        else if (checked) return;
         onSelect();
         resetScroll();
       }}
@@ -515,12 +522,11 @@ export function Search() {
   useDocumentTitle('Search');
   const {
     activeFeed,
-    activeGenre,
+    activeGenres,
     activeType,
-    clearGenre,
+    clearGenres,
     flushQuery,
     handleFeedChange,
-    handleGenreChange,
     handleTypeChange,
     hasActiveFilters,
     isComposing,
@@ -530,6 +536,7 @@ export function Search() {
     setIsComposing,
     trimmedDebouncedQuery,
     trimmedQuery,
+    toggleGenre,
   } = useSearchPageState();
   // The `new` feed is the provider `year` catalog. `useLocalDay` re-keys after
   // a midnight rollover; a one-time `getFullYear()` would pin the mount day.
@@ -553,7 +560,7 @@ export function Search() {
         query: trimmedDebouncedQuery,
         type: activeType,
         feed: activeFeed,
-        genre: activeGenre,
+        genres: activeGenres,
       },
       localDay.getFullYear(),
     ),
@@ -568,31 +575,54 @@ export function Search() {
 
   // Manifest-driven union of `genre` extra options the enabled addons declare
   // for the active catalog type (Cinemeta first), computed in Rust.
-  const browseGenresQuery = useBrowseGenres({ enabled: isOnline });
+  const browseGenresQuery = useQuery({
+    queryKey: BROWSE_GENRES_QUERY_KEY,
+    queryFn: api.getBrowseGenres,
+    enabled: isOnline,
+    staleTime: ADDON_CONFIGS_STALE_TIME_MS,
+  });
   const { data: browseGenres } = browseGenresQuery;
   const hasGenreError = queryNeedsRetry(browseGenresQuery);
   // `all` unions the movie and series genre sets.
   const genreOptions = browseGenres?.[activeType] ?? [];
   const addonGenres = browseGenres?.addon ?? [];
-  // A deep-linked genre the manifests don't enumerate still gets an entry.
-  const menuGenres =
-    activeGenre &&
-    !includesGenre(genreOptions, activeGenre) &&
-    !(activeType === 'all' && includesGenre(addonGenres, activeGenre))
-      ? [activeGenre, ...genreOptions]
-      : genreOptions;
-  const activeGenreFolded = activeGenre === undefined ? undefined : foldAsciiCase(activeGenre);
+  const menuGenres = [
+    ...activeGenres.filter(
+      (genre) =>
+        !includesGenre(genreOptions, genre) &&
+        !(activeType === 'all' && includesGenre(addonGenres, genre)),
+    ),
+    ...genreOptions,
+  ];
+  const genreLabel = activeGenres.join(', ');
+  const genreLimitReached = activeGenres.length >= MAX_SEARCH_GENRES;
+  const genresForType = (nextType: SearchMediaType) =>
+    !browseGenres || nextType === activeType
+      ? activeGenres
+      : activeGenres.filter(
+          (genre) =>
+            includesGenre(browseGenres[nextType], genre) ||
+            (nextType === 'all' && includesGenre(addonGenres, genre)),
+        );
 
-  // A genre the next type's catalogs don't offer would strand an empty grid.
-  const isGenreCompatible = (nextType: SearchMediaType) =>
-    !activeGenre ||
-    !browseGenres ||
-    nextType === activeType ||
-    includesGenre(browseGenres[nextType], activeGenre) ||
-    (nextType === 'all' && includesGenre(addonGenres, activeGenre));
+  const renderGenre = (genre: string, showIcon = false) => {
+    const checked = includesGenre(activeGenres, genre);
+    return (
+      <FacetMenuItem
+        key={genre}
+        multiple
+        checked={checked}
+        disabled={genreLimitReached && !checked}
+        icon={showIcon ? <GenreIcon genre={genre} /> : undefined}
+        onSelect={() => toggleGenre(genre)}
+      >
+        {genre}
+      </FacetMenuItem>
+    );
+  };
 
   const selectType = (nextType: SearchMediaType) => {
-    handleTypeChange(nextType, !isGenreCompatible(nextType));
+    handleTypeChange(nextType, genresForType(nextType));
     // A no-op re-click changes nothing — don't bounce the scroll position.
     if (nextType !== activeType) resetScroll();
   };
@@ -602,12 +632,12 @@ export function Search() {
   const prefetchType = (nextType: SearchMediaType) => {
     if (!isOnline || isTyping || nextType === activeType) return;
     // Filtered text search reserves metadata verification for an explicit selection.
-    if (trimmedDebouncedQuery && (activeGenre || nextType === 'anime')) return;
+    if (trimmedDebouncedQuery && (genreLabel || nextType === 'anime')) return;
     void prefetchSearchCatalog(queryClient, {
       query: trimmedDebouncedQuery,
       type: nextType,
       feed: activeFeed,
-      genre: isGenreCompatible(nextType) ? activeGenre : undefined,
+      genres: genresForType(nextType),
     });
   };
 
@@ -622,6 +652,7 @@ export function Search() {
   }, [autoFocusSearch]);
   const handleClearSearch = () => {
     setQuery('');
+    setActiveSuggestion(null);
     searchInputRef.current?.focus({ preventScroll: true });
     resetScroll();
   };
@@ -630,15 +661,35 @@ export function Search() {
     useRecentSearches();
   const [searchFieldFocused, setSearchFieldFocused] = useState(false);
   // Landing autofocus shouldn't drop the panel over the grid; the first click or key opens it.
-  const [recentDismissed, setRecentDismissed] = useState(autoFocusSearch);
+  const [searchPanelDismissed, setSearchPanelDismissed] = useState(autoFocusSearch);
+  const [activeSuggestion, setActiveSuggestion] = useState<string | null>(null);
   const showRecentSearches =
-    searchFieldFocused && !recentDismissed && !query && recentSearches.length > 0;
+    searchFieldFocused && !searchPanelDismissed && !query && recentSearches.length > 0;
+  const canSuggest =
+    searchFieldFocused &&
+    isOnline &&
+    !isComposing &&
+    !!trimmedDebouncedQuery &&
+    (!isTyping || foldAsciiCase(trimmedQuery) === foldAsciiCase(trimmedDebouncedQuery));
+  const suggestions =
+    canSuggest && !isPlaceholderData ? results.slice(0, SEARCH_SUGGESTION_LIMIT) : [];
+  const showSuggestions = !searchPanelDismissed && suggestions.length > 0;
+  const activeSuggestionIndex =
+    showSuggestions && activeSuggestion !== null
+      ? suggestions.findIndex((item) => mediaCardRailKey(item) === activeSuggestion)
+      : -1;
+  const activeSuggestionId =
+    activeSuggestionIndex >= 0 ? `search-suggestion-${activeSuggestionIndex}` : undefined;
+  useEffect(() => {
+    if (activeSuggestionId)
+      document.getElementById(activeSuggestionId)?.scrollIntoView({ block: 'nearest' });
+  }, [activeSuggestionId]);
   const recentListRef = useRef<HTMLUListElement>(null);
   const dismissRecentOnEscape = (event: ReactKeyboardEvent) => {
     if (event.key !== 'Escape' || !isPlainKeyEvent(event)) return;
     event.preventDefault();
     event.stopPropagation();
-    setRecentDismissed(true);
+    setSearchPanelDismissed(true);
     searchInputRef.current?.focus({ preventScroll: true });
   };
   const focusRecentEntry = (index: number) => {
@@ -656,11 +707,22 @@ export function Search() {
   const recordQuery = () => {
     if (trimmedQuery && !isComposing) recordRecentSearch(trimmedQuery);
   };
+  const openSuggestion = (item: MediaItem) => {
+    recordQuery();
+    prefetchDetailsOnOpen(queryClient, { mediaId: item.id, mediaType: item.type });
+    navigateApp(buildDetailsRoute(item.type, item.id), {
+      state: { from: currentPathWithSearch(), previewItem: item },
+    });
+  };
   const selectRecentSearch = (entry: string) => {
     setQuery(entry);
     recordRecentSearch(entry);
     searchInputRef.current?.focus({ preventScroll: true });
     resetScroll();
+  };
+  const removeRecentEntry = (entry: string) => {
+    searchInputRef.current?.focus({ preventScroll: true });
+    void removeRecentSearch(entry).catch(() => undefined);
   };
 
   const handleResetFilters = () => {
@@ -686,6 +748,8 @@ export function Search() {
     return () => window.clearTimeout(timer);
   }, [isUpdating]);
   const showUpdating = isUpdating && updatingRevealed;
+  const showSuggestionProgress =
+    canSuggest && !searchPanelDismissed && !showSuggestions && showUpdating;
   const activeFeedOption =
     SEARCH_FEED_OPTIONS.find((option) => option.id === activeFeed) ?? SEARCH_FEED_OPTIONS[0]!;
   const activeFeedLabel = activeFeedOption.label;
@@ -757,7 +821,7 @@ export function Search() {
           ? SEARCH_TYPE_OPTIONS.find((option) => option.id === activeType)?.label
           : undefined,
     },
-    { id: 'genre', label: activeGenre },
+    { id: 'genre', label: genreLabel },
     { id: 'feed', label: isBrowsing ? activeFeedLabel : undefined },
   ];
   const returnToSearch = () => {
@@ -773,7 +837,11 @@ export function Search() {
             <div className='flex min-w-0 items-center gap-3'>
               <HeadingIcon
                 aria-hidden='true'
-                className={cn(TITLE_ICON_CLASS, 'size-5.5', isBrowsing && 'discover-compass-sway')}
+                className={cn(
+                  TITLE_ICON_CLASS,
+                  'size-5.5',
+                  isBrowsing && !headerPassed && 'discover-compass-sway',
+                )}
                 strokeWidth={2}
               />
               <h1 className='page-heading-sheen min-w-0 text-[24px] font-semibold leading-[1.15] tracking-[-0.03em]'>
@@ -799,8 +867,10 @@ export function Search() {
                   event.relatedTarget instanceof Node &&
                   event.currentTarget.contains(event.relatedTarget)
                 )
-              )
+              ) {
                 setSearchFieldFocused(false);
+                setActiveSuggestion(null);
+              }
             }}
           >
             {/* eslint-disable jsx-a11y/no-autofocus -- the field is this
@@ -814,24 +884,35 @@ export function Search() {
               enterKeyHint='search'
               placeholder='Search movies, shows, anime...'
               aria-label='Search movies, shows, and anime'
-              aria-controls='search-results'
+              role='combobox'
+              aria-autocomplete='list'
+              aria-expanded={showSuggestions}
+              aria-controls={showSuggestions ? 'search-suggestions' : undefined}
+              aria-activedescendant={activeSuggestionId}
+              aria-busy={(showUpdating && !!trimmedQuery) || undefined}
               aria-describedby='search-keyboard-hint'
               data-search-input
               ref={searchInputRef}
               className='peer h-11 w-full rounded-md border-white/[0.09] bg-[#0c0c0f] pl-11 pr-20 text-[15px] text-zinc-100 shadow-none transition-[background-color,border-color,box-shadow] duration-150 placeholder:text-zinc-500 hover:border-white/[0.15] hover:bg-[#101014] focus-visible:border-white/[0.24] focus-visible:bg-[#111115] focus-visible:shadow-[0_0_0_1px_rgb(255_255_255/0.06)] focus-visible:ring-0 motion-reduce:transition-none md:text-[15px]'
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSearchPanelDismissed(false);
+                setActiveSuggestion(null);
+              }}
               onPaste={(event) => {
                 const pasted = event.clipboardData.getData('text');
                 if (!isAppLinkText(pasted)) return;
                 event.preventDefault();
                 void openAppLinkText(pasted);
               }}
-              onPointerDown={() => setRecentDismissed(false)}
+              onPointerDown={() => setSearchPanelDismissed(false)}
               onCompositionStart={() => setIsComposing(true)}
               onCompositionEnd={(event) => {
                 setQuery(event.currentTarget.value);
                 setIsComposing(false);
+                setSearchPanelDismissed(false);
+                setActiveSuggestion(null);
               }}
               onKeyDown={(event) => {
                 if (
@@ -840,16 +921,34 @@ export function Search() {
                   isComposing ||
                   event.ctrlKey ||
                   event.altKey ||
-                  event.metaKey
+                  event.metaKey ||
+                  (event.shiftKey && event.key.startsWith('Arrow'))
                 )
                   return;
-                if (event.key !== 'Escape') setRecentDismissed(false);
+                if (
+                  suggestions.length > 0 &&
+                  (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+                ) {
+                  event.preventDefault();
+                  setSearchPanelDismissed(false);
+                  const last = suggestions.length - 1;
+                  const next =
+                    event.key === 'ArrowDown'
+                      ? Math.min(activeSuggestionIndex + 1, last)
+                      : activeSuggestionIndex < 0
+                        ? last
+                        : activeSuggestionIndex - 1;
+                  const item = suggestions[next];
+                  setActiveSuggestion(item ? mediaCardRailKey(item) : null);
+                  return;
+                }
                 if (
                   (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
                   !query &&
                   recentSearches.length > 0
                 ) {
                   event.preventDefault();
+                  setSearchPanelDismissed(false);
                   const target = event.key === 'ArrowDown' ? 0 : recentSearches.length - 1;
                   requestAnimationFrame(() => focusRecentEntry(target));
                   return;
@@ -864,6 +963,13 @@ export function Search() {
                     return;
                   }
                   if (event.key === 'Enter') {
+                    const suggestion =
+                      activeSuggestionIndex >= 0 && suggestions[activeSuggestionIndex];
+                    if (suggestion) {
+                      openSuggestion(suggestion);
+                      return;
+                    }
+                    setSearchPanelDismissed(true);
                     flushQuery();
                     recordQuery();
                     resetScroll();
@@ -876,10 +982,11 @@ export function Search() {
                 event.preventDefault();
                 event.stopPropagation();
                 if (event.repeat) return;
-                if (query) {
+                if (showSuggestions || showSuggestionProgress || showRecentSearches) {
+                  setSearchPanelDismissed(true);
+                  setActiveSuggestion(null);
+                } else if (query) {
                   handleClearSearch();
-                } else if (showRecentSearches) {
-                  setRecentDismissed(true);
                 } else {
                   navigateBack();
                 }
@@ -908,7 +1015,6 @@ export function Search() {
                 <button
                   type='button'
                   aria-label='Clear search'
-                  title='Clear search (Esc)'
                   className='flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-white/[0.08] hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25'
                   onClick={handleClearSearch}
                 >
@@ -916,14 +1022,81 @@ export function Search() {
                 </button>
               ) : null}
             </div>
+            {(showSuggestions || showSuggestionProgress) && (
+              <div className={cn(SEARCH_PANEL_CLASS, 'max-w-[30rem]')}>
+                <div
+                  aria-hidden='true'
+                  className='flex h-8 items-center justify-between border-b border-white/[0.07] px-3.5 text-xs font-medium text-zinc-400'
+                >
+                  <span>Top matches</span>
+                  {showSuggestions && <span className='text-zinc-500'>↑ ↓</span>}
+                </div>
+                {showSuggestionProgress ? (
+                  <p role='status' className='px-3.5 py-2.5 text-[13px] text-zinc-400'>
+                    Finding matches…
+                  </p>
+                ) : (
+                  <div
+                    id='search-suggestions'
+                    role='listbox'
+                    aria-label='Top matches'
+                    className='max-h-[min(318px,44vh)] overflow-y-auto overscroll-contain p-1 scrollbar-hide'
+                  >
+                    {suggestions.map((item, index) => (
+                      <button
+                        key={mediaCardRailKey(item)}
+                        id={`search-suggestion-${index}`}
+                        type='button'
+                        role='option'
+                        aria-selected={index === activeSuggestionIndex}
+                        tabIndex={-1}
+                        onMouseDown={keepSearchInputFocus}
+                        onClick={() => openSuggestion(item)}
+                        className={cn(
+                          SEARCH_PANEL_ROW_CLASS,
+                          'group/match relative h-[62px] w-full cursor-pointer gap-3 px-2.5 text-left aria-selected:bg-white/[0.08] aria-selected:before:absolute aria-selected:before:inset-y-4 aria-selected:before:left-0 aria-selected:before:w-0.5 aria-selected:before:rounded-full aria-selected:before:bg-(--accent-nav)',
+                        )}
+                      >
+                        <PosterThumb
+                          poster={item.poster}
+                          mediaType={item.type}
+                          className='h-[54px] w-9 rounded-sm'
+                        />
+                        <span className='min-w-0 flex-1'>
+                          <span
+                            dir='auto'
+                            className='line-clamp-2 text-sm leading-[17px] font-medium break-words text-zinc-100'
+                          >
+                            {item.title}
+                          </span>
+                          <span className='mt-0.5 block truncate text-xs leading-4 text-zinc-300/85'>
+                            {mediaTypeLabel(item.type)}
+                            {item.displayYear ? ` · ${item.displayYear}` : ''}
+                          </span>
+                        </span>
+                        <span aria-hidden='true' className='flex w-11 shrink-0 justify-end'>
+                          {index === activeSuggestionIndex ? (
+                            <kbd className='rounded border border-white/10 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] leading-none text-zinc-300'>
+                              Enter
+                            </kbd>
+                          ) : (
+                            <ChevronRight className='size-4 text-zinc-300 opacity-0 transition-opacity duration-100 group-hover/match:opacity-100 motion-reduce:transition-none' />
+                          )}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {showRecentSearches && (
               <section
                 data-key-capture
                 aria-label='Recent searches'
-                className='absolute inset-x-0 top-full z-30 mt-1.5 overflow-hidden rounded-md border border-white/[0.09] bg-[#09090b] shadow-[0_16px_40px_-8px_rgb(0_0_0/0.9)] animate-surface-in motion-reduce:animate-none'
+                className={cn(SEARCH_PANEL_CLASS, 'max-w-sm')}
               >
-                <div className='flex items-center justify-between border-b border-white/[0.07] px-3 py-2'>
-                  <h2 className='text-[12px] font-medium text-zinc-500'>Recent searches</h2>
+                <div className='flex h-8 items-center justify-between border-b border-white/[0.07] px-3.5'>
+                  <h2 className='text-xs font-medium text-zinc-400'>Recent searches</h2>
                   <button
                     type='button'
                     aria-label='Clear recent searches'
@@ -933,23 +1106,35 @@ export function Search() {
                       void clearRecentSearches();
                       searchInputRef.current?.focus({ preventScroll: true });
                     }}
-                    className='rounded-sm px-1.5 py-0.5 text-[12px] font-medium text-zinc-500 transition-colors duration-100 hover:bg-white/[0.07] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none'
+                    className='-mr-1 rounded-sm px-1.5 py-0.5 text-xs font-medium text-zinc-400 transition-colors duration-100 hover:bg-white/[0.07] hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none'
                   >
                     Clear
                   </button>
                 </div>
                 <ul
                   ref={recentListRef}
-                  className='max-h-[min(248px,38vh)] overflow-y-auto overscroll-contain scrollbar-hide p-1'
+                  className='max-h-[min(232px,38vh)] overflow-y-auto overscroll-contain scrollbar-hide p-1'
                 >
                   {recentSearches.map((entry, index) => (
-                    <li key={entry} className='group/recent flex items-center gap-0.5'>
+                    <li
+                      key={entry}
+                      className='group/recent flex items-center gap-0.5 rounded-sm hover:bg-white/[0.05] focus-within:bg-white/[0.05]'
+                    >
                       <button
                         type='button'
                         onMouseDown={keepSearchInputFocus}
                         data-recent-entry
-                        title={entry}
                         onClick={() => selectRecentSearch(entry)}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          const pointer = event.nativeEvent;
+                          if (
+                            event.button === 2 &&
+                            !('pointerType' in pointer && pointer.pointerType === 'touch')
+                          ) {
+                            removeRecentEntry(entry);
+                          }
+                        }}
                         onKeyDown={(event) => {
                           if (
                             event.defaultPrevented ||
@@ -968,13 +1153,13 @@ export function Search() {
                           else focusRecentEntry(index + (event.key === 'ArrowDown' ? 1 : -1));
                         }}
                         className={cn(
-                          RECENT_SEARCH_ROW_BUTTON_CLASS,
-                          'min-w-0 flex-1 gap-2.5 px-2.5 text-left text-[14px] font-normal',
+                          SEARCH_PANEL_ROW_CLASS,
+                          'h-8 min-w-0 flex-1 gap-2 px-2.5 text-left text-[13px] font-medium hover:bg-transparent focus-visible:ring-1 focus-visible:ring-white/15 focus-visible:ring-inset',
                         )}
                       >
                         <HistoryIcon
                           aria-hidden='true'
-                          className='size-4 shrink-0 text-zinc-500 transition-colors duration-100 group-hover/recent:text-zinc-200 motion-reduce:transition-none'
+                          className='size-3.5 shrink-0 text-zinc-500 transition-colors duration-100 group-hover/recent:text-zinc-300 motion-reduce:transition-none'
                         />
                         <span className='truncate'>{entry}</span>
                       </button>
@@ -983,13 +1168,9 @@ export function Search() {
                         aria-label={`Remove ${entry} from recent searches`}
                         onMouseDown={keepSearchInputFocus}
                         onKeyDown={dismissRecentOnEscape}
-                        onClick={() => {
-                          void removeRecentSearch(entry);
-                          // Keyboard removal unmounts the focused row.
-                          searchInputRef.current?.focus({ preventScroll: true });
-                        }}
+                        onClick={() => removeRecentEntry(entry)}
                         className={cn(
-                          RECENT_SEARCH_ROW_BUTTON_CLASS,
+                          SEARCH_PANEL_ROW_CLASS,
                           'mr-0.5 size-7 shrink-0 justify-center text-zinc-500 opacity-0 transition-opacity duration-100 group-hover/recent:opacity-100 group-focus-within/recent:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 motion-reduce:transition-none',
                         )}
                       >
@@ -1002,7 +1183,8 @@ export function Search() {
             )}
           </div>
           <p id='search-keyboard-hint' className='sr-only'>
-            Enter to search. Down arrow to browse recent searches or results. Escape to clear.
+            Use the arrow keys to choose a match and Enter to open it. Enter without a selection
+            searches all results. Escape dismisses suggestions.
           </p>
 
           <div className='mt-3 flex flex-wrap items-center justify-center gap-2 xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]'>
@@ -1045,29 +1227,35 @@ export function Search() {
                 <DropdownMenuTrigger asChild>
                   <button
                     type='button'
-                    title={activeGenre ? `Filter by genre: ${activeGenre}` : 'Filter by genre'}
+                    aria-label={
+                      activeGenres.length > 1
+                        ? `${activeGenres.length} genres: ${genreLabel}`
+                        : undefined
+                    }
                     className={cn(
                       SEARCH_FACET_BUTTON_CLASS,
                       'min-w-[160px]',
-                      activeGenre ? SEARCH_FACET_ACTIVE_CLASS : SEARCH_FACET_IDLE_CLASS,
+                      genreLabel ? SEARCH_FACET_ACTIVE_CLASS : SEARCH_FACET_IDLE_CLASS,
                     )}
                   >
                     <span className='flex min-w-0 items-center gap-2'>
                       <GenreIcon
-                        genre={activeGenre}
+                        genre={activeGenres.length === 1 ? activeGenres[0] : undefined}
                         className={cn(
                           FACET_ICON_CLASS,
-                          !activeGenre &&
+                          !genreLabel &&
                             'text-zinc-500 transition-colors duration-150 group-hover:text-zinc-300 group-data-[state=open]:text-zinc-200',
                         )}
                       />
                       <span
                         className={cn(
                           'max-w-[120px] truncate',
-                          !activeGenre && 'text-zinc-400 group-hover:text-zinc-200',
+                          !genreLabel && 'text-zinc-400 group-hover:text-zinc-200',
                         )}
                       >
-                        {activeGenre ?? 'Genre'}
+                        {activeGenres.length > 1
+                          ? `${activeGenres.length} genres`
+                          : genreLabel || 'Genre'}
                       </span>
                     </span>
                     <ChevronsUpDown
@@ -1079,9 +1267,11 @@ export function Search() {
                 <DropdownMenuContent
                   align='start'
                   sideOffset={6}
+                  aria-label={`Genres (choose up to ${MAX_SEARCH_GENRES})`}
+                  aria-labelledby={undefined}
                   className='max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-56 scroll-py-1 scrollbar-hide'
                 >
-                  <FacetMenuItem checked={!activeGenre} onSelect={clearGenre}>
+                  <FacetMenuItem checked={!genreLabel} onSelect={clearGenres}>
                     All genres
                   </FacetMenuItem>
                   <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.07]' />
@@ -1131,45 +1321,13 @@ export function Search() {
                           sideOffset={6}
                           className='max-h-[min(22rem,var(--radix-dropdown-menu-content-available-height))] w-56 scroll-py-1 scrollbar-hide'
                         >
-                          {addonGenres.map((genre) => {
-                            const isSelected =
-                              activeGenreFolded !== undefined &&
-                              foldAsciiCase(genre) === activeGenreFolded;
-                            return (
-                              <FacetMenuItem
-                                key={genre}
-                                allowToggle
-                                checked={isSelected}
-                                title={genre}
-                                onSelect={() =>
-                                  isSelected ? clearGenre() : handleGenreChange(genre)
-                                }
-                              >
-                                {genre}
-                              </FacetMenuItem>
-                            );
-                          })}
+                          {addonGenres.map((genre) => renderGenre(genre))}
                         </DropdownMenuSubContent>
                       </DropdownMenuSub>
                       <div aria-hidden='true' className='mx-1 my-1 h-px bg-white/[0.07]' />
                     </>
                   )}
-                  {menuGenres.map((genre) => {
-                    const isSelected =
-                      activeGenreFolded !== undefined && foldAsciiCase(genre) === activeGenreFolded;
-                    return (
-                      <FacetMenuItem
-                        key={genre}
-                        allowToggle
-                        checked={isSelected}
-                        title={genre}
-                        icon={<GenreIcon genre={genre} />}
-                        onSelect={() => (isSelected ? clearGenre() : handleGenreChange(genre))}
-                      >
-                        {genre}
-                      </FacetMenuItem>
-                    );
-                  })}
+                  {menuGenres.map((genre) => renderGenre(genre, true))}
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
@@ -1182,7 +1340,9 @@ export function Search() {
                 <DropdownMenuTrigger asChild>
                   <button
                     type='button'
-                    title={isBrowsing ? 'Select catalog feed' : 'Feeds apply when browsing'}
+                    aria-label={
+                      isBrowsing ? undefined : `${activeFeedLabel}: feeds apply when browsing`
+                    }
                     aria-disabled={!isBrowsing || undefined}
                     onPointerDown={(event) => {
                       if (!isBrowsing) event.preventDefault();
@@ -1273,7 +1433,6 @@ export function Search() {
                     tabIndex={hasActiveFilters ? 0 : -1}
                     aria-hidden={!hasActiveFilters || undefined}
                     aria-label='Reset filters'
-                    title='Reset filters'
                     onClick={handleResetFilters}
                     className='flex h-10 w-10 items-center justify-center rounded-md border border-white/[0.09] bg-[#0c0c0f] text-zinc-400 transition-[color,background-color,border-color,transform] duration-150 hover:border-white/[0.16] hover:bg-[#121216] hover:text-zinc-100 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 motion-reduce:transition-none motion-reduce:active:scale-100'
                   >
@@ -1303,7 +1462,7 @@ export function Search() {
           onKeyDownCapture={moveResultFocus}
         >
           <SearchResults
-            activeGenre={activeGenre}
+            activeGenres={activeGenres}
             errorObj={errorObj}
             fetchNextPage={() => fetchNextPage({ cancelRefetch: false })}
             hasActiveFilters={hasActiveFilters}
@@ -1337,7 +1496,6 @@ export function Search() {
         <button
           type='button'
           aria-label={trimmedQuery ? `Edit search: ${trimmedQuery}` : 'Search titles'}
-          title='Back to search'
           onClick={returnToSearch}
           className='flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-md px-3 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-white/[0.05] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/25'
         >
@@ -1351,7 +1509,6 @@ export function Search() {
             label ? (
               <span
                 key={id}
-                title={label}
                 className='max-w-36 shrink-0 truncate rounded-md bg-(--accent-nav)/[0.14] px-2 py-1 text-[12px] font-medium text-white'
               >
                 {label}
@@ -1373,7 +1530,6 @@ export function Search() {
             <button
               type='button'
               aria-label='Reset filters'
-              title='Reset filters'
               onClick={handleResetFilters}
               className='flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40'
             >

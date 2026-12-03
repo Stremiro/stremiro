@@ -32,17 +32,21 @@ static STREAM_FAMILY_SIZE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 static STREAM_FAMILY_SEASON_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bseason[\s._-]*\d+\b").expect("valid stream family season regex")
 });
-static STREAM_FAMILY_NON_WORD_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("valid stream family non-word regex"));
 /// Emoji/pictograph blocks addons decorate names with, plus joiners and variation selectors.
-const STREAM_PICTOGRAPH_CLASS: &str = r"\x{1F000}-\x{1FAFF}\x{2300}-\x{23FF}\x{2600}-\x{27BF}\x{2B00}-\x{2BFF}\x{200D}\x{20E3}\x{FE0E}\x{FE0F}\x{E0020}-\x{E007F}";
-static STREAM_NON_META_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"[^{STREAM_PICTOGRAPH_CLASS}\s\[\]|]"))
-        .expect("valid stream meta-only regex")
-});
-static STREAM_PICTOGRAPH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("[{STREAM_PICTOGRAPH_CLASS}]+")).expect("valid stream pictograph regex")
-});
+fn is_display_pictograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1F000..=0x1FAFF
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0x200D
+            | 0x20E3
+            | 0xFE0E
+            | 0xFE0F
+            | 0xE0020..=0xE007F
+    )
+}
 static STREAM_BRACKET_PADDING_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"([\[(])\s+|\s+([\])])").expect("valid stream bracket padding regex")
 });
@@ -53,8 +57,9 @@ static STREAM_FILENAME_HINT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static STREAM_CLIP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     // Only release-position markers count; title words before episode/year/quality tokens do not.
+    // Inputs come from `StreamMatchText` which is already lowercased.
     Regex::new(concat!(
-        r"(?i)\b(?:s[0-9]{1,2}(?:e[0-9]{1,4})*|[0-9]{1,2}x[0-9]{1,4}",
+        r"\b(?:s[0-9]{1,2}(?:e[0-9]{1,4})*|[0-9]{1,2}x[0-9]{1,4}",
         r"|(?:19|20)[0-9]{2}|[0-9]{3,4}p|[48]k)\b[^\r\n]*\b(?:sample|trailer|teaser)\b",
         r"|\b(?:sample|trailer|teaser)\.(?:mkv|mp4|avi|webm|mov|m4v|ts|m2ts)\b"
     ))
@@ -79,9 +84,19 @@ fn normalize_stream_family_component(value: &str) -> Option<String> {
                 " "
             }
         });
-    let normalized_lower = normalized.to_ascii_lowercase();
-    let normalized = STREAM_FAMILY_NON_WORD_REGEX.replace_all(&normalized_lower, " ");
-    let component = join_words(normalized.split_whitespace().take(12), '-');
+    let mut component = String::with_capacity(normalized.len().min(64));
+    for word in normalized
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(12)
+    {
+        if !component.is_empty() {
+            component.push('-');
+        }
+        for byte in word.bytes() {
+            component.push(byte.to_ascii_lowercase() as char);
+        }
+    }
     (!component.is_empty()).then_some(component)
 }
 
@@ -222,16 +237,19 @@ fn stream_delivery_kind(stream: &AddonStream, has_http_url: bool) -> StreamDeliv
 /// Covers percent-encoding of every accepted 2,048-character ingress URL.
 pub(crate) const PLAYBACK_URL_MAX_BYTES: usize = 32 * 1024;
 
+pub(crate) fn is_valid_playback_url(parsed: &reqwest::Url) -> bool {
+    parsed.as_str().len() <= PLAYBACK_URL_MAX_BYTES
+        && is_plain_http_url(parsed)
+        && parsed.has_host()
+        && !is_ip_literal_https(parsed)
+}
+
 pub(crate) fn parse_playback_url(input: &str) -> Option<reqwest::Url> {
     if input.len() > PLAYBACK_URL_MAX_BYTES {
         return None;
     }
     let parsed = reqwest::Url::parse(input).ok()?;
-    (parsed.as_str().len() <= PLAYBACK_URL_MAX_BYTES
-        && is_plain_http_url(&parsed)
-        && parsed.has_host()
-        && !is_ip_literal_https(&parsed))
-    .then_some(parsed)
+    is_valid_playback_url(&parsed).then_some(parsed)
 }
 
 fn parse_http_url(input: &str) -> Option<reqwest::Url> {
@@ -240,12 +258,13 @@ fn parse_http_url(input: &str) -> Option<reqwest::Url> {
 }
 
 fn has_playable_stream_source_with_http(stream: &AddonStream, has_http_url: bool) -> bool {
-    stream.content_hash.as_deref().is_some_and(non_blank)
+    has_http_url
+        || stream.content_hash.as_deref().is_some_and(non_blank)
         || stream
             .url
             .as_deref()
             .map(str::trim)
-            .is_some_and(|url| !url.is_empty() && (is_magnet_url(url) || has_http_url))
+            .is_some_and(|url| !url.is_empty() && is_magnet_url(url))
 }
 
 fn is_placeholder_no_stream(stream: &AddonStream) -> bool {
@@ -266,14 +285,16 @@ fn is_placeholder_no_stream(stream: &AddonStream) -> bool {
 /// `last_stream_key`). Real btih/btmh values are far shorter; only hostile payloads reach this.
 const STREAM_HASH_KEY_MAX_CHARS: usize = STREAM_KEY_MAX_CHARS - 16;
 
-fn stream_hash_dedup_key(hash: String, file_idx: Option<u32>) -> String {
-    // Byte length bounds char count from above — a short hash skips the rebuilding collect.
-    let hash: String = if hash.len() <= STREAM_HASH_KEY_MAX_CHARS {
-        hash
-    } else {
-        hash.chars().take(STREAM_HASH_KEY_MAX_CHARS).collect()
-    };
-    format!("h:{}:{}", hash, file_idx.unwrap_or(0))
+fn stream_hash_dedup_key(hash: &str, file_idx: Option<u32>) -> String {
+    use std::fmt::Write as _;
+
+    let mut key = String::with_capacity(hash.len().min(STREAM_HASH_KEY_MAX_CHARS) + 12);
+    key.push_str("h:");
+    for ch in hash.chars().take(STREAM_HASH_KEY_MAX_CHARS) {
+        key.push(ch.to_ascii_lowercase());
+    }
+    let _ = write!(key, ":{}", file_idx.unwrap_or(0));
+    key
 }
 
 pub(crate) fn stream_dedup_key(stream: &AddonStream) -> Option<String> {
@@ -289,7 +310,6 @@ fn stream_content_hash_key(stream: &AddonStream) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty())
-        .map(|h| h.to_ascii_lowercase())
     {
         return Some(stream_hash_dedup_key(hash, stream.file_idx));
     }
@@ -300,7 +320,7 @@ fn stream_content_hash_key(stream: &AddonStream) -> Option<String> {
         .url
         .as_deref()
         .and_then(magnet_xt_hash)
-        .map(|hash| stream_hash_dedup_key(hash, stream.file_idx))
+        .map(|hash| stream_hash_dedup_key(&hash, stream.file_idx))
 }
 
 fn stream_http_dedup_key(parsed: reqwest::Url, file_idx: Option<u32>) -> String {
@@ -348,32 +368,37 @@ fn normalize_stream_dedup_url(mut parsed: reqwest::Url) -> String {
     parsed.set_username("").ok();
     parsed.set_password(None).ok();
     parsed.set_fragment(None);
-    let mut pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(key, _)| {
-            ![
-                "utm_source",
-                "utm_medium",
-                "utm_campaign",
-                "utm_term",
-                "utm_content",
-                "fbclid",
-                "gclid",
-                "msclkid",
-                "ref",
-                "referrer",
-            ]
-            .iter()
-            .any(|tracking_key| key.eq_ignore_ascii_case(tracking_key))
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    pairs.sort_unstable();
-    parsed.query_pairs_mut().clear().extend_pairs(
-        pairs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    );
+    if parsed.query().is_some() {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(key, _)| {
+                ![
+                    "utm_source",
+                    "utm_medium",
+                    "utm_campaign",
+                    "utm_term",
+                    "utm_content",
+                    "fbclid",
+                    "gclid",
+                    "msclkid",
+                    "ref",
+                    "referrer",
+                ]
+                .iter()
+                .any(|tracking_key| key.eq_ignore_ascii_case(tracking_key))
+            })
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        pairs.sort_unstable();
+        parsed.query_pairs_mut().clear().extend_pairs(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    } else {
+        // Saved stream keys hash this same empty query for bare and tracking-only URLs.
+        parsed.set_query(Some(""));
+    }
     parsed.into()
 }
 
@@ -399,7 +424,10 @@ fn stream_resolution(tier: StreamResolutionTier) -> StreamResolution {
 }
 
 fn is_meta_only(value: &str) -> bool {
-    value.len() < 6 || !STREAM_NON_META_REGEX.is_match(value)
+    value.len() < 6
+        || value.chars().all(|ch| {
+            is_display_pictograph(ch) || ch.is_whitespace() || matches!(ch, '[' | ']' | '|')
+        })
 }
 
 fn looks_like_filename(value: &str) -> bool {
@@ -447,6 +475,8 @@ fn get_display_lines(stream: &AddonStream) -> (&str, Cow<'_, str>) {
 }
 
 fn format_stream_size_label(size_bytes: Option<u64>) -> Option<String> {
+    use std::fmt::Write as _;
+
     let size_bytes = size_bytes?;
     for (unit, scale) in [
         ("TB", 1_u64 << 40),
@@ -456,8 +486,13 @@ fn format_stream_size_label(size_bytes: Option<u64>) -> Option<String> {
     ] {
         if size_bytes >= scale {
             // Display-only; precision loss past 2^53 only affects the fractional digit.
-            let amount = format!("{:.1}", size_bytes as f64 / scale as f64);
-            return Some(format!("{}{unit}", amount.trim_end_matches(".0")));
+            let mut label = String::with_capacity(8);
+            let _ = write!(label, "{:.1}", size_bytes as f64 / scale as f64);
+            if label.ends_with(".0") {
+                label.truncate(label.len() - 2);
+            }
+            label.push_str(unit);
+            return Some(label);
         }
     }
     Some(format!("{size_bytes}B"))
@@ -469,22 +504,49 @@ fn strip_display_pictographs(value: &str) -> Cow<'_, str> {
     let is_display_edge = |c: char| matches!(c, '|' | '·' | '•' | '-' | ':') || c.is_whitespace();
     let trimmed = value.trim_matches(is_display_edge);
     let mut previous_space = false;
-    let needs_spacing = trimmed.chars().any(|character| {
-        let whitespace = character.is_whitespace();
-        let needs_spacing = whitespace && (character != ' ' || previous_space);
+    let mut needs_spacing = false;
+    let mut has_pictograph = false;
+    let mut has_brackets = false;
+    for ch in trimmed.chars() {
+        let whitespace = ch.is_whitespace();
+        if whitespace && (ch != ' ' || previous_space) {
+            needs_spacing = true;
+        }
         previous_space = whitespace;
-        needs_spacing
-    });
-    if !needs_spacing
-        && !STREAM_PICTOGRAPH_REGEX.is_match(trimmed)
-        && !STREAM_BRACKET_PADDING_REGEX.is_match(trimmed)
-        && !STREAM_EMPTY_BRACKETS_REGEX.is_match(trimmed)
-    {
+        if !ch.is_ascii() && is_display_pictograph(ch) {
+            has_pictograph = true;
+        } else if matches!(ch, '[' | ']' | '(' | ')') {
+            has_brackets = true;
+        }
+    }
+    if !needs_spacing && !has_pictograph && !has_brackets {
         return Cow::Borrowed(trimmed);
     }
-    let spaced = STREAM_PICTOGRAPH_REGEX.replace_all(trimmed, " ");
-    let unpadded = STREAM_BRACKET_PADDING_REGEX.replace_all(&spaced, "${1}${2}");
-    let cleaned = STREAM_EMPTY_BRACKETS_REGEX.replace_all(&unpadded, " ");
+    let spaced: Cow<'_, str> = if has_pictograph {
+        let mut out = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            if is_display_pictograph(ch) {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let cleaned: Cow<'_, str> = if has_brackets {
+        let unpadded = STREAM_BRACKET_PADDING_REGEX.replace_all(&spaced, "${1}${2}");
+        match STREAM_EMPTY_BRACKETS_REGEX.replace_all(&unpadded, " ") {
+            Cow::Borrowed(_) => unpadded,
+            Cow::Owned(owned) => Cow::Owned(owned),
+        }
+    } else {
+        spaced
+    };
+    if !needs_spacing && !has_pictograph && matches!(cleaned, Cow::Borrowed(_)) {
+        return Cow::Borrowed(trimmed);
+    }
     Cow::Owned(join_words(
         cleaned.trim_matches(is_display_edge).split_whitespace(),
         ' ',
@@ -498,17 +560,28 @@ fn stream_audio_evidence(stream: &AddonStream, flags: StreamFlags) -> (bool, boo
         .into_iter()
         .flatten()
     {
-        for (range, language) in bracketed_language_tags(text).chain(flag_language_tags(text)) {
-            if !language_mention_is_audio(&text[range.end..]) {
-                continue;
-            }
-            if languages[..language_tag_count].contains(&language) {
-                continue;
+        let mut push_language = |range: std::ops::Range<usize>, language: &'static str| -> bool {
+            if !language_mention_is_audio(&text[range.end..])
+                || languages[..language_tag_count].contains(&language)
+            {
+                return false;
             }
             languages[language_tag_count] = language;
             language_tag_count += 1;
-            if language_tag_count == languages.len() {
-                break 'fields;
+            language_tag_count == languages.len()
+        };
+        if text.as_bytes().iter().any(|&b| b == b'[' || b == b'(') {
+            for (range, language) in bracketed_language_tags(text) {
+                if push_language(range, language) {
+                    break 'fields;
+                }
+            }
+        }
+        if !text.is_ascii() {
+            for (range, language) in flag_language_tags(text) {
+                if push_language(range, language) {
+                    break 'fields;
+                }
             }
         }
     }
@@ -647,9 +720,12 @@ fn prepared_stream_key(
     source_id: &str,
     http_url: Option<reqwest::Url>,
 ) -> Option<String> {
-    let direct_url = http_url.as_ref().map(|parsed| parsed.as_str().to_string());
-    let content_key = stream_content_hash_key(stream)
-        .or_else(|| http_url.map(|parsed| stream_http_dedup_key(parsed, stream.file_idx)))?;
+    let content_key = stream_content_hash_key(stream).or_else(|| {
+        http_url
+            .clone()
+            .map(|parsed| stream_http_dedup_key(parsed, stream.file_idx))
+    })?;
+    let direct_url = http_url.as_ref().map(reqwest::Url::as_str);
     let mut headers = stream.request_headers();
     canonicalize_header_identity(&mut headers);
     let mut hasher = Sha256::new();
@@ -794,7 +870,7 @@ pub(crate) fn build_addon_source_priority_map<'a>(
 ) -> HashMap<String, u32> {
     let addons = addons.into_iter();
     let total = u32::try_from(addons.len()).unwrap_or(u32::MAX);
-    let mut priorities = HashMap::new();
+    let mut priorities = HashMap::with_capacity(addons.len());
 
     for (idx, addon) in addons.enumerate() {
         // Instance ids are the ordering key — addons sharing a display name keep independent ranks.
@@ -907,7 +983,10 @@ pub(crate) fn stream_resolution_priority(
     ]
     .into_iter()
     .flatten()
-    .any(|text| STREAM_CLIP_REGEX.is_match(text));
+    .any(|text| {
+        (text.contains("sample") || text.contains("trailer") || text.contains("teaser"))
+            && STREAM_CLIP_REGEX.is_match(text)
+    });
     let viability = match stream.presentation.delivery_kind {
         _ if is_clip => 0,
         StreamDeliveryKind::Cached => 4,

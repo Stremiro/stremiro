@@ -1,6 +1,8 @@
 import {
+  notifyManager,
   type QueryClient,
   type QueryKey,
+  useIsMutating,
   useMutation,
   useMutationState,
   useQuery,
@@ -12,7 +14,6 @@ import {
   getListErrorMessage,
   type Episode,
   type EpisodesWatchedResult,
-  type EpisodeWatchStatusChange,
   type LibraryFilters,
   type MediaItem,
   type ProfileLibrary,
@@ -50,7 +51,7 @@ import {
   WATCH_HISTORY_STALE_TIME_MS,
   WATCH_STATUSES_QUERY_KEY,
 } from '@/lib/query-invalidation';
-import { formatEpisodeHeading, isSeriesLikeMediaType, pluralize, withFinally } from '@/lib/utils';
+import { formatEpisodeHeading, isSeriesLikeMediaType, pluralize } from '@/lib/utils';
 
 const LIBRARY_STALE_TIME = 1000 * 60 * 5;
 const WATCH_STATUSES_STALE_TIME = 1000 * 60 * 5;
@@ -137,49 +138,17 @@ interface UseRemoveFromContinueWatchingOptions {
   mediaType?: string | null;
 }
 
-// Undo replays the removed rows as one bounded write; the backend generation
-// guard drops any saves that were in flight across the delete.
-async function restoreWatchProgressRows(rows: WatchProgress[], invalidate: () => Promise<void>) {
-  try {
-    await api.saveWatchProgressBatch(rows);
-  } catch {
-    toast.error('Could not restore watch history');
-  } finally {
-    await invalidate();
-  }
-}
-
-// Re-deletes what the mark created, then replays the rows it replaced or removed.
-async function revertEpisodesWatched(
-  item: MediaItem,
-  episodes: readonly Episode[],
-  watched: boolean,
-  previousRows: WatchProgress[],
-  statusChange: EpisodeWatchStatusChange | null,
+async function runUndoAction(
+  work: () => Promise<unknown>,
+  errorMessage: string | ((error: unknown) => string),
   invalidate: () => Promise<void>,
 ) {
   try {
-    if (watched) await api.setEpisodesWatched(item, episodes, false);
-    if (previousRows.length > 0) await api.saveWatchProgressBatch(previousRows);
-    if (statusChange) await api.setWatchStatus(item, statusChange.previousStatus);
-  } catch {
-    toast.error('Could not undo the season change');
+    await work();
+  } catch (error) {
+    toast.error(typeof errorMessage === 'function' ? errorMessage(error) : errorMessage);
   } finally {
     await invalidate();
-  }
-}
-
-async function restoreContinueWatchingTitle(
-  id: string,
-  type: string,
-  refreshRail: () => Promise<void>,
-) {
-  try {
-    await api.setContinueWatchingDismissed(id, type, false);
-  } catch {
-    toast.error('Could not restore Continue Watching');
-  } finally {
-    await refreshRail();
   }
 }
 
@@ -241,7 +210,7 @@ export function watchTitleKey(row: Pick<WatchProgress, 'id' | 'type_'>): string 
   return `${row.type_}:${row.id}`;
 }
 
-function restoreCachedWatchHistory(
+export function restoreCachedWatchHistory(
   queryClient: QueryClient,
   context: CachedHistoryRemoval | undefined,
 ) {
@@ -279,13 +248,6 @@ export function removeCachedContinueWatchingTitle(
     (entry) => entry.id === itemId && isSameMediaKind(entry.type_, mediaType),
     true,
   );
-}
-
-export function restoreCachedContinueWatchingTitle(
-  queryClient: QueryClient,
-  context: CachedHistoryRemoval | undefined,
-) {
-  restoreCachedWatchHistory(queryClient, context);
 }
 
 function syncCachedContinueWatchingProgress(
@@ -366,6 +328,7 @@ export function useResumeRail(localToday: string | undefined, localTodayMs: numb
         queryKey: resumeRailQueryKey(localToday),
         exact: true,
       });
+      if (query?.state.data !== undefined) return api.getResumeRail(localToday, localTodayMs);
       const request = query?.promise;
       const progressEpoch = getWatchProgressEpoch();
       return api.getResumeRail(localToday, localTodayMs, (snapshot) => {
@@ -494,24 +457,23 @@ export function removeCachedProfileLibraryItems(
   queryClient: QueryClient,
   ids: ReadonlySet<string>,
 ) {
-  const queries = { queryKey: PROFILE_LIBRARY_QUERY_KEY };
-  const previous = queryClient
-    .getQueriesData<ProfileLibrary>(queries)
-    .flatMap(([queryKey, data]) =>
-      data?.allIds.some((id) => ids.has(id))
-        ? [{ queryKey, snapshot: data.items, allIds: data.allIds }]
-        : [],
-    );
-  queryClient.setQueriesData<ProfileLibrary>(queries, (current) =>
-    current
-      ? {
+  return notifyManager.batch(() => {
+    const previous: ProfileLibraryRemoval[] = [];
+    for (const { queryKey } of queryClient
+      .getQueryCache()
+      .findAll({ queryKey: PROFILE_LIBRARY_QUERY_KEY })) {
+      queryClient.setQueryData<ProfileLibrary>(queryKey, (current) => {
+        if (!current?.allIds.some((id) => ids.has(id))) return undefined;
+        previous.push({ queryKey, snapshot: current.items, allIds: current.allIds });
+        return {
           ...current,
           items: current.items.filter((entry) => !ids.has(entry.id)),
           allIds: current.allIds.filter((id) => !ids.has(id)),
-        }
-      : current,
-  );
-  return previous;
+        };
+      });
+    }
+    return previous;
+  });
 }
 
 function restoreCachedProfileLibraryItems(
@@ -597,10 +559,7 @@ function restoreCachedLibraryItems(
 export function useToggleLibraryItem(options: UseMediaCollectionActionsOptions) {
   const queryClient = useQueryClient();
   const mutationKey = ['library-membership', options.item?.id] as const;
-  const pending = useMutationState({
-    filters: { mutationKey, exact: true, status: 'pending' },
-    select: (mutation) => mutation.state.variables as UseMediaCollectionActionsOptions,
-  });
+  const isPending = useIsMutating({ mutationKey, exact: true }) > 0;
 
   const mutation = useMutation<
     MediaItem | null,
@@ -663,17 +622,11 @@ export function useToggleLibraryItem(options: UseMediaCollectionActionsOptions) 
 
   return {
     ...mutation,
-    isPending: pending.length > 0,
+    isPending,
     mutate: () => {
       if (queryClient.isMutating({ mutationKey, exact: true }) === 0) {
         mutation.mutate(options);
       }
-    },
-    mutateAsync: () => {
-      if (queryClient.isMutating({ mutationKey, exact: true }) > 0) {
-        return Promise.reject(new Error('Library update already in progress'));
-      }
-      return mutation.mutateAsync(options);
     },
   };
 }
@@ -876,14 +829,12 @@ export function useBulkRemoveFromList() {
       toastRemovedWithUndo(
         `Removed ${pluralize(entries.length, 'title')} from list`,
         entries.length > 0,
-        async () => {
-          await withFinally(
-            api.restoreListItems(listId, entries).catch((error: unknown) => {
-              toast.error(getListErrorMessage(error) ?? 'Could not restore list titles');
-            }),
+        () =>
+          runUndoAction(
+            () => api.restoreListItems(listId, entries),
+            (error) => getListErrorMessage(error) ?? 'Could not restore list titles',
             () => invalidateListQueries(queryClient, { membershipOnly: true }),
-          );
-        },
+          ),
       );
     },
     onSettled: () => reconcileCollectionQueries(queryClient, 'list-membership'),
@@ -906,7 +857,12 @@ export function useBulkRemoveFromWatchHistory() {
       toastRemovedWithUndo(
         `Removed ${pluralize(items.length, 'title')} from history`,
         rows.length > 0,
-        () => restoreWatchProgressRows(rows, () => invalidatePlaybackHistoryQueries(queryClient)),
+        () =>
+          runUndoAction(
+            () => api.saveWatchProgressBatch(rows),
+            'Could not restore watch history',
+            () => invalidatePlaybackHistoryQueries(queryClient),
+          ),
       );
     },
     onSettled: () => invalidatePlaybackHistoryQueries(queryClient),
@@ -944,8 +900,10 @@ export function useRemoveFromWatchHistory({
         'Removed from watch history',
         removedRows.length > 0,
         () =>
-          restoreWatchProgressRows(removedRows, () =>
-            invalidatePlaybackHistoryQueries(queryClient, itemId),
+          runUndoAction(
+            () => api.saveWatchProgressBatch(removedRows),
+            'Could not restore watch history',
+            () => invalidatePlaybackHistoryQueries(queryClient, itemId),
           ),
         itemTitle,
       );
@@ -981,14 +939,16 @@ export function useRemoveFromContinueWatching({
       normalizedMediaType
         ? removeCachedContinueWatchingTitle(queryClient, itemId, normalizedMediaType)
         : undefined,
-    onSuccess: (dismissedType, _variables, context) => {
+    onSuccess: (dismissedType) => {
       toastRemovedWithUndo(
         'Removed from Continue Watching',
         true,
-        () => {
-          restoreCachedWatchHistory(queryClient, context);
-          return restoreContinueWatchingTitle(itemId, dismissedType, refreshRail);
-        },
+        () =>
+          runUndoAction(
+            () => api.setContinueWatchingDismissed(itemId, dismissedType, false),
+            'Could not restore Continue Watching',
+            refreshRail,
+          ),
         itemTitle,
       );
     },
@@ -1002,21 +962,17 @@ export function useRemoveFromContinueWatching({
   });
 }
 
-interface UseToggleEpisodeWatchedOptions {
-  item?: (MediaItem & { episodes?: readonly Episode[] }) | null;
-}
-
 interface EpisodesWatchedVariables {
   episodes: readonly Episode[];
   watched: boolean;
+  seasonAction?: true;
   /** Undo-toast title override for partial-season actions. */
   label?: string;
 }
 
 // Variables paint instant watched checks; only Rust creates durable rows.
-function useEpisodesWatchedMutation(
-  item: UseToggleEpisodeWatchedOptions['item'],
-  seasonAction: boolean,
+export function useSetEpisodesWatched(
+  item: (MediaItem & { episodes?: readonly Episode[] }) | null | undefined,
 ) {
   const queryClient = useQueryClient();
   const progressKey = titleWatchProgressQueryKey(item?.id);
@@ -1067,7 +1023,10 @@ function useEpisodesWatchedMutation(
       });
       return { previous };
     },
-    onSuccess: ([progress, previousRows, statusChange], { episodes, watched, label }) => {
+    onSuccess: (
+      [progress, previousRows, statusChange],
+      { episodes, watched, seasonAction, label },
+    ) => {
       queryClient.setQueryData<TitleWatchProgress>(progressKey, progress);
       if (item) syncCachedContinueWatchingProgress(queryClient, item, progress);
       if (seasonAction && item) {
@@ -1075,8 +1034,15 @@ function useEpisodesWatchedMutation(
           label ?? (watched ? 'Season marked as watched' : 'Season marked as unwatched'),
           true,
           () =>
-            revertEpisodesWatched(item, episodes, watched, previousRows, statusChange, () =>
-              invalidatePlaybackHistoryQueries(queryClient, item.id, { libraryChanged: true }),
+            runUndoAction(
+              async () => {
+                if (watched) await api.setEpisodesWatched(item, episodes, false);
+                if (previousRows.length > 0) await api.saveWatchProgressBatch(previousRows);
+                if (statusChange) await api.setWatchStatus(item, statusChange.previousStatus);
+              },
+              'Could not undo the season change',
+              () =>
+                invalidatePlaybackHistoryQueries(queryClient, item.id, { libraryChanged: true }),
             ),
           pluralize(episodes.length, 'episode'),
         );
@@ -1103,14 +1069,6 @@ function useEpisodesWatchedMutation(
         libraryChanged: !!result?.[2] || error != null,
       }),
   });
-}
-
-export function useToggleEpisodeWatched({ item }: UseToggleEpisodeWatchedOptions) {
-  return useEpisodesWatchedMutation(item, false);
-}
-
-export function useMarkSeasonWatched({ item }: UseToggleEpisodeWatchedOptions) {
-  return useEpisodesWatchedMutation(item, true);
 }
 
 const collectionReconciliationTimers = new WeakMap<

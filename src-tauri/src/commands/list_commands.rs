@@ -408,11 +408,7 @@ pub async fn remove_from_list(
 
 #[command]
 pub async fn get_lists(app: AppHandle) -> Result<Vec<UserListWithItems>, ListError> {
-    run_typed_store_op(move || {
-        let store = super::open_store(&app, LISTS_STORE_FILE)?;
-        Ok(read_lists(&store)?)
-    })
-    .await
+    super::with_store(app, LISTS_STORE_FILE, |store| Ok(read_lists(&store)?)).await
 }
 
 #[command]
@@ -421,8 +417,7 @@ pub async fn get_list_summaries(
     item_id: Option<String>,
 ) -> Result<Vec<UserListSummary>, ListError> {
     let item_id = item_id.as_deref().and_then(normalize_media_id);
-    run_typed_store_op(move || {
-        let store = super::open_store(&app, LISTS_STORE_FILE)?;
+    super::with_store(app, LISTS_STORE_FILE, move |store| {
         let lists = read_and_repair_lists_with(
             &store,
             |store, key| {

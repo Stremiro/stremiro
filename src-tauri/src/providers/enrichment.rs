@@ -1,15 +1,14 @@
 use super::fetch_policy::{cooldown_from_now, retry_after_delay, unix_now_secs};
 use super::ttl_cache::{hash_segment, InFlight, TtlCache};
-use super::{lock_or_recover, read_bounded_body, DiskEnvelope};
+use super::{lock_or_recover, read_bounded_body};
 use reqwest::{Client, RequestBuilder, StatusCode};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// External metadata/id services sharing one transport, cache and policy.
 /// Scoped to these fixed providers - this is not a general request framework.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     Arm,
     Kitsu,
@@ -79,18 +78,22 @@ static DISK_GATE: Mutex<()> = Mutex::new(());
 struct CachedBody {
     bytes: Arc<[u8]>,
     expires_at: SystemTime,
+    persisted_to_disk: bool,
 }
+
+type CompactBody = fn(Vec<u8>) -> Result<Vec<u8>, String>;
 
 /// One managed enrichment transport: bounded memory + disk caches, per-key
 /// single-flight, per-source pacing and cooldowns. Fixed provider roots only.
 pub(crate) struct EnrichmentClient {
     client: LazyLock<reqwest::Result<Client>>,
+    #[cfg(test)]
     base_urls: [String; 4],
     cache: TtlCache<Arc<CachedBody>>,
     failures: TtlCache<String>,
     disk_dir: Option<PathBuf>,
     in_flight: InFlight,
-    cooldowns: Mutex<HashMap<Source, Instant>>,
+    cooldowns: Mutex<[Option<Instant>; 4]>,
     gates: [tokio::sync::Mutex<Instant>; 4],
 }
 
@@ -100,15 +103,26 @@ impl EnrichmentClient {
         self.failures.purge_expired();
         let mut cooldowns = lock_or_recover(&self.cooldowns);
         let now = Instant::now();
-        cooldowns.retain(|_, until| *until > now);
-        if cooldowns.is_empty() {
-            cooldowns.shrink_to_fit();
+        for slot in cooldowns.iter_mut() {
+            if slot.is_some_and(|until| until <= now) {
+                *slot = None;
+            }
         }
+    }
+
+    /// Evicts RAM copies that are safely backed on disk when the app is idle in tray.
+    /// Diskless clients (or entries whose disk write failed) retain their memory entries.
+    pub(crate) fn trim_idle_memory(&self) {
+        if self.disk_dir.is_none() {
+            return;
+        }
+        self.cache.retain(|entry| !entry.persisted_to_disk);
     }
 
     pub(crate) fn new(cache_dir: Option<PathBuf>) -> Self {
         Self {
             client: LazyLock::new(|| super::build_provider_http_client(Some(2))),
+            #[cfg(test)]
             base_urls: [
                 Source::Arm.base_url().to_string(),
                 Source::Kitsu.base_url().to_string(),
@@ -119,7 +133,7 @@ impl EnrichmentClient {
             failures: TtlCache::new(FAILURE_ENTRIES, FAILURE_TTL, FAILURE_TTL),
             disk_dir: cache_dir.map(|dir| dir.join("enrichment-v1")),
             in_flight: InFlight::default(),
-            cooldowns: Mutex::new(HashMap::new()),
+            cooldowns: Mutex::new([None; 4]),
             gates: std::array::from_fn(|_| tokio::sync::Mutex::new(Instant::now())),
         }
     }
@@ -130,7 +144,14 @@ impl EnrichmentClient {
     }
 
     pub(crate) fn base_url(&self, source: Source) -> &str {
-        &self.base_urls[source.index()]
+        #[cfg(test)]
+        {
+            &self.base_urls[source.index()]
+        }
+        #[cfg(not(test))]
+        {
+            source.base_url()
+        }
     }
 
     fn http_client(&self) -> Result<&Client, String> {
@@ -164,15 +185,16 @@ impl EnrichmentClient {
 
     #[cfg(test)]
     pub(crate) fn cooldown_until(&self, source: Source) -> Option<Instant> {
-        lock_or_recover(&self.cooldowns).get(&source).copied()
+        lock_or_recover(&self.cooldowns)[source.index()]
     }
 
     fn cooling_down(&self, source: Source) -> bool {
         let mut cooldowns = lock_or_recover(&self.cooldowns);
-        match cooldowns.get(&source) {
-            Some(until) if *until > Instant::now() => true,
+        let slot = &mut cooldowns[source.index()];
+        match *slot {
+            Some(until) if until > Instant::now() => true,
             Some(_) => {
-                cooldowns.remove(&source);
+                *slot = None;
                 false
             }
             None => false,
@@ -181,8 +203,8 @@ impl EnrichmentClient {
 
     fn note_cooldown(&self, source: Source, until: Instant) {
         let mut cooldowns = lock_or_recover(&self.cooldowns);
-        let entry = cooldowns.entry(source).or_insert(until);
-        *entry = (*entry).max(until);
+        let slot = &mut cooldowns[source.index()];
+        *slot = Some(slot.map_or(until, |existing| existing.max(until)));
     }
 
     fn cached(&self, key: &str) -> Option<Arc<CachedBody>> {
@@ -201,7 +223,7 @@ impl EnrichmentClient {
         request: impl FnOnce() -> Result<RequestBuilder, String> + Send,
         decode: impl Fn(&[u8]) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
-        self.load_compacted(key, source, request, MAX_BODY_BYTES, Ok, decode)
+        self.load_compacted(key, source, request, MAX_BODY_BYTES, None, decode)
             .await
     }
 
@@ -214,7 +236,7 @@ impl EnrichmentClient {
         source: Source,
         request: impl FnOnce() -> Result<RequestBuilder, String> + Send,
         max_body: usize,
-        compact: impl Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + 'static,
+        compact: Option<CompactBody>,
         decode: impl Fn(&[u8]) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
         if let Some(hit) = self.cached(key) {
@@ -236,6 +258,7 @@ impl EnrichmentClient {
             let entry = Arc::new(CachedBody {
                 bytes: body,
                 expires_at,
+                persisted_to_disk: true,
             });
             let value = decode(&entry.bytes).map(|(value, is_empty)| (entry, value, is_empty));
             if let Ok((entry, value, is_empty)) = value {
@@ -271,17 +294,17 @@ impl EnrichmentClient {
         // Compaction parses, filters, and rewrites up to `max_body` bytes of
         // JSON on one thread — blocking work, so it joins disk IO on the
         // blocking pool instead of the runtime worker.
-        let fetched = match fetched {
-            Ok(body) => tokio::task::spawn_blocking(move || {
+        let fetched = match (fetched, compact) {
+            (Ok(body), Some(compact)) => tokio::task::spawn_blocking(move || {
                 let body = compact(body)?;
                 if body.len() > MAX_BODY_BYTES {
                     return Err(TOO_LARGE_ERROR.to_string());
                 }
-                Ok(Arc::<[u8]>::from(body))
+                Ok(body)
             })
             .await
             .unwrap_or_else(|error| Err(format!("compaction task failed: {error}"))),
-            Err(error) => Err(error),
+            (fetched, _) => fetched,
         };
         let failed = |error: String| {
             crate::operational_log::log_warn(
@@ -294,27 +317,26 @@ impl EnrichmentClient {
                 .put(&failure_key, error.clone(), true, || true);
             Err(error)
         };
-        match fetched {
-            Ok(body) => match decode(&body) {
-                Ok((value, is_empty)) => {
-                    // The producer stamp is assigned only once
-                    // definitive-empty is known; memory and disk share it.
-                    let expires_at =
-                        SystemTime::now() + if is_empty { EMPTY_TTL } else { FULL_TTL };
-                    self.cache.put(
-                        key,
-                        Arc::new(CachedBody {
-                            bytes: body.clone(),
-                            expires_at,
-                        }),
-                        is_empty,
-                        || true,
-                    );
-                    self.write_disk(key, body, expires_at).await;
-                    Ok(value)
-                }
-                Err(error) => failed(error),
-            },
+        match fetched
+            .and_then(|body| decode(&body).map(|(value, is_empty)| (body, value, is_empty)))
+        {
+            Ok((body, value, is_empty)) => {
+                let body = Arc::<[u8]>::from(body);
+                // Memory and disk share the original expiry.
+                let expires_at = SystemTime::now() + if is_empty { EMPTY_TTL } else { FULL_TTL };
+                let persisted_to_disk = self.write_disk(key, body.clone(), expires_at).await;
+                self.cache.put(
+                    key,
+                    Arc::new(CachedBody {
+                        bytes: body,
+                        expires_at,
+                        persisted_to_disk,
+                    }),
+                    is_empty,
+                    || true,
+                );
+                Ok(value)
+            }
             Err(error) => failed(error),
         }
     }
@@ -389,9 +411,13 @@ impl EnrichmentClient {
     async fn read_disk(&self, key: &str) -> Option<(Arc<[u8]>, SystemTime)> {
         let path = self.disk_path(key)?;
         let key = key.to_string();
-        tokio::task::spawn_blocking(move || read_disk_envelope(&path, &key))
-            .await
-            .ok()?
+        tokio::task::spawn_blocking(move || {
+            super::read_disk_envelope(&DISK_POLICY, &path, Some(&key), |raw| {
+                Some(Arc::from(raw.as_bytes()))
+            })
+        })
+        .await
+        .ok()?
     }
 
     fn disk_path(&self, key: &str) -> Option<PathBuf> {
@@ -402,48 +428,37 @@ impl EnrichmentClient {
         )
     }
 
-    async fn write_disk(&self, key: &str, body: Arc<[u8]>, expires_at: SystemTime) {
+    async fn write_disk(&self, key: &str, body: Arc<[u8]>, expires_at: SystemTime) -> bool {
         let Some(path) = self.disk_path(key) else {
-            return;
+            return false;
         };
         let key = key.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
-            let response = serde_json::from_slice(&body).ok()?;
-            let bytes = serde_json::to_vec(&DiskEnvelope {
-                key: Some(key),
-                expires_at,
-                response,
-            })
-            .ok()?;
-            (bytes.len() <= DISK_MAX_BYTES)
-                .then(|| write_disk_envelope(&path, &bytes))
-                .flatten()
+        tokio::task::spawn_blocking(move || {
+            super::write_disk_envelope(&DISK_POLICY, &path, Some(key), &body, expires_at, || true)
+                .is_some()
         })
-        .await;
+        .await
+        .unwrap_or(false)
     }
 }
 
-fn read_disk_envelope(path: &Path, key: &str) -> Option<(Arc<[u8]>, SystemTime)> {
-    let bytes = {
-        let _guard = lock_or_recover(&DISK_GATE);
-        super::read_cache_file(path, DISK_MAX_BYTES)?
-    };
-    let envelope: DiskEnvelope = serde_json::from_slice(&bytes).ok()?;
-    if envelope.key.as_deref() != Some(key) || envelope.response.get().len() > MAX_BODY_BYTES {
-        return None;
-    }
-    let remaining = envelope.expires_at.duration_since(SystemTime::now()).ok()?;
-    // A farther-future stamp than the producer TTL is forged - reject it.
-    if remaining > FULL_TTL {
-        return None;
-    }
-    Some((
-        Arc::from(envelope.response.get().as_bytes()),
-        envelope.expires_at,
-    ))
+const DISK_POLICY: super::DiskCachePolicy = super::DiskCachePolicy {
+    gate: &DISK_GATE,
+    max_file_bytes: DISK_MAX_BYTES,
+    max_body_bytes: MAX_BODY_BYTES,
+    max_entries: DISK_MAX_ENTRIES,
+    max_ttl: FULL_TTL,
+};
+
+#[cfg(test)]
+fn read_disk_envelope(path: &std::path::Path, key: &str) -> Option<(Arc<[u8]>, SystemTime)> {
+    super::read_disk_envelope(&DISK_POLICY, path, Some(key), |raw| {
+        Some(Arc::from(raw.as_bytes()))
+    })
 }
 
-fn write_disk_envelope(path: &Path, bytes: &[u8]) -> Option<()> {
+#[cfg(test)]
+fn write_disk_envelope(path: &std::path::Path, bytes: &[u8]) -> Option<()> {
     let _guard = lock_or_recover(&DISK_GATE);
     super::write_cache_file(path, bytes, DISK_MAX_ENTRIES)
 }

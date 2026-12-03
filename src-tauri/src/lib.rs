@@ -58,20 +58,13 @@ pub fn run() {
         .manage(commands::calendar_commands::CalendarScheduleCache::default())
         .manage(commands::stream_commands::StreamRequestRegistry::default())
         .setup(|app| {
-            if let Some(icon) = app.default_window_icon().cloned() {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.set_icon(icon);
-                }
-            }
-
             let handle = app.handle().clone();
+            let cache_dir = app.path().app_cache_dir().ok();
             app.manage(PlaybackStateService::new());
             app.manage(PendingAppUpdate::default());
-            app.manage(AddonResourceClient::with_subtitle_cache_dir(
-                app.path().app_cache_dir().ok(),
-            ));
+            app.manage(AddonResourceClient::with_subtitle_cache_dir(cache_dir.clone()));
             app.manage(crate::providers::enrichment::EnrichmentClient::new(
-                app.path().app_cache_dir().ok(),
+                cache_dir,
             ));
 
             commands::app_shell_commands::accept_app_link(
@@ -107,7 +100,6 @@ pub fn run() {
             commands::app_shell_commands::is_start_hidden,
             commands::app_shell_commands::frontend_first_frame_ready,
             commands::app_links::resolve_app_link,
-            commands::app_update_commands::get_current_app_version,
             commands::app_update_commands::get_app_release_notes,
             commands::app_update_commands::check_for_app_update,
             commands::app_update_commands::download_app_update,

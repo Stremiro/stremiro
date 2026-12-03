@@ -263,6 +263,13 @@ fn recent_activity(at: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
     })
 }
 
+fn is_active_cooldown(cooldown_until: Option<u64>, now_ms: u64, max_cooldown_ms: u64) -> bool {
+    cooldown_until.is_some_and(|cooldown_until| {
+        cooldown_until > now_ms
+            && cooldown_until <= now_ms.saturating_add(max_cooldown_ms + REPUTATION_FUTURE_SKEW_MS)
+    })
+}
+
 pub(super) fn score_source_health_priority(
     snapshot: Option<&PlaybackSourceHealthSnapshot>,
     now_ms: u64,
@@ -271,11 +278,11 @@ pub(super) fn score_source_health_priority(
         return DEFAULT_SOURCE_HEALTH_PRIORITY;
     };
 
-    if snapshot.cooldown_until.is_some_and(|cooldown_until| {
-        cooldown_until > now_ms
-            && cooldown_until
-                <= now_ms.saturating_add(SOURCE_HEALTH_MAX_COOLDOWN_MS + REPUTATION_FUTURE_SKEW_MS)
-    }) {
+    if is_active_cooldown(
+        snapshot.cooldown_until,
+        now_ms,
+        SOURCE_HEALTH_MAX_COOLDOWN_MS,
+    ) {
         return 0;
     }
 
@@ -338,11 +345,11 @@ pub(super) fn score_stream_family_priority(
         snapshot.last_failure_episode,
     );
 
-    if snapshot.cooldown_until.is_some_and(|cooldown_until| {
-        cooldown_until > now_ms
-            && cooldown_until
-                <= now_ms.saturating_add(STREAM_FAMILY_MAX_COOLDOWN_MS + REPUTATION_FUTURE_SKEW_MS)
-    }) && recent_nearby_failure
+    if is_active_cooldown(
+        snapshot.cooldown_until,
+        now_ms,
+        STREAM_FAMILY_MAX_COOLDOWN_MS,
+    ) && recent_nearby_failure
     {
         return 0;
     }
@@ -378,30 +385,53 @@ pub(super) fn accepts_outcome(
     })
 }
 
-/// Shared upsert skeleton for the outcome-driven snapshot indexes: recency guard
-/// first, then index insert → item write → prune → index write so a new key can't
-/// evict itself and the index never names a missing item.
-#[expect(clippy::too_many_arguments)]
-fn upsert_outcome_snapshot<S: Default + Serialize>(
-    store: &DurableStore,
-    key: &str,
-    timestamp_ms: u64,
-    allow_prune: bool,
-    load_snapshot: impl Fn(&DurableStore, &str) -> Option<S>,
-    activity: impl Fn(&S) -> SnapshotActivity,
-    apply_outcome: impl FnOnce(&mut S),
-    item_key: impl Fn(&str) -> String,
-    index_key: &str,
+struct ReputationPolicy<S> {
+    index_key: &'static str,
+    item_key: fn(&str) -> String,
+    load_snapshot: fn(&DurableStore, &str) -> Option<S>,
+    activity: fn(&S) -> SnapshotActivity,
     max_entries: usize,
     recent_success_window_ms: u64,
     recent_failure_window_ms: u64,
+}
+
+const SOURCE_HEALTH_POLICY: ReputationPolicy<PlaybackSourceHealthSnapshot> = ReputationPolicy {
+    index_key: PLAYBACK_SOURCE_HEALTH_INDEX_KEY,
+    item_key: playback_source_health_item_key,
+    load_snapshot: load_source_health_snapshot,
+    activity: PlaybackSourceHealthSnapshot::activity,
+    max_entries: SOURCE_HEALTH_INDEX_MAX_ENTRIES,
+    recent_success_window_ms: SOURCE_HEALTH_RECENT_SUCCESS_WINDOW_MS,
+    recent_failure_window_ms: SOURCE_HEALTH_RECENT_FAILURE_WINDOW_MS,
+};
+
+const STREAM_FAMILY_POLICY: ReputationPolicy<PlaybackStreamFamilySnapshot> = ReputationPolicy {
+    index_key: PLAYBACK_STREAM_FAMILY_INDEX_KEY,
+    item_key: playback_stream_family_item_key,
+    load_snapshot: load_playback_stream_family_snapshot,
+    activity: PlaybackStreamFamilySnapshot::activity,
+    max_entries: STREAM_FAMILY_INDEX_MAX_ENTRIES,
+    recent_success_window_ms: STREAM_FAMILY_RECENT_SUCCESS_WINDOW_MS,
+    recent_failure_window_ms: STREAM_FAMILY_RECENT_FAILURE_WINDOW_MS,
+};
+
+/// Shared upsert skeleton for the outcome-driven snapshot indexes: recency guard
+/// first, then index insert → item write → prune → index write so a new key can't
+/// evict itself and the index never names a missing item.
+fn upsert_outcome_snapshot<S: Default + Serialize>(
+    store: &DurableStore,
+    policy: &ReputationPolicy<S>,
+    key: &str,
+    timestamp_ms: u64,
+    allow_prune: bool,
+    apply_outcome: impl FnOnce(&mut S),
 ) {
-    let mut snapshot = load_snapshot(store, key).unwrap_or_default();
+    let mut snapshot = (policy.load_snapshot)(store, key).unwrap_or_default();
     let SnapshotActivity {
         last_success_at,
         last_failure_at,
         ..
-    } = activity(&snapshot);
+    } = (policy.activity)(&snapshot);
     if !accepts_outcome(last_success_at, last_failure_at, timestamp_ms) {
         return;
     }
@@ -413,24 +443,16 @@ fn upsert_outcome_snapshot<S: Default + Serialize>(
         snapshot = S::default();
     }
 
-    let mut index = load_advisory_index(store, index_key);
+    let mut index = load_advisory_index(store, policy.index_key);
     apply_outcome(&mut snapshot);
     insert_sorted_unique(&mut index, key);
 
-    store.set(item_key(key), json!(snapshot));
+    store.set((policy.item_key)(key), json!(snapshot));
     // Hard bound: IPC-supplied identities could grow the index between the cadence-gated sweeps.
-    if allow_prune || index.len() > max_entries {
-        prune_by_recency(
-            store,
-            &mut index,
-            max_entries,
-            recent_success_window_ms,
-            recent_failure_window_ms,
-            |store, key| load_snapshot(store, key).map(|snapshot| activity(&snapshot)),
-            item_key,
-        );
+    if allow_prune || index.len() > policy.max_entries {
+        prune_by_recency(store, policy, &mut index);
     }
-    store.set(index_key, json!(index));
+    store.set(policy.index_key, json!(index));
 }
 
 pub(super) fn upsert_source_health_snapshot(
@@ -442,11 +464,10 @@ pub(super) fn upsert_source_health_snapshot(
 ) {
     upsert_outcome_snapshot(
         store,
+        &SOURCE_HEALTH_POLICY,
         health_key,
         timestamp_ms,
         allow_prune,
-        load_source_health_snapshot,
-        PlaybackSourceHealthSnapshot::activity,
         |snapshot| match outcome {
             PlaybackStreamOutcomeKind::Verified => {
                 snapshot.last_success_at = Some(timestamp_ms);
@@ -476,11 +497,6 @@ pub(super) fn upsert_source_health_snapshot(
                 });
             }
         },
-        playback_source_health_item_key,
-        PLAYBACK_SOURCE_HEALTH_INDEX_KEY,
-        SOURCE_HEALTH_INDEX_MAX_ENTRIES,
-        SOURCE_HEALTH_RECENT_SUCCESS_WINDOW_MS,
-        SOURCE_HEALTH_RECENT_FAILURE_WINDOW_MS,
     )
 }
 
@@ -497,11 +513,10 @@ pub(super) fn upsert_stream_family_snapshot(
     let snapshot_key = playback_stream_family_snapshot_key(scope_key, stream_family);
     upsert_outcome_snapshot(
         store,
+        &STREAM_FAMILY_POLICY,
         &snapshot_key,
         report.timestamp_ms,
         allow_prune,
-        load_playback_stream_family_snapshot,
-        PlaybackStreamFamilySnapshot::activity,
         |snapshot| {
             // `|` is legal inside a media id, so the body records the owning scope — key-prefix checks can't prove title.
             snapshot.scope_key = Some(scope_key.to_string());
@@ -534,11 +549,6 @@ pub(super) fn upsert_stream_family_snapshot(
                 }
             }
         },
-        playback_stream_family_item_key,
-        PLAYBACK_STREAM_FAMILY_INDEX_KEY,
-        STREAM_FAMILY_INDEX_MAX_ENTRIES,
-        STREAM_FAMILY_RECENT_SUCCESS_WINDOW_MS,
-        STREAM_FAMILY_RECENT_FAILURE_WINDOW_MS,
     )
 }
 
@@ -552,21 +562,20 @@ struct SnapshotActivity {
 /// Window-filter + recency-cap prune shared by both indexes: drop entries whose
 /// snapshot is missing or has no activity inside the windows, then evict the
 /// least recently active survivors past `max_entries`.
-fn prune_by_recency(
+fn prune_by_recency<S>(
     store: &DurableStore,
+    policy: &ReputationPolicy<S>,
     index: &mut Vec<String>,
-    max_entries: usize,
-    recent_success_window_ms: u64,
-    recent_failure_window_ms: u64,
-    load_activity: impl Fn(&DurableStore, &str) -> Option<SnapshotActivity>,
-    item_key: impl Fn(&str) -> String,
 ) {
     let now_ms = now_unix_millis();
-    let mut survivors = (index.len() > max_entries)
+    let mut survivors = (index.len() > policy.max_entries)
         .then(|| Vec::<(String, u64, usize)>::with_capacity(index.len()));
     index.retain(|key| {
-        let Some(activity) = load_activity(store, key) else {
-            store.delete(item_key(key));
+        let Some(activity) = (policy.load_snapshot)(store, key)
+            .as_ref()
+            .map(policy.activity)
+        else {
+            store.delete((policy.item_key)(key));
             return false;
         };
 
@@ -574,14 +583,14 @@ fn prune_by_recency(
             .cooldown_until
             .is_some_and(|cooldown_until| cooldown_until > now_ms)
             || activity.last_success_at.is_some_and(|last_success_at| {
-                now_ms.saturating_sub(last_success_at) <= recent_success_window_ms
+                now_ms.saturating_sub(last_success_at) <= policy.recent_success_window_ms
             })
             || activity.last_failure_at.is_some_and(|last_failure_at| {
-                now_ms.saturating_sub(last_failure_at) <= recent_failure_window_ms
+                now_ms.saturating_sub(last_failure_at) <= policy.recent_failure_window_ms
             });
 
         if !keep {
-            store.delete(item_key(key));
+            store.delete((policy.item_key)(key));
         } else if let Some(survivors) = survivors.as_mut() {
             let last_activity = [
                 activity.last_success_at,
@@ -599,9 +608,9 @@ fn prune_by_recency(
     });
 
     // Index order is key-sorted, so truncation would evict arbitrarily — evict least recently active instead.
-    if let Some(survivors) = survivors.filter(|survivors| survivors.len() > max_entries) {
-        let overflow = survivors.len() - max_entries;
-        evict_least_active(store, index, survivors, overflow, item_key);
+    if let Some(survivors) = survivors.filter(|survivors| survivors.len() > policy.max_entries) {
+        let overflow = survivors.len() - policy.max_entries;
+        evict_least_active(store, index, survivors, overflow, policy.item_key);
     }
 }
 
@@ -681,12 +690,16 @@ impl PlaybackStateService {
         app: &AppHandle,
         source_ids: impl IntoIterator<Item = Option<&'a str>>,
     ) -> HashMap<String, u8> {
-        let mut priorities: HashMap<String, u8> = source_ids
+        let mut priorities = HashMap::new();
+        for source_id in source_ids
             .into_iter()
             .flatten()
             .filter_map(normalize_source_id)
-            .map(|source_id| (source_id.to_string(), DEFAULT_SOURCE_HEALTH_PRIORITY))
-            .collect();
+        {
+            if !priorities.contains_key(source_id) {
+                priorities.insert(source_id.to_owned(), DEFAULT_SOURCE_HEALTH_PRIORITY);
+            }
+        }
         if priorities.is_empty() {
             return priorities;
         }

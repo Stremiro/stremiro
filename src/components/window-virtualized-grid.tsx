@@ -13,6 +13,7 @@ import {
   getMediaCardGridColumnCount,
   MEDIA_CARD_GRID_GAP_PX,
   MEDIA_CARD_GRID_ROW_GAP_PX,
+  MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX,
 } from '@/components/media-card';
 import { WindowVirtualizedStack } from '@/components/window-virtualized-stack';
 
@@ -25,30 +26,25 @@ interface WindowVirtualizedGridProps<T> {
   items: readonly T[];
   getItemKey: (item: T, index: number) => string;
   renderItem: (item: T, index: number) => ReactNode;
-  estimateItemHeight: (itemWidth: number) => number;
-  getColumnCount?: (viewportWidth: number, containerWidth: number) => number;
-  gap?: number;
-  rowGap?: number;
 }
 
 export function WindowVirtualizedGrid<T>({
   items,
   getItemKey,
   renderItem,
-  estimateItemHeight,
-  getColumnCount = getMediaCardGridColumnCount,
-  gap = MEDIA_CARD_GRID_GAP_PX,
-  rowGap = MEDIA_CARD_GRID_ROW_GAP_PX,
 }: WindowVirtualizedGridProps<T>) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [metrics, setMetrics] = useState(() => ({
-    columnCount: getColumnCount(typeof window === 'undefined' ? 1280 : window.innerWidth, 0),
+    columnCount: getMediaCardGridColumnCount(
+      typeof window === 'undefined' ? 1280 : window.innerWidth,
+      0,
+    ),
     containerWidth: 0,
   }));
 
   const updateMetrics = useCallback(() => {
     const nextContainerWidth = containerRef.current?.clientWidth ?? 0;
-    const nextColumnCount = Math.max(1, getColumnCount(window.innerWidth, nextContainerWidth));
+    const nextColumnCount = getMediaCardGridColumnCount(window.innerWidth, nextContainerWidth);
 
     setMetrics((currentMetrics) =>
       currentMetrics.columnCount === nextColumnCount &&
@@ -59,7 +55,7 @@ export function WindowVirtualizedGrid<T>({
             containerWidth: nextContainerWidth,
           },
     );
-  }, [getColumnCount]);
+  }, []);
 
   useLayoutEffect(() => {
     updateMetrics();
@@ -69,13 +65,23 @@ export function WindowVirtualizedGrid<T>({
     const container = containerRef.current;
     if (!container) return;
 
-    const resizeObserver = new ResizeObserver(updateMetrics);
+    let frame = 0;
+    const scheduleUpdate = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        updateMetrics();
+      });
+    };
+
+    const resizeObserver = new ResizeObserver(scheduleUpdate);
     resizeObserver.observe(container);
-    window.addEventListener('resize', updateMetrics, { passive: true });
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
 
     return () => {
+      window.cancelAnimationFrame(frame);
       resizeObserver.disconnect();
-      window.removeEventListener('resize', updateMetrics);
+      window.removeEventListener('resize', scheduleUpdate);
     };
   }, [updateMetrics]);
 
@@ -84,7 +90,7 @@ export function WindowVirtualizedGrid<T>({
   const rows = useMemo(() => Array.from({ length: rowCount }, (_, index) => index), [rowCount]);
   const estimatedItemWidth =
     metrics.containerWidth > 0
-      ? (metrics.containerWidth - gap * (columnCount - 1)) / columnCount
+      ? (metrics.containerWidth - MEDIA_CARD_GRID_GAP_PX * (columnCount - 1)) / columnCount
       : DEFAULT_FALLBACK_ITEM_WIDTH_PX;
   const gridTemplateColumns = `repeat(${columnCount}, minmax(0, 1fr))`;
 
@@ -93,11 +99,11 @@ export function WindowVirtualizedGrid<T>({
       containerRef={containerRef}
       items={rows}
       getItemKey={getRowKey}
-      estimatedRowHeight={estimateItemHeight(estimatedItemWidth)}
+      estimatedRowHeight={estimatedItemWidth * 1.5 + MEDIA_CARD_TEXT_BLOCK_HEIGHT_PX}
       virtualize={items.length >= DEFAULT_VIRTUALIZATION_THRESHOLD}
       overscan={DEFAULT_OVERSCAN_ROWS}
-      gap={rowGap}
-      rowStyle={{ display: 'grid', columnGap: gap, gridTemplateColumns }}
+      gap={MEDIA_CARD_GRID_ROW_GAP_PX}
+      rowStyle={{ display: 'grid', columnGap: MEDIA_CARD_GRID_GAP_PX, gridTemplateColumns }}
       renderItem={(rowIndex) => {
         const rowStartIndex = rowIndex * columnCount;
         return items.slice(rowStartIndex, rowStartIndex + columnCount).map((item, itemOffset) => {

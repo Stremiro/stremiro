@@ -24,7 +24,6 @@ function TitlebarHistoryControls() {
         disabled={!canGoBack}
         className={HISTORY_BUTTON_CLASS}
         aria-label='Go back'
-        title='Back (Alt+Left)'
         aria-keyshortcuts='Alt+ArrowLeft'
       >
         <ChevronLeft aria-hidden='true' className='h-4 w-4' strokeWidth={2} />
@@ -35,7 +34,6 @@ function TitlebarHistoryControls() {
         disabled={!canGoForward}
         className={HISTORY_BUTTON_CLASS}
         aria-label='Go forward'
-        title='Forward (Alt+Right)'
         aria-keyshortcuts='Alt+ArrowRight'
       >
         <ChevronRight aria-hidden='true' className='h-4 w-4' strokeWidth={2} />
@@ -178,7 +176,6 @@ function TitlebarButton({ children, disabled, label, onClick, tone }: TitlebarBu
     <button
       type='button'
       aria-label={label}
-      title={label}
       disabled={disabled}
       onClick={onClick}
       className={cn(

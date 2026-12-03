@@ -3,7 +3,7 @@ use super::{
         catalog_dedup_key, catalog_page_hash, collect_with_deadline, interleave_catalog_items,
         BrowseCursorClaims, CatalogFetchPage, SearchSourceCursor, CATALOG_STRAGGLER_GRACE,
     },
-    config_store::{strip_ascii_prefix_ignore_case, AddonConfig},
+    config_store::AddonConfig,
     normalize_non_empty, normalize_query,
     stream_commands::StreamRequestRegistry,
     MEDIA_ID_MAX_CHARS,
@@ -23,7 +23,7 @@ use tauri::{command, AppHandle, State};
 
 const SEARCH_YEAR_MIN: u32 = 1889;
 const SEARCH_YEAR_MAX: u32 = 2100;
-const MAX_GENRE_FILTERS: usize = 6;
+const MAX_GENRE_FILTERS: usize = 3;
 const CINEMETA_ANIME_GENRE: &str = "Animation";
 const MAX_BROWSE_SOURCE_FETCHES: usize = 8;
 const BROWSE_PAGE_TARGET: usize = 24;
@@ -192,6 +192,10 @@ impl SearchYearRange {
     fn contains(self, year: u32) -> bool {
         self.year_from.is_none_or(|from| year >= from) && self.year_to.is_none_or(|to| year <= to)
     }
+
+    fn matches(self, year: Option<u32>) -> bool {
+        !self.is_active() || year.is_some_and(|year| self.contains(year))
+    }
 }
 
 #[derive(Debug)]
@@ -241,7 +245,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
         });
     if normalized_query
         .as_deref()
-        .is_some_and(|query| super::js_trim(query).starts_with(super::app_links::APP_LINK_SCHEME))
+        .is_some_and(super::app_links::is_app_link)
     {
         return Err("Stremiro links cannot be sent to catalog search.".into());
     }
@@ -254,10 +258,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
 
     let all_browse = normalized_query.is_none()
         && (request.media_type.is_none() || parsed_media_type == Some(SearchMediaType::Anime));
-    let has_genres = request
-        .genres
-        .as_deref()
-        .is_some_and(|genres| !genres.is_empty());
+    let genres = normalize_genres(request.genres);
     let mut continuation = request.continuation.unwrap_or_else(|| {
         if all_browse {
             SearchCatalogContinuation {
@@ -265,7 +266,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
                     movie: Some(0),
                     series: Some(0),
                     // Custom-type catalogs need a genre to answer; unarmed otherwise.
-                    addon: (request.media_type.is_none() && has_genres).then_some(0),
+                    addon: (request.media_type.is_none() && !genres.is_empty()).then_some(0),
                 }),
                 ..Default::default()
             }
@@ -319,12 +320,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
         let Some(normalized) = normalize_query(&sent_query) else {
             return Err("Invalid catalog continuation sent query.".into());
         };
-        if strip_ascii_prefix_ignore_case(
-            super::js_trim(&normalized),
-            super::app_links::APP_LINK_SCHEME,
-        )
-        .is_some()
-        {
+        if super::app_links::is_app_link(&normalized) {
             return Err("Stremiro links cannot be sent to catalog search.".into());
         }
         continuation.sent_query = Some(normalized);
@@ -351,7 +347,7 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
         query: normalized_query,
         media_type: parsed_media_type,
         feed: SearchFeed::resolve(request.feed.as_deref()),
-        genres: normalize_genres(request.genres),
+        genres,
         year_range: SearchYearRange::resolve(request.year_from, request.year_to),
         continuation,
     })
@@ -497,11 +493,7 @@ fn search_relevance_tier(
     tier
 }
 
-fn rank_search_results(
-    query: &str,
-    items: Vec<MediaItem>,
-    year_range: SearchYearRange,
-) -> Vec<MediaItem> {
+fn rank_search_results(query: &str, items: Vec<MediaItem>) -> (Vec<MediaItem>, bool) {
     let normalized_query = normalize_search_text(query);
     let year_query = split_search_year_query(&normalized_query);
     let check_markers =
@@ -512,13 +504,6 @@ fn rank_search_results(
     let mut positions = HashMap::new();
     let mut unique: Vec<(MediaItem, u8, bool)> = Vec::with_capacity(items.len());
     for mut item in items {
-        if year_range.is_active()
-            && !item
-                .primary_year
-                .is_some_and(|year| year_range.contains(year))
-        {
-            continue;
-        }
         let title = if normalized_query.is_empty() {
             String::new()
         } else {
@@ -561,7 +546,7 @@ fn rank_search_results(
         }
     }
     if normalized_query.is_empty() {
-        return unique.into_iter().map(|(item, ..)| item).collect();
+        return (unique.into_iter().map(|(item, ..)| item).collect(), false);
     }
     // Per-type catalog position preserves provider relevance across merged catalogs.
     let mut next_ranks = HashMap::<String, usize>::new();
@@ -587,7 +572,8 @@ fn rank_search_results(
     // rest is noise. Without any (typos, other languages) provider order stands.
     let is_match =
         |(item, tier, _): &(MediaItem, u8, usize)| *tier > 0 || item.matches_search_credit;
-    if ranked.iter().any(is_match) {
+    let has_match = ranked.iter().any(is_match);
+    if has_match {
         ranked.retain(is_match);
     }
     ranked.sort_by_key(|(item, tier, provider_rank)| {
@@ -598,24 +584,10 @@ fn rank_search_results(
             std::cmp::Reverse(item.primary_year.unwrap_or(0)),
         )
     });
-    ranked.into_iter().map(|(item, ..)| item).collect()
-}
-
-fn search_page_has_match(query: &str, items: &[MediaItem]) -> bool {
-    let normalized_query = normalize_search_text(query);
-    if normalized_query.is_empty() {
-        return false;
-    }
-    let year_query = split_search_year_query(&normalized_query);
-    items.iter().any(|item| {
-        item.matches_search_credit
-            || search_relevance_tier(
-                &normalize_search_text(&item.title),
-                item.primary_year,
-                &normalized_query,
-                year_query,
-            ) > 0
-    })
+    (
+        ranked.into_iter().map(|(item, ..)| item).collect(),
+        has_match,
+    )
 }
 
 fn relaxed_search_query(query: &str) -> Option<String> {
@@ -650,63 +622,30 @@ fn item_has_genre(item: &MediaItem, genre: &str) -> bool {
     })
 }
 
-/// Genres sent as Cinemeta `genre` extras. Anime plus extra filters fetches the
-/// extras and keeps titles also declaring Animation, instead of unioning the full
-/// Animation catalog with unrelated live-action catalogs.
-fn catalog_fetch_genres(media_type: SearchMediaType, genres: &[String]) -> Vec<String> {
-    match media_type {
-        SearchMediaType::Anime => {
-            let extras = genres
-                .iter()
-                .filter(|genre| !genre.eq_ignore_ascii_case(CINEMETA_ANIME_GENRE))
-                .cloned()
-                .collect::<Vec<_>>();
-            if extras.is_empty() {
-                vec![CINEMETA_ANIME_GENRE.to_string()]
-            } else {
-                extras
-            }
-        }
-        SearchMediaType::Movie | SearchMediaType::Series => genres.to_vec(),
-    }
-}
-
 fn apply_browse_filters(
     mut items: Vec<MediaItem>,
-    media_type: SearchMediaType,
-    fetch_genres: &[String],
+    media_type: Option<SearchMediaType>,
+    genres: &[String],
     year_range: SearchYearRange,
 ) -> Vec<MediaItem> {
-    let filter_year = year_range.is_active();
     // Anime's category marker stays local even when the provider filtered Animation.
-    let require_animation = matches!(media_type, SearchMediaType::Anime);
-    if !filter_year && fetch_genres.is_empty() && !require_animation {
-        return items;
-    }
+    let require_animation = media_type == Some(SearchMediaType::Anime);
 
     items.retain(|item| {
-        (!filter_year
-            || item
-                .primary_year
-                .is_some_and(|year| year_range.contains(year)))
-            && fetch_genres.iter().all(|genre| {
-                item.catalog_genre
-                    .as_deref()
-                    .is_some_and(|sent| sent.eq_ignore_ascii_case(genre))
-                    || item_has_genre(item, genre)
-            })
+        media_type.is_none_or(|media_type| media_type.matches_type(&item.type_))
+            && year_range.matches(item.primary_year)
+            && (genres.is_empty()
+                || genres.iter().any(|genre| {
+                    item_has_genre(item, genre)
+                        // Custom addon categories can be separate from a title's own genres.
+                        || ((media_type.is_none() || item.genres.is_none())
+                            && item.catalog_genre.as_deref().is_some_and(|sent| {
+                                sent.eq_ignore_ascii_case(genre)
+                            }))
+                }))
             && (!require_animation || item_has_genre(item, CINEMETA_ANIME_GENRE))
     });
     items
-}
-
-async fn fetch_query_results(
-    app: &AppHandle,
-    client: &AddonResourceClient,
-    criteria: SearchCatalogCriteria,
-) -> Result<SearchCatalogPage, String> {
-    let snapshot = super::addon_registry::load_enabled_addons_snapshot(app).await?;
-    fetch_query_results_from_snapshot(&snapshot, client, criteria).await
 }
 
 async fn fetch_query_results_from_snapshot(
@@ -720,14 +659,11 @@ async fn fetch_query_results_from_snapshot(
         Some(SearchMediaType::Series) => &["series"],
         Some(SearchMediaType::Anime) | None => &["movie", "series"],
     };
-    let fetch_genres = criteria
-        .media_type
-        .map(|media_type| catalog_fetch_genres(media_type, &criteria.genres))
-        .unwrap_or_else(|| criteria.genres.clone());
-    let genre_extras: Vec<Option<String>> = if fetch_genres.is_empty() {
-        vec![None]
+    let genre_extras = if criteria.genres.is_empty() {
+        vec![(criteria.media_type == Some(SearchMediaType::Anime))
+            .then(|| CINEMETA_ANIME_GENRE.to_string())]
     } else {
-        fetch_genres.into_iter().map(Some).collect()
+        criteria.genres.iter().cloned().map(Some).collect()
     };
 
     let cursors = criteria.continuation.search_cursors.as_deref();
@@ -755,14 +691,14 @@ async fn fetch_query_results_from_snapshot(
             let seen: HashSet<_> = criteria.continuation.seen_keys.iter().collect();
             items.retain(|item| !seen.contains(&catalog_dedup_key(&item.type_, &item.id)));
         }
-        if criteria.year_range.is_active() {
-            items.retain(|item| {
-                item.primary_year
-                    .is_some_and(|year| criteria.year_range.contains(year))
-            });
-        }
         let needs_genres =
             !criteria.genres.is_empty() || criteria.media_type == Some(SearchMediaType::Anime);
+        if needs_genres && items.iter().any(|item| item.genres.is_none()) {
+            reuse_search_catalog_genres(&mut items, &criteria);
+        }
+        if criteria.year_range.is_active() {
+            items.retain(|item| criteria.year_range.matches(item.primary_year));
+        }
         let unverified = if needs_genres && items.iter().any(|item| item.genres.is_none()) {
             resolve_search_genres_for_query(
                 snapshot,
@@ -776,14 +712,12 @@ async fn fetch_query_results_from_snapshot(
             false
         };
         let items = retain_matching_search_items(items, &criteria.genres, criteria.media_type);
-        (
-            rank_search_results(query, items, criteria.year_range),
-            unverified,
-        )
+        let (items, has_match) = rank_search_results(query, items);
+        (items, has_match, unverified)
     };
-    let (mut items, mut unverified) = rank_page(std::mem::take(&mut page.items)).await;
+    let (mut items, has_match, mut unverified) = rank_page(std::mem::take(&mut page.items)).await;
     let mut sent_query = pinned_query.to_string();
-    let recovery = (first_page && !search_page_has_match(query, &items))
+    let recovery = (first_page && !has_match)
         .then(|| relaxed_search_query(query))
         .flatten()
         .filter(|relaxed| relaxed != query);
@@ -799,7 +733,7 @@ async fn fetch_query_results_from_snapshot(
         )
         .await;
         if let Ok(mut relaxed_page) = recovered {
-            let (relaxed_items, relaxed_unverified) =
+            let (relaxed_items, _, relaxed_unverified) =
                 rank_page(std::mem::take(&mut relaxed_page.items)).await;
             // Keep provider alias matches and their continuation when recovery yields no usable rows.
             if !relaxed_items.is_empty() {
@@ -828,6 +762,31 @@ async fn fetch_query_results_from_snapshot(
 fn retain_titled_catalog_items(mut items: Vec<MediaItem>) -> Vec<MediaItem> {
     items.retain(|item| !item.title.is_empty());
     items
+}
+
+fn reuse_search_catalog_genres(items: &mut [MediaItem], criteria: &SearchCatalogCriteria) {
+    // A verified copy of the same title can save a metadata request, even when it has no year.
+    let mut known = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.genres.is_some()
+            && item
+                .primary_year
+                .is_none_or(|year| criteria.year_range.contains(year))
+            && matches_search_genres(item, &criteria.genres, criteria.media_type)
+        {
+            known
+                .entry(catalog_dedup_key(&item.type_, &item.id))
+                .or_insert(index);
+        }
+    }
+    for index in 0..items.len() {
+        let item = &items[index];
+        if item.genres.is_none() && criteria.year_range.matches(item.primary_year) {
+            if let Some(&source) = known.get(&catalog_dedup_key(&item.type_, &item.id)) {
+                items[index].genres = items[source].genres.clone();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -917,14 +876,19 @@ fn retain_matching_search_items(
     if genres.is_empty() && media_type.is_none() {
         return items;
     }
-    items.retain(|item| {
-        media_type.is_none_or(|media_type| {
-            media_type.matches_type(&item.type_)
-                && (media_type != SearchMediaType::Anime
-                    || item_has_genre(item, CINEMETA_ANIME_GENRE))
-        }) && genres.iter().all(|genre| item_has_genre(item, genre))
-    });
+    items.retain(|item| matches_search_genres(item, genres, media_type));
     items
+}
+
+fn matches_search_genres(
+    item: &MediaItem,
+    genres: &[String],
+    media_type: Option<SearchMediaType>,
+) -> bool {
+    media_type.is_none_or(|media_type| {
+        media_type.matches_type(&item.type_)
+            && (media_type != SearchMediaType::Anime || item_has_genre(item, CINEMETA_ANIME_GENRE))
+    }) && (genres.is_empty() || genres.iter().any(|genre| item_has_genre(item, genre)))
 }
 
 pub(super) fn catalog_browse_extras(genre: Option<&str>, skip: u32) -> Vec<CatalogExtra> {
@@ -1003,13 +967,13 @@ pub(super) async fn fetch_genre_catalog_pages(
         .ok_or_else(|| "Media type is required to browse the search catalog.".to_string())?;
     let fetch_genres: Vec<_> = genres
         .into_iter()
-        .map(|genre| catalog_fetch_genres(media_type, &normalize_genres(Some(vec![genre]))))
+        .map(|genre| {
+            normalize_query(&genre).or_else(|| {
+                (media_type == SearchMediaType::Anime).then(|| CINEMETA_ANIME_GENRE.to_string())
+            })
+        })
         .collect();
-    // A single-genre request routes to one catalog, including anime's Animation fallback.
-    let genres: Vec<_> = fetch_genres
-        .iter()
-        .map(|genres| genres.first().map(String::as_str))
-        .collect();
+    let genres: Vec<_> = fetch_genres.iter().map(Option::as_deref).collect();
     Ok(fetch_registry_browse_pages(
         snapshot,
         client,
@@ -1026,8 +990,8 @@ pub(super) async fn fetch_genre_catalog_pages(
         page.map(|page| {
             let mut items = apply_browse_filters(
                 retain_titled_catalog_items(page.items),
-                media_type,
-                &fetch_genres,
+                Some(media_type),
+                fetch_genres.as_slice(),
                 SearchYearRange::resolve(None, None),
             );
             let mut seen = HashSet::new();
@@ -1181,7 +1145,7 @@ async fn fetch_browse_page(
 
             let batch = apply_browse_filters(
                 retain_titled_catalog_items(page.items),
-                filter_type,
+                Some(filter_type),
                 &criteria.genres,
                 criteria.year_range,
             );
@@ -1239,24 +1203,19 @@ async fn fetch_addon_browse_page(
     criteria: &SearchCatalogCriteria,
     skip: u32,
 ) -> Result<(CatalogFetchPage, BrowseCursorClaims), String> {
-    let mut any_targets = false;
-    let groups = criteria
+    let groups: Vec<_> = criteria
         .genres
         .iter()
-        .map(|genre| {
+        .filter_map(|genre| {
             let extras = catalog_browse_extras(Some(genre), skip);
-            match super::addon_registry::select_addon_catalog_targets(snapshot, &extras) {
-                Ok(targets) => {
-                    any_targets = true;
-                    Ok((targets, extras))
-                }
-                Err(error) => Err(error),
-            }
+            let targets =
+                super::addon_registry::select_addon_catalog_targets(snapshot, &extras).ok()?;
+            Some(Ok((targets, extras)))
         })
         .collect();
     // An empty source space is deterministic, not transient — exhaust the
     // branch instead of preserving a cursor that can never succeed.
-    if !any_targets {
+    if groups.is_empty() {
         return Ok((CatalogFetchPage::default(), HashMap::new()));
     }
     let page = super::addon_registry::merge_catalog_pages(
@@ -1273,7 +1232,7 @@ async fn fetch_addon_browse_page(
     let mut items = Vec::new();
     for item in apply_browse_filters(
         retain_titled_catalog_items(page.items),
-        SearchMediaType::Movie,
+        None,
         &criteria.genres,
         criteria.year_range,
     ) {
@@ -1331,7 +1290,7 @@ fn merge_all_browse_pages(
         return Err(first_error.unwrap_or_else(|| "Failed to load catalog.".into()));
     }
 
-    let items = interleave_catalog_items(pages);
+    let items = interleave_catalog_items(pages.map(Vec::into_iter));
     let mut page = finish_catalog_page(items, continuation, None, Some(next), None, claims);
     page.partial = partial || first_error.is_some();
     Ok(page)
@@ -1429,16 +1388,18 @@ pub async fn query_search_catalog(
     request: SearchCatalogRequest,
     request_id: Option<String>,
 ) -> Result<SearchCatalogPage, super::addon_registry::AddonResourceError> {
-    let work = query_search_catalog_for_request(&app, &client, request);
-    let Some(request_id) = request_id else {
-        return Ok(work.await?);
+    let work = async {
+        query_search_catalog_for_request(&app, &client, request)
+            .await
+            .map_err(super::addon_registry::AddonResourceError::from)
     };
-    let (_guard, mut cancellation) = registry.register(request_id)?;
-    tokio::select! {
-        biased;
-        _ = cancellation.wait_for(|cancelled| *cancelled) => Err("Catalog request cancelled.".to_string().into()),
-        result = work => Ok(result?),
-    }
+    registry
+        .run_cancellable(
+            request_id,
+            || "Catalog request cancelled.".to_string().into(),
+            work,
+        )
+        .await
 }
 
 async fn query_search_catalog_for_request(
@@ -1458,11 +1419,11 @@ async fn query_search_catalog_for_request(
         });
     }
 
+    let snapshot = super::addon_registry::load_enabled_addons_snapshot(app).await?;
     if criteria.query.is_some() {
-        return fetch_query_results(app, client, criteria).await;
+        return fetch_query_results_from_snapshot(&snapshot, client, criteria).await;
     }
 
-    let snapshot = super::addon_registry::load_enabled_addons_snapshot(app).await?;
     if let Some(cursors) = criteria.continuation.all_cursors {
         return fetch_all_browse_page(&snapshot, client, criteria, cursors, allow_partial).await;
     }

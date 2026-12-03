@@ -4,7 +4,7 @@ use super::config_store::{
 };
 use super::media_normalization::{normalize_media_details, normalize_media_item};
 use super::{js_trim, SETTINGS_STORE_FILE};
-use crate::providers::addon_manifest::{snapshot_request_type, snapshot_supports_request};
+use crate::providers::addon_manifest::snapshot_request_type;
 use crate::providers::addon_resource::{
     catalog_declares_extra, catalog_request_extras, snapshot_supports_catalog, AddonResourceClient,
     AddonSubtitle, CatalogExtra, CatalogPage,
@@ -106,7 +106,7 @@ fn load_enabled_addons(app: &AppHandle) -> Result<Arc<Vec<AddonConfig>>, String>
 /// the async worker first so per-item fan-out (e.g. media schedules) skips
 /// even the blocking-pool dispatch once the registry is warm; the store read
 /// itself still runs on the dedicated pool when it does happen.
-pub async fn load_enabled_addons_snapshot(
+pub(super) async fn load_enabled_addons_snapshot(
     app: &AppHandle,
 ) -> Result<Arc<Vec<AddonConfig>>, String> {
     let addons = match cached_enabled_addons(addon_configs_generation()) {
@@ -132,13 +132,6 @@ fn addon_allows_catalog(
     addon.capabilities.as_ref().is_none_or(|snapshot| {
         snapshot_supports_catalog(snapshot, type_, catalog_id, extras).is_ok()
     })
-}
-
-fn addon_allows_resource(addon: &AddonConfig, resource: &str, type_: &str, id: &str) -> bool {
-    addon
-        .capabilities
-        .as_ref()
-        .is_none_or(|snapshot| snapshot_supports_request(snapshot, resource, type_, id))
 }
 
 fn searchable_catalogs<'a>(
@@ -226,10 +219,11 @@ fn catalog_page_next_skip(skip: u32, item_count: usize) -> Option<u32> {
     }
 }
 
-fn catalog_fetch_page_from_source(page: CatalogPage, skip: u32) -> CatalogFetchPage {
+#[cfg(test)]
+fn catalog_fetch_page_from_source(page: &CatalogPage, skip: u32) -> CatalogFetchPage {
     CatalogFetchPage {
         next_skip: catalog_page_next_skip(skip, page.source_item_count),
-        items: page.items,
+        items: page.items.clone(),
         partial: false,
     }
 }
@@ -238,7 +232,7 @@ pub(crate) fn merge_catalog_pages(
     results: impl IntoIterator<Item = Result<CatalogFetchPage, String>>,
     empty_error: &str,
 ) -> Result<CatalogFetchPage, String> {
-    let mut items = Vec::new();
+    let mut pages = Vec::new();
     let mut had_success = false;
     let mut last_error: Option<String> = None;
     let mut next_skip: Option<u32> = None;
@@ -254,18 +248,24 @@ pub(crate) fn merge_catalog_pages(
                     (None, Some(right)) => Some(right),
                     (left, None) => left,
                 };
-                items.extend(page.items);
+                if !page.items.is_empty() {
+                    pages.push(page.items);
+                }
             }
             Err(error) => last_error = Some(error),
         }
     }
 
-    if !had_success || (items.is_empty() && last_error.is_some()) {
+    if !had_success || (pages.is_empty() && last_error.is_some()) {
         return Err(last_error.unwrap_or_else(|| empty_error.to_string()));
     }
 
     Ok(CatalogFetchPage {
-        items,
+        items: if pages.len() <= 1 {
+            pages.pop().unwrap_or_default()
+        } else {
+            interleave_catalog_items(pages.into_iter().map(Vec::into_iter))
+        },
         next_skip,
         partial: partial || last_error.is_some(),
     })
@@ -277,7 +277,7 @@ pub(crate) struct CatalogTarget {
     url: String,
     media_type: String,
     catalog_id: String,
-    catalog_genre: Option<String>,
+    catalog_genre: Option<Arc<str>>,
     extras: Vec<CatalogExtra>,
     supports_skip: bool,
 }
@@ -317,7 +317,7 @@ pub(crate) fn select_catalog_targets(
                     extras
                         .iter()
                         .find(|extra| extra.name.eq_ignore_ascii_case("genre"))
-                        .map(|sent| sent.value.clone())
+                        .map(|sent| Arc::from(sent.value.as_str()))
                 }),
                 extras,
                 supports_skip,
@@ -373,7 +373,7 @@ pub(crate) fn select_addon_catalog_targets(
                     url: url.clone(),
                     media_type: catalog.type_.clone(),
                     catalog_id: catalog.id.clone(),
-                    catalog_genre: Some(genre.value.clone()),
+                    catalog_genre: Some(Arc::from(genre.value.as_str())),
                     extras,
                     supports_skip,
                 })
@@ -405,7 +405,6 @@ struct CatalogWorkItem {
     media_type: String,
     catalog_id: String,
     extras: Vec<CatalogExtra>,
-    catalog_genre: Option<String>,
 }
 
 /// Arm once usable outcomes exist for the request. Fast errors or cached
@@ -447,14 +446,16 @@ enum CatalogGraceStart {
     AllGroupsReady,
 }
 
+type CatalogGroupOutcomes = Vec<(usize, Result<Arc<CatalogPage>, String>)>;
+
 async fn collect_catalog_outcomes<S>(
     outcomes: S,
     mut remaining: Vec<usize>,
     grace: Duration,
     grace_start: CatalogGraceStart,
-) -> Vec<(usize, usize, Result<CatalogPage, String>)>
+) -> Vec<(usize, usize, Result<Arc<CatalogPage>, String>)>
 where
-    S: stream::Stream<Item = (usize, usize, Result<CatalogPage, String>)> + Unpin,
+    S: stream::Stream<Item = (usize, usize, Result<Arc<CatalogPage>, String>)> + Unpin,
 {
     let mut succeeded = vec![false; remaining.len()];
     collect_with_deadline(outcomes, grace, |(group, _, result)| {
@@ -482,7 +483,7 @@ async fn run_catalog_work_pool(
     group_count: usize,
     deadline: Option<tokio::time::Instant>,
     grace_start: CatalogGraceStart,
-) -> Vec<Vec<(usize, Result<CatalogPage, String>)>> {
+) -> Vec<CatalogGroupOutcomes> {
     let mut remaining = vec![0; group_count];
     for item in &work {
         remaining[item.group] += 1;
@@ -504,13 +505,7 @@ async fn run_catalog_work_pool(
                     .await
                     .unwrap_or_else(|_| Err("Catalog scan time budget reached.".into())),
                 None => fetch.await,
-            }
-            .map(|mut page| {
-                for media_item in &mut page.items {
-                    media_item.catalog_genre.clone_from(&item.catalog_genre);
-                }
-                page
-            });
+            };
             (item.group, item.order, result)
         }))
         .buffer_unordered(ADDON_RESOURCE_CONCURRENCY),
@@ -520,8 +515,7 @@ async fn run_catalog_work_pool(
     )
     .await;
 
-    let mut grouped: Vec<Vec<(usize, Result<CatalogPage, String>)>> =
-        (0..group_count).map(|_| Vec::new()).collect();
+    let mut grouped: Vec<CatalogGroupOutcomes> = (0..group_count).map(|_| Vec::new()).collect();
     for (group, order, result) in outcomes {
         grouped[group].push((order, result));
     }
@@ -541,38 +535,30 @@ pub(crate) async fn fetch_catalog_pages_for_target_groups(
 ) -> Vec<Result<CatalogFetchPage, String>> {
     let group_count = groups.len();
     let mut work = Vec::new();
-    let mut group_errors = Vec::with_capacity(group_count);
-    let mut group_skips: Vec<u32> = Vec::with_capacity(group_count);
-
-    for (group, entry) in groups.into_iter().enumerate() {
-        match entry {
-            Ok((targets, extras)) => {
-                let skip = extra_skip_value(&extras);
-                let targets = targets
-                    .into_iter()
-                    .filter(|target| skip == 0 || target.supports_skip);
-                let mut supports_skip = Vec::new();
-                group_skips.push(skip);
-                for (order, target) in targets.enumerate() {
-                    supports_skip.push(target.supports_skip);
-                    work.push(CatalogWorkItem {
-                        group,
-                        order,
-                        addon_url: target.url,
-                        media_type: target.media_type,
-                        catalog_id: target.catalog_id,
-                        extras: target.extras,
-                        catalog_genre: target.catalog_genre,
-                    });
-                }
-                group_errors.push((None, supports_skip));
+    let group_states: Vec<Result<_, String>> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(group, entry)| {
+            let (targets, extras) = entry?;
+            let skip = extra_skip_value(&extras);
+            let targets = targets
+                .into_iter()
+                .filter(|target| skip == 0 || target.supports_skip);
+            let mut target_meta = Vec::new();
+            for (order, target) in targets.enumerate() {
+                target_meta.push((target.supports_skip, target.catalog_genre));
+                work.push(CatalogWorkItem {
+                    group,
+                    order,
+                    addon_url: target.url,
+                    media_type: target.media_type,
+                    catalog_id: target.catalog_id,
+                    extras: target.extras,
+                });
             }
-            Err(error) => {
-                group_errors.push((Some(error), Vec::new()));
-                group_skips.push(0);
-            }
-        }
-    }
+            Ok((skip, target_meta))
+        })
+        .collect();
 
     run_catalog_work_pool(
         client,
@@ -583,37 +569,59 @@ pub(crate) async fn fetch_catalog_pages_for_target_groups(
     )
     .await
     .into_iter()
-    .zip(group_errors)
-    .zip(group_skips)
-    .map(|((bucket, (error, supports_skip)), skip)| match error {
-        Some(error) => Err(error),
-        None if supports_skip.is_empty() => Ok(CatalogFetchPage::default()),
-        None if deadline.is_some()
-            && (bucket.len() != supports_skip.len()
-                || bucket.iter().any(|(_, result)| result.is_err())) =>
-        {
-            Err("Catalog scan incomplete.".into())
+    .zip(group_states)
+    .map(|(bucket, group)| {
+        let (skip, target_meta) = group?;
+        if target_meta.is_empty() {
+            return Ok(CatalogFetchPage::default());
         }
-        None => {
-            // Dropped stragglers have no outcome to carry the partial flag.
-            let incomplete = bucket.len() != supports_skip.len();
-            merge_catalog_pages(
-                bucket.into_iter().map(|(order, result)| {
-                    result.map(|page| {
-                        let mut page = catalog_fetch_page_from_source(page, skip);
-                        if !supports_skip[order] {
-                            page.next_skip = None;
-                        }
-                        page
-                    })
-                }),
-                "Failed to load catalog.",
-            )
-            .map(|mut page| {
-                page.partial |= incomplete;
-                page
-            })
+        // Dropped stragglers have no outcome to carry the partial flag.
+        let incomplete = bucket.len() != target_meta.len();
+        if deadline.is_some() && (incomplete || bucket.iter().any(|(_, result)| result.is_err())) {
+            return Err("Catalog scan incomplete.".into());
         }
+        let total_items: usize = bucket
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok())
+            .map(|page| page.items.len())
+            .sum();
+        let mut items = Vec::with_capacity(total_items);
+        let mut had_success = false;
+        let mut last_error: Option<String> = None;
+        let mut next_skip: Option<u32> = None;
+        for (order, result) in bucket {
+            match result {
+                Ok(page) => {
+                    had_success = true;
+                    let (supports_skip, ref catalog_genre) = target_meta[order];
+                    let page_next_skip = supports_skip
+                        .then(|| catalog_page_next_skip(skip, page.source_item_count))
+                        .flatten();
+                    next_skip = match (next_skip, page_next_skip) {
+                        (Some(left), Some(right)) => Some(left.min(right)),
+                        (None, Some(right)) => Some(right),
+                        (left, None) => left,
+                    };
+                    if let Some(genre) = catalog_genre {
+                        items.extend(page.items.iter().cloned().map(|mut media_item| {
+                            media_item.catalog_genre = Some(Arc::clone(genre));
+                            media_item
+                        }));
+                    } else {
+                        items.extend(page.items.iter().cloned());
+                    }
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if !had_success || (items.is_empty() && last_error.is_some()) {
+            return Err(last_error.unwrap_or_else(|| "Failed to load catalog.".into()));
+        }
+        Ok(CatalogFetchPage {
+            items,
+            next_skip,
+            partial: incomplete || last_error.is_some(),
+        })
     })
     .collect()
 }
@@ -736,7 +744,6 @@ fn select_search_catalog_work(
                         media_type: catalog_type.to_string(),
                         catalog_id: catalog_id.to_string(),
                         extras,
-                        catalog_genre: None,
                     });
                     group_sources.push(SearchCatalogSource {
                         cursor,
@@ -803,7 +810,7 @@ fn catalog_search_extras(query: &str, genre: Option<&str>, skip: u32) -> Vec<Cat
 
 fn merge_search_catalog_pages(
     sources: Vec<Vec<SearchCatalogSource>>,
-    outcomes: Vec<Vec<(usize, Result<CatalogPage, String>)>>,
+    outcomes: Vec<CatalogGroupOutcomes>,
     first_page: bool,
 ) -> Result<SearchCatalogFetchPage, String> {
     let mut pages = Vec::new();
@@ -837,7 +844,7 @@ fn merge_search_catalog_pages(
                         cursors.push(cursor);
                     }
                     if !page.items.is_empty() {
-                        pages.push(page.items);
+                        pages.push(page);
                     }
                 }
                 Err(error) => {
@@ -856,7 +863,7 @@ fn merge_search_catalog_pages(
         return Err(first_error.unwrap_or_else(|| "Failed to search catalog.".into()));
     }
     Ok(SearchCatalogFetchPage {
-        items: interleave_catalog_items(pages),
+        items: interleave_catalog_items(pages.iter().map(|page| page.items.iter().cloned())),
         cursors,
         partial,
     })
@@ -869,9 +876,9 @@ pub(super) fn catalog_page_hash(mut keys: Vec<impl Ord + std::hash::Hash>) -> St
 }
 
 pub(super) fn interleave_catalog_items(
-    pages: impl IntoIterator<Item = Vec<MediaItem>>,
+    pages: impl IntoIterator<Item = impl ExactSizeIterator<Item = MediaItem>>,
 ) -> Vec<MediaItem> {
-    let mut pages: VecDeque<_> = pages.into_iter().map(Vec::into_iter).collect();
+    let mut pages: VecDeque<_> = pages.into_iter().collect();
     let mut items = Vec::with_capacity(pages.iter().map(ExactSizeIterator::len).sum());
     while let Some(mut page) = pages.pop_front() {
         items.extend(page.next());
@@ -882,7 +889,7 @@ pub(super) fn interleave_catalog_items(
     items
 }
 
-pub async fn fetch_meta_details(
+pub(super) async fn fetch_meta_details(
     app: &AppHandle,
     client: &AddonResourceClient,
     type_: &str,
@@ -950,17 +957,7 @@ pub(super) async fn fetch_meta_details_from_addons(
     let targets: Vec<_> = snapshot
         .iter()
         .filter_map(|addon| {
-            // Prefer an explicitly declared anime endpoint; legacy and series-only
-            // sources retain the Cinemeta-compatible series request.
-            let request_type = if type_ == "anime"
-                && (addon.capabilities.is_none()
-                    || !addon_allows_resource(addon, "meta", type_, id))
-            {
-                "series"
-            } else {
-                type_
-            };
-            addon_allows_resource(addon, "meta", request_type, id).then_some((addon, request_type))
+            resource_request_type(addon, "meta", type_, id).map(|type_| (addon, type_))
         })
         .take(MAX_METADATA_SOURCES)
         .collect();
@@ -973,9 +970,8 @@ pub(super) async fn fetch_meta_details_from_addons(
     };
 
     let generation = client.cache_generation();
-    let mut recent_stragglers = [false; MAX_METADATA_SOURCES];
-    recent_stragglers[0] = client.meta_is_recent_straggler(&first.url, first_type, id);
-    if recent_stragglers[0] {
+    let first_recent_straggler = client.meta_is_recent_straggler(&first.url, first_type, id);
+    if first_recent_straggler {
         // A cached fallback can win without reopening the same stalled endpoint.
         // Stop at the first healthy source so cold higher-priority sources still get a turn.
         for (addon, request_type) in &targets {
@@ -992,7 +988,7 @@ pub(super) async fn fetch_meta_details_from_addons(
         }
     }
     let mut first_fetch = Box::pin(fetch_ranked_meta(client, &first.url, first_type, id, 0));
-    let hedge = tokio::time::sleep(if recent_stragglers[0] {
+    let hedge = tokio::time::sleep(if first_recent_straggler {
         Duration::ZERO
     } else {
         META_HEDGE_DELAY
@@ -1002,14 +998,14 @@ pub(super) async fn fetch_meta_details_from_addons(
     // Hedged start: the first capable source runs alone until it settles or
     // the hedge window expires, then the rest of the registry joins. A recently
     // stalled source still gets polled first, but cannot hold a ready fallback.
-    let mut first_error: Option<String> = None;
+    let mut best_error = None;
     let hedged = tokio::select! {
         biased;
         (_, result) = &mut first_fetch => match result {
             Ok(details) if !require_genres || details.genres.is_some() => return Ok(details),
             Ok(_) => false,
             Err(error) => {
-                first_error = Some(error);
+                best_error = Some((0, error));
                 false
             }
         },
@@ -1022,16 +1018,16 @@ pub(super) async fn fetch_meta_details_from_addons(
     // META_FALLBACK_GRACE window — a dead primary holds a live fallback for
     // the grace, not its full request timeout.
     let mut outcomes = futures_util::stream::FuturesUnordered::new();
-    let mut pending = HashSet::new();
+    let mut waiting_for_preferred = [false; MAX_METADATA_SOURCES];
     if hedged {
         // Still in flight: it keeps its rank-0 slot so a slow-but-valid
         // primary is preferred over a faster secondary inside the grace.
-        pending.insert(0);
+        waiting_for_preferred[0] = !first_recent_straggler;
         outcomes.push(first_fetch);
     }
     for (index, (addon, request_type)) in targets.iter().enumerate().skip(1) {
-        recent_stragglers[index] = client.meta_is_recent_straggler(&addon.url, request_type, id);
-        pending.insert(index);
+        waiting_for_preferred[index] =
+            !client.meta_is_recent_straggler(&addon.url, request_type, id);
         outcomes.push(Box::pin(fetch_ranked_meta(
             client,
             &addon.url,
@@ -1042,14 +1038,10 @@ pub(super) async fn fetch_meta_details_from_addons(
     }
 
     let mut best_ok: Option<(usize, Arc<MediaDetails>)> = None;
-    let mut errors: Vec<(usize, String)> = Vec::new();
-    if let Some(error) = first_error {
-        errors.push((0, error));
-    }
     let mut grace_deadline: Option<tokio::time::Instant> = None;
     let mut grace_expired = false;
 
-    while !pending.is_empty() {
+    while !outcomes.is_empty() {
         // Copy for the async-move branch so the select handler can re-arm; the
         // genre budget binds the pre-result wait too, not just the post-ready grace.
         let deadline = match (grace_deadline, genres_deadline) {
@@ -1062,7 +1054,7 @@ pub(super) async fn fetch_meta_details_from_addons(
             biased;
             next = outcomes.next() => {
                 let Some((index, result)) = next else { break };
-                pending.remove(&index);
+                waiting_for_preferred[index] = false;
                 match result {
                     Ok(details) if !require_genres || details.genres.is_some() => {
                         let is_better = best_ok
@@ -1075,13 +1067,13 @@ pub(super) async fn fetch_meta_details_from_addons(
                             });
                         }
                     }
-                    Ok(_) => {},
-                    Err(error) => errors.push((index, error)),
+                    Err(error) if best_error.as_ref().is_none_or(|(rank, _)| index < *rank) => {
+                        best_error = Some((index, error));
+                    }
+                    _ => {}
                 }
                 if best_ok.as_ref().is_some_and(|(best_index, _)| {
-                    !pending.iter().any(|pending_index| {
-                        *pending_index < *best_index && !recent_stragglers[*pending_index]
-                    })
+                    !waiting_for_preferred[..*best_index].contains(&true)
                 }) {
                     break;
                 }
@@ -1101,9 +1093,8 @@ pub(super) async fn fetch_meta_details_from_addons(
 
     if let Some((best_index, details)) = best_ok {
         if grace_expired {
-            for index in pending {
-                if index < best_index && !recent_stragglers[index] {
-                    let (addon, request_type) = targets[index];
+            for (index, (addon, request_type)) in targets.iter().take(best_index).enumerate() {
+                if waiting_for_preferred[index] {
                     client.note_meta_straggler(&addon.url, request_type, id, generation);
                 }
             }
@@ -1111,10 +1102,7 @@ pub(super) async fn fetch_meta_details_from_addons(
         return Ok(details);
     }
 
-    Err(errors
-        .into_iter()
-        .min_by_key(|(index, _)| *index)
-        .map_or_else(|| "Metadata not found.".to_string(), |(_, error)| error))
+    Err(best_error.map_or_else(|| "Metadata not found.".to_string(), |(_, error)| error))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1137,7 +1125,7 @@ pub struct SourcedAddonSubtitle {
 /// Fetch subtitles from every enabled addon declaring `subtitles` support for
 /// the requested type/id. Failures are isolated per addon: one offline or
 /// malformed source never discards another addon's results.
-pub async fn fetch_addon_subtitles(
+pub(super) async fn fetch_addon_subtitles(
     app: &AppHandle,
     client: &AddonResourceClient,
     type_: &str,
@@ -1166,7 +1154,7 @@ async fn fetch_subtitles_from_addons(
         .filter(|addon| {
             query_ids
                 .iter()
-                .any(|id| subtitle_request_type(addon, type_, id).is_some())
+                .any(|id| resource_request_type(addon, "subtitles", type_, id).is_some())
         })
         .take(MAX_SUBTITLE_SOURCES)
         .enumerate()
@@ -1222,14 +1210,19 @@ async fn fetch_subtitles_from_addons(
     Ok(subtitles)
 }
 
-fn subtitle_request_type<'a>(addon: &'a AddonConfig, type_: &'a str, id: &str) -> Option<&'a str> {
+pub(super) fn resource_request_type<'a>(
+    addon: &'a AddonConfig,
+    resource: &str,
+    type_: &'a str,
+    id: &str,
+) -> Option<&'a str> {
     let fallback = super::media_type::addon_episode_lookup_type(type_);
     let Some(manifest) = addon.capabilities.as_ref() else {
         return Some(fallback);
     };
-    snapshot_request_type(manifest, "subtitles", type_, id).or_else(|| {
+    snapshot_request_type(manifest, resource, type_, id).or_else(|| {
         (fallback != type_)
-            .then(|| snapshot_request_type(manifest, "subtitles", fallback, id))
+            .then(|| snapshot_request_type(manifest, resource, fallback, id))
             .flatten()
     })
 }
@@ -1242,10 +1235,9 @@ async fn fetch_subtitles_for_addon(
 ) -> Result<Arc<[AddonSubtitle]>, String> {
     let mut had_success = false;
     let mut last_error = None;
-    for (request_type, id) in query_ids
-        .iter()
-        .filter_map(|id| subtitle_request_type(addon, type_, id).map(|type_| (type_, id)))
-    {
+    for (request_type, id) in query_ids.iter().filter_map(|id| {
+        resource_request_type(addon, "subtitles", type_, id).map(|type_| (type_, id))
+    }) {
         match client.fetch_subtitles(&addon.url, request_type, id).await {
             Ok(items) => {
                 had_success = true;

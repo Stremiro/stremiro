@@ -1,6 +1,6 @@
-use super::anime_ids::{parse_anime_id, resolve_anime_ids, AnimeId, AnimeIds, ANIME_ID_MAX};
+use super::anime_ids::{bounded_anime_id, parse_anime_id, resolve_anime_ids, AnimeId, AnimeIds};
 use super::enrichment::{EnrichmentClient, Source};
-use super::skip_times::normalize_imdb_id;
+use super::skip_times::resolve_imdb_id;
 use serde::Serialize;
 
 /// Credits payload crossing IPC; mirrors the frontend `TitleCredits` type.
@@ -74,27 +74,61 @@ const TRANSIENT_ERROR: &str = "Credits data is temporarily unavailable.";
 const ANILIST_CREDITS_FIELDS: &str = "id idMal status format duration studios(isMain: true) { nodes { name } } characters(perPage: 12, sort: [ROLE, RELEVANCE, ID]) { edges { role node { name { full } image { large } } voiceActors(language: JAPANESE) { name { full } } } } nextAiringEpisode { episode airingAt } externalLinks { site url type isDisabled }";
 
 /// AniList treats an explicit null variable as a filter: the request must
-/// carry exactly one of `id`/`idMal`. `argument` is a fixed literal, never
-/// user input.
-fn anilist_request_body(argument: &'static str, value: u32) -> Vec<u8> {
+/// carry exactly one of `id`/`idMal`. `operation`, `argument`, and `fields`
+/// are fixed literals, never user input.
+pub(super) fn anilist_media_request_body(
+    operation: &'static str,
+    argument: &'static str,
+    value: u32,
+    fields: &'static str,
+) -> Vec<u8> {
     let query = format!(
-        "query TitleCredits(${argument}: Int!) {{ Media({argument}: ${argument}, type: ANIME) {{ {ANILIST_CREDITS_FIELDS} }} }}"
+        "query {operation}(${argument}: Int!) {{ Media({argument}: ${argument}, type: ANIME) {{ {fields} }} }}"
     );
     serde_json::json!({"query": query, "variables": {argument: value}})
         .to_string()
         .into_bytes()
 }
 
+pub(super) fn decode_anilist_media(
+    bytes: &[u8],
+    argument: &str,
+    expected_id: u32,
+    invalid_message: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| invalid_message.to_string())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| invalid_message.to_string())?;
+    // GraphQL errors are failures even at HTTP 200; a wrong-typed field is too.
+    if let Some(errors) = object.get("errors") {
+        if !errors.as_array().is_some_and(Vec::is_empty) {
+            return Err(invalid_message.to_string());
+        }
+    }
+    let media = object
+        .get_mut("data")
+        .and_then(|data| data.get_mut("Media"))
+        .ok_or_else(|| invalid_message.to_string())?;
+    if media.is_null() {
+        return Ok(None);
+    }
+    if bounded_anime_id(&media[argument]) != Some(expected_id)
+        || bounded_anime_id(&media["id"]).is_none()
+    {
+        return Err(invalid_message.to_string());
+    }
+    Ok(Some(media.take()))
+}
+
 fn bound_text(value: Option<&serde_json::Value>, max: usize) -> Option<String> {
     value?
         .as_str()
         .and_then(|text| super::trim_to_max(text, max))
-}
-
-fn bounded_numeric_id(value: &serde_json::Value) -> bool {
-    value
-        .as_u64()
-        .is_some_and(|id| id > 0 && id <= ANIME_ID_MAX)
 }
 
 /// External http(s) link: bounded, no credentials, no non-routable host;
@@ -169,17 +203,10 @@ fn with_source(source: &'static str, mut credits: TitleCredits) -> TitleCredits 
 
 // --- TVmaze ---
 
-async fn tvmaze_credits(
+pub(super) async fn load_tvmaze_show(
     client: &EnrichmentClient,
-    id: &str,
-    imdb_id: Option<&str>,
-) -> Result<TitleCredits, String> {
-    let Some(imdb) = imdb_id
-        .and_then(normalize_imdb_id)
-        .or_else(|| normalize_imdb_id(id))
-    else {
-        return Ok(TitleCredits::default());
-    };
+    imdb: &str,
+) -> Result<Option<(u64, serde_json::Value)>, String> {
     let key = format!("tvmaze-lookup:{imdb}");
     let url = format!(
         "{}/lookup/shows?imdb={imdb}",
@@ -189,9 +216,25 @@ async fn tvmaze_credits(
         .load(&key, Source::Tvmaze, client.get(&url), decode_tvmaze_show)
         .await?
     else {
+        return Ok(None);
+    };
+    let Some(show_id) = show["id"].as_u64().filter(|&id| id > 0) else {
+        return Ok(None);
+    };
+    Ok(Some((show_id, show)))
+}
+
+async fn tvmaze_credits(
+    client: &EnrichmentClient,
+    id: &str,
+    imdb_id: Option<&str>,
+) -> Result<TitleCredits, String> {
+    let Some(imdb) = resolve_imdb_id(id, imdb_id) else {
         return Ok(TitleCredits::default());
     };
-    let show_id = show["id"].as_u64().unwrap_or_default();
+    let Some((show_id, show)) = load_tvmaze_show(client, &imdb).await? else {
+        return Ok(TitleCredits::default());
+    };
     let cast_key = format!("tvmaze-cast:v2:{show_id}");
     let cast_url = format!("{}/shows/{show_id}/cast", client.base_url(Source::Tvmaze));
     // A cast miss still leaves the lookup facts usable.
@@ -201,7 +244,7 @@ async fn tvmaze_credits(
             Source::Tvmaze,
             client.get(&cast_url),
             TVMAZE_CAST_MAX_BYTES,
-            compact_tvmaze_cast,
+            Some(compact_tvmaze_cast),
             decode_tvmaze_cast,
         )
         .await?
@@ -216,16 +259,14 @@ async fn tvmaze_credits(
     ))
 }
 
-pub(super) fn decode_tvmaze_show(
-    bytes: &[u8],
-) -> Result<(Option<serde_json::Value>, bool), String> {
+fn decode_tvmaze_show(bytes: &[u8]) -> Result<(Option<serde_json::Value>, bool), String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| TRANSIENT_ERROR.to_string())?;
     if value.is_null() {
         return Ok((None, true));
     }
     // A valid show carries a positive bounded numeric id.
-    if bounded_numeric_id(&value["id"]) {
+    if bounded_anime_id(&value["id"]).is_some() {
         Ok((Some(value), false))
     } else {
         Err(TRANSIENT_ERROR.to_string())
@@ -361,7 +402,7 @@ async fn anilist_credits(
     let Some((argument, value)) = anilist_lookup_ids(client, id, imdb_id).await? else {
         return Ok(TitleCredits::default());
     };
-    let body = anilist_request_body(argument, value);
+    let body = anilist_media_request_body("TitleCredits", argument, value, ANILIST_CREDITS_FIELDS);
     let key = format!("anilist-credits:v4:{argument}:{value}");
     let url = client.base_url(Source::AniList).to_string();
     client
@@ -386,10 +427,7 @@ pub(crate) async fn anilist_lookup_ids(
         Some(AnimeId::Mal(mal)) => return Ok(Some(("idMal", mal))),
         Some(AnimeId::AniList(anilist)) => return Ok(Some(("id", anilist))),
         Some(AnimeId::Kitsu(_)) => resolve_anime_ids(client, id).await?,
-        _ => match imdb_id
-            .and_then(normalize_imdb_id)
-            .or_else(|| normalize_imdb_id(id))
-        {
+        _ => match resolve_imdb_id(id, imdb_id) {
             Some(imdb) => resolve_anime_ids(client, &imdb).await?,
             None => return Ok(None),
         },
@@ -438,34 +476,11 @@ fn decode_anilist_credits(
     expected_id: u32,
 ) -> Result<(TitleCredits, bool), String> {
     const INVALID: &str = "Invalid credits response.";
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| INVALID.to_string())?;
-    if value.is_null() {
+    let Some(media) = decode_anilist_media(bytes, argument, expected_id, INVALID)? else {
         return Ok((TitleCredits::default(), true));
-    }
-    let object = value.as_object().ok_or_else(|| INVALID.to_string())?;
-    // GraphQL errors are failures even at HTTP 200; a wrong-typed field is too.
-    if let Some(errors) = object.get("errors") {
-        if errors.as_array().is_some_and(|errors| !errors.is_empty()) || !errors.is_array() {
-            return Err(INVALID.to_string());
-        }
-    }
-    let media = object
-        .get("data")
-        .and_then(|data| data.get("Media"))
-        .ok_or_else(|| INVALID.to_string())?;
-    if media.is_null() {
-        return Ok((TitleCredits::default(), true));
-    }
-    if media[argument].as_u64() != Some(u64::from(expected_id)) {
-        return Err(INVALID.to_string());
-    }
-    // A queried Media must carry its non-null bounded id.
-    if !bounded_numeric_id(&media["id"]) {
-        return Err(INVALID.to_string());
-    }
+    };
     let credits = TitleCredits {
-        people: anilist_people(media),
+        people: anilist_people(&media),
         facts: TitleFacts {
             studio: media["studios"]["nodes"]
                 .as_array()
@@ -507,7 +522,7 @@ fn decode_anilist_credits(
                 airing_at,
             })
         }),
-        streaming_links: anilist_streaming(media),
+        streaming_links: anilist_streaming(&media),
         ..TitleCredits::default()
     };
     let credits = with_source("anilist", credits);

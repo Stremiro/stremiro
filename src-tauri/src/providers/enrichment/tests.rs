@@ -1,4 +1,5 @@
 use super::*;
+use crate::providers::DiskEnvelope;
 use crate::test_helpers::{TempPath, TestHttpServer};
 
 fn decode_json(bytes: &[u8]) -> Result<(serde_json::Value, bool), String> {
@@ -93,6 +94,7 @@ async fn disk_body_ownership_ends_at_the_original_expiration() {
             Arc::new(CachedBody {
                 bytes: Arc::from(&b"{}"[..]),
                 expires_at: SystemTime::now() + FULL_TTL,
+                persisted_to_disk: false,
             }),
             false,
             || true,

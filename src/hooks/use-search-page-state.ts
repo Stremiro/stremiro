@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router';
 
 import { ITEM_SEARCH_DEBOUNCE_MS } from '@/hooks/use-item-search';
+import { foldAsciiCase } from '@/lib/api-cache';
 import { isAppLinkText } from '@/lib/app-links';
 import {
+  MAX_SEARCH_GENRES,
   readSearchFacets,
   rememberSearchParams,
   type SearchFeed,
@@ -18,7 +20,7 @@ export function useSearchPageState() {
     query: urlQuery,
     type: activeType,
     feed: activeFeed,
-    genre: activeGenre,
+    genres: activeGenres,
   } = readSearchFacets(searchParams);
 
   const [input, setInput] = useState({ urlQuery, query: urlQuery });
@@ -85,11 +87,13 @@ export function useSearchPageState() {
     return () => window.clearTimeout(timer);
   }, [flushQuery, isComposing, isLinkDraft, query, searchParams, trimmedQuery, urlQuery]);
 
-  const handleTypeChange = (nextType: SearchMediaType, clearIncompatibleGenre = false) => {
+  const handleTypeChange = (nextType: SearchMediaType, genres = activeGenres) => {
     updateSearchParams((params) => {
       if (nextType === 'all') params.delete('type');
       else params.set('type', nextType);
-      if (clearIncompatibleGenre) params.delete('genre');
+      if (genres === activeGenres) return;
+      params.delete('genre');
+      for (const genre of genres) params.append('genre', genre);
     });
   };
 
@@ -100,13 +104,25 @@ export function useSearchPageState() {
     });
   };
 
-  const handleGenreChange = (genre: string) =>
-    updateSearchParams((params) => params.set('genre', genre));
+  const toggleGenre = (genre: string) => {
+    const key = foldAsciiCase(genre);
+    const remaining = activeGenres.filter((selected) => foldAsciiCase(selected) !== key);
+    if (remaining.length === activeGenres.length) {
+      if (remaining.length >= MAX_SEARCH_GENRES) return;
+      remaining.push(genre);
+    }
+    updateSearchParams((params) => {
+      params.delete('genre');
+      for (const selected of remaining) params.append('genre', selected);
+    });
+  };
 
-  const clearGenre = () => updateSearchParams((params) => params.delete('genre'));
+  const clearGenres = () => updateSearchParams((params) => params.delete('genre'));
 
   const hasActiveFilters =
-    activeType !== 'all' || (!trimmedDebouncedQuery && activeFeed !== 'popular') || !!activeGenre;
+    activeType !== 'all' ||
+    (!trimmedDebouncedQuery && activeFeed !== 'popular') ||
+    activeGenres.length > 0;
 
   const resetFilters = () => {
     updateSearchParams((params) => {
@@ -118,12 +134,11 @@ export function useSearchPageState() {
 
   return {
     activeFeed,
-    activeGenre,
+    activeGenres,
     activeType,
-    clearGenre,
+    clearGenres,
     flushQuery,
     handleFeedChange,
-    handleGenreChange,
     handleTypeChange,
     hasActiveFilters,
     isComposing,
@@ -133,5 +148,6 @@ export function useSearchPageState() {
     setIsComposing,
     trimmedDebouncedQuery,
     trimmedQuery,
+    toggleGenre,
   };
 }

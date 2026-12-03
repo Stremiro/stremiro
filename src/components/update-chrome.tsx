@@ -3,11 +3,11 @@ import { cn } from '@/lib/utils';
 const SAFE_ACCENT_FILL = 'color-mix(in srgb, var(--accent-act) 72%, white)';
 
 /** Accent hairline shared by update surfaces: refined, accent-synced, never loud. */
-export function UpdateAccentHairline({ className }: { className?: string }) {
+export function UpdateAccentHairline() {
   return (
     <span
       aria-hidden='true'
-      className={cn('pointer-events-none absolute inset-x-5 top-0 h-px', className)}
+      className='pointer-events-none absolute inset-x-5 top-0 h-px'
       style={{
         background: `linear-gradient(90deg, transparent 0%, color-mix(in srgb, ${SAFE_ACCENT_FILL} 55%, transparent) 50%, transparent 100%)`,
       }}
@@ -42,11 +42,9 @@ export function UpdateAsciiMotif({
 export function UpdateProgressBar({
   percent,
   className,
-  barClassName,
 }: {
   percent: number | null;
   className?: string;
-  barClassName?: string;
 }) {
   return (
     <div
@@ -61,7 +59,6 @@ export function UpdateProgressBar({
         className={cn(
           'h-full origin-left rounded-full transition-transform duration-300 motion-reduce:transition-none',
           percent === null && 'w-1/3 motion-safe:animate-pulse',
-          barClassName,
         )}
         style={{
           backgroundColor: SAFE_ACCENT_FILL,

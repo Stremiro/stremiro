@@ -14,7 +14,7 @@ use super::streaming_helpers::{
 use super::{js_trim, normalize_media_id, normalize_non_empty, normalize_stream_media_type};
 use crate::providers::addons::{remaining_stream_cache_ttl_ms, AddonStream, AddonTransport};
 use crate::providers::lock_or_recover;
-use futures_util::stream::{self, FuturesUnordered};
+use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -420,49 +420,6 @@ fn find_preferred_position(
     })
 }
 
-async fn resolve_candidate_results<S>(
-    mut candidates: S,
-    excluded_resolved_url: Option<&str>,
-) -> Result<BestResolvedStream, ResolveStreamError>
-where
-    S: futures_util::Stream<Item = CandidateProbeResult> + Unpin,
-{
-    let mut errors = Vec::new();
-    let mut rate_limited = false;
-    while let Some((candidate, result)) = candidates.next().await {
-        let source_name = candidate.source_name.as_deref().unwrap_or("Unknown source");
-        match result {
-            Ok(Ok(resolved))
-                if resolved_url_escapes_exclusion(excluded_resolved_url, &resolved.url) =>
-            {
-                return Ok(candidate_resolved_stream(candidate, resolved));
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                rate_limited |= error.rate_limited;
-                push_bounded_error(&mut errors, format!("{source_name}: {}", error.message));
-            }
-            Err(_) => push_bounded_error(
-                &mut errors,
-                format!("{source_name} timed out while resolving."),
-            ),
-        }
-    }
-
-    let summary = errors.join(" | ");
-    let message = if summary.is_empty() {
-        "Unable to resolve a playable stream from the best candidates.".to_string()
-    } else {
-        format!("Unable to resolve a playable stream from the best candidates. {summary}")
-    };
-    let kind = if rate_limited {
-        ResolveStreamErrorKind::RateLimited
-    } else {
-        ResolveStreamErrorKind::Failed
-    };
-    Err(ResolveStreamError::new(kind, message))
-}
-
 async fn resolve_probe_candidates<P, F>(
     inputs: Vec<(StreamResolveCandidateInput, Duration, ProbeRequestIdentity)>,
     excluded_stream_key: Option<&str>,
@@ -491,44 +448,76 @@ where
             });
     let mut pending = FuturesUnordered::new();
     pending.extend(inputs.by_ref().take(BEST_STREAM_PROBE_CONCURRENCY));
-    let candidates = stream::unfold(
-        (pending, inputs, BTreeMap::new(), 0, None),
-        move |(mut pending, mut inputs, mut completed, mut next_rank, mut winner_at)| async move {
-            loop {
-                if let Some(result) = completed.remove(&next_rank) {
-                    next_rank += 1;
-                    return Some((result, (pending, inputs, completed, next_rank, winner_at)));
+    let mut completed = BTreeMap::<usize, CandidateProbeResult>::new();
+    let mut next_rank = 0;
+    let mut winner_at = None;
+    let mut errors = Vec::new();
+    let mut rate_limited = false;
+
+    loop {
+        if let Some((candidate, result)) = completed.remove(&next_rank) {
+            next_rank += 1;
+            let source_name = candidate.source_name.as_deref().unwrap_or("Unknown source");
+            match result {
+                Ok(Ok(resolved))
+                    if resolved_url_escapes_exclusion(excluded_resolved_url, &resolved.url) =>
+                {
+                    return Ok(candidate_resolved_stream(candidate, resolved));
                 }
-                let next = match winner_at {
-                    Some(landed) => {
-                        match tokio::time::timeout_at(landed + RANKED_WINNER_GRACE, pending.next())
-                            .await
-                        {
-                            Ok(next) => next,
-                            Err(_) => {
-                                next_rank = *completed.keys().next()?;
-                                continue;
-                            }
-                        }
-                    }
-                    None => pending.next().await,
-                };
-                let (rank, result) = next?;
-                if matches!(&result.1, Ok(Ok(resolved)) if resolved_url_escapes_exclusion(
-                    excluded_resolved_url,
-                    &resolved.url,
-                )) {
-                    winner_at.get_or_insert_with(Instant::now);
-                } else if winner_at.is_none() && Instant::now() < deadline {
-                    if let Some(next) = inputs.next() {
-                        pending.push(next);
-                    }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    rate_limited |= error.rate_limited;
+                    push_bounded_error(&mut errors, format!("{source_name}: {}", error.message));
                 }
-                completed.insert(rank, result);
+                Err(_) => push_bounded_error(
+                    &mut errors,
+                    format!("{source_name} timed out while resolving."),
+                ),
             }
-        },
-    );
-    resolve_candidate_results(Box::pin(candidates), excluded_resolved_url).await
+            continue;
+        }
+
+        let next = match winner_at {
+            Some(landed) => {
+                match tokio::time::timeout_at(landed + RANKED_WINNER_GRACE, pending.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        let Some(&rank) = completed.keys().next() else {
+                            break;
+                        };
+                        next_rank = rank;
+                        continue;
+                    }
+                }
+            }
+            None => pending.next().await,
+        };
+        let Some((rank, result)) = next else { break };
+        if matches!(&result.1, Ok(Ok(resolved)) if resolved_url_escapes_exclusion(
+            excluded_resolved_url,
+            &resolved.url,
+        )) {
+            winner_at.get_or_insert_with(Instant::now);
+        } else if winner_at.is_none() && Instant::now() < deadline {
+            if let Some(next) = inputs.next() {
+                pending.push(next);
+            }
+        }
+        completed.insert(rank, result);
+    }
+
+    let summary = errors.join(" | ");
+    let message = if summary.is_empty() {
+        "Unable to resolve a playable stream from the best candidates.".to_string()
+    } else {
+        format!("Unable to resolve a playable stream from the best candidates. {summary}")
+    };
+    let kind = if rate_limited {
+        ResolveStreamErrorKind::RateLimited
+    } else {
+        ResolveStreamErrorKind::Failed
+    };
+    Err(ResolveStreamError::new(kind, message))
 }
 
 fn build_probe_candidates(

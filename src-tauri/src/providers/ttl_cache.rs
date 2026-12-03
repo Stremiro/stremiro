@@ -52,6 +52,9 @@ impl<V: Clone> TtlCache<V> {
 
     fn get_fresh(&self, key: &str, not_before: Option<Instant>) -> Option<V> {
         let mut state = lock_or_recover(&self.state);
+        if state.entries.is_empty() {
+            return None;
+        }
         // Any read can release expired siblings; the next-expiry hint skips fresh scans.
         Self::retain_fresh(&mut state, Instant::now());
         let entry = state.entries.get(key)?;
@@ -78,7 +81,6 @@ impl<V: Clone> TtlCache<V> {
         ttl: Duration,
         still_fresh: impl Fn() -> bool,
     ) {
-        let expires_at = Instant::now() + ttl;
         let mut state = lock_or_recover(&self.state);
         if !still_fresh() {
             return;
@@ -86,9 +88,20 @@ impl<V: Clone> TtlCache<V> {
         // A cache below its capacity can still retain large, expired payloads.
         let now = Instant::now();
         Self::retain_fresh(&mut state, now);
+        self.insert_entry(&mut state, key, value, now, now + ttl);
+    }
+
+    fn insert_entry(
+        &self,
+        state: &mut CacheState<V>,
+        key: &str,
+        value: V,
+        inserted_at: Instant,
+        expires_at: Instant,
+    ) {
         let entry = TtlEntry {
             value,
-            inserted_at: now,
+            inserted_at,
             expires_at,
         };
         state.next_expiry = Some(
@@ -118,10 +131,31 @@ impl<V: Clone> TtlCache<V> {
 
     pub(crate) fn purge_expired(&self) {
         let mut state = lock_or_recover(&self.state);
-        Self::retain_fresh(&mut state, Instant::now());
-        // Idle sweeps reclaim empty tables without rehashing populated caches.
+        if !state.entries.is_empty() {
+            Self::retain_fresh(&mut state, Instant::now());
+        }
+        Self::shrink_if_sparse(&mut state.entries);
+    }
+
+    pub(crate) fn retain(&self, mut keep: impl FnMut(&V) -> bool) {
+        let mut state = lock_or_recover(&self.state);
         if state.entries.is_empty() {
-            state.entries.shrink_to_fit();
+            return;
+        }
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| keep(&entry.value));
+        if state.entries.len() != before {
+            state.next_expiry = state.entries.values().map(|entry| entry.expires_at).min();
+            Self::shrink_if_sparse(&mut state.entries);
+        }
+    }
+
+    fn shrink_if_sparse(entries: &mut HashMap<String, TtlEntry<V>>) {
+        // Reclaim empty or heavily over-allocated tables during idle sweeps without
+        // thrashing actively populated caches.
+        if entries.is_empty() || (entries.capacity() > 64 && entries.len() * 4 < entries.capacity())
+        {
+            entries.shrink_to_fit();
         }
     }
 
@@ -133,7 +167,24 @@ impl<V: Clone> TtlCache<V> {
             state.next_expiry = state.entries.values().map(|entry| entry.expires_at).min();
         }
     }
+}
 
+impl TtlCache<Instant> {
+    /// Atomically extend a rate-limit deadline to at least `now + delay` under one lock.
+    pub(crate) fn extend_deadline(&self, key: &str, delay: Duration) {
+        let mut state = lock_or_recover(&self.state);
+        let now = Instant::now();
+        Self::retain_fresh(&mut state, now);
+        let candidate = now + delay;
+        let until = state
+            .entries
+            .get(key)
+            .map_or(candidate, |entry| entry.value.max(candidate));
+        self.insert_entry(&mut state, key, until, now, until);
+    }
+}
+
+impl<V: Clone> TtlCache<V> {
     pub(crate) fn clear(&self) {
         let mut state = lock_or_recover(&self.state);
         state.entries = HashMap::new();
@@ -183,6 +234,9 @@ impl Drop for InFlightClaim<'_> {
         drop(self.lock.take());
         if matches!(locks.get(self.key), Some(lock) if Arc::strong_count(lock) == 1) {
             locks.remove(self.key);
+            if locks.is_empty() && locks.capacity() > 32 {
+                locks.shrink_to_fit();
+            }
         }
     }
 }
@@ -219,13 +273,13 @@ pub(crate) enum CooldownGate<'a> {
 /// RAII release for a probe claim — a cancelled probe must clear `probing` or the key never probes again.
 pub(crate) struct CooldownProbe<'a> {
     cooldown: &'a FetchFailureCooldown,
-    key: String,
+    key: &'a str,
     probe_id: u64,
 }
 
 impl Drop for CooldownProbe<'_> {
     fn drop(&mut self) {
-        self.cooldown.release_probe(&self.key, self.probe_id);
+        self.cooldown.release_probe(self.key, self.probe_id);
     }
 }
 
@@ -247,6 +301,9 @@ impl FetchFailureCooldown {
     /// True while `key` holds an unexpired mark, regardless of probe state. Expired entries drop on read.
     pub(crate) fn cooling_down(&self, key: &str) -> bool {
         let mut table = lock_or_recover(&self.table);
+        if table.marks.is_empty() {
+            return false;
+        }
         match table.marks.get(key) {
             Some(mark) if mark.until > Instant::now() => true,
             Some(_) => {
@@ -259,32 +316,30 @@ impl FetchFailureCooldown {
 
     /// `Open` when unmarked/expired; on a marked key the first caller past the
     /// probe window claims `Probe`, the rest get `Cooldown`.
-    pub(crate) fn gate(&self, key: &str) -> CooldownGate<'_> {
+    pub(crate) fn gate<'a>(&'a self, key: &'a str) -> CooldownGate<'a> {
         let mut table = lock_or_recover(&self.table);
-        let now = Instant::now();
-        match table.marks.get(key) {
-            Some(mark) if mark.until > now => {
-                if mark.probing || mark.next_probe_at > now {
-                    return CooldownGate::Cooldown;
-                }
-            }
-            Some(_) => {
-                table.marks.remove(key);
-                return CooldownGate::Open;
-            }
-            None => return CooldownGate::Open,
+        if table.marks.is_empty() {
+            return CooldownGate::Open;
         }
-        table.probe_seq += 1;
-        let probe_id = table.probe_seq;
-        let mark = table
-            .marks
-            .get_mut(key)
-            .expect("mark checked present above");
+        let now = Instant::now();
+        let CooldownTable { marks, probe_seq } = &mut *table;
+        let Some(mark) = marks.get_mut(key) else {
+            return CooldownGate::Open;
+        };
+        if mark.until <= now {
+            marks.remove(key);
+            return CooldownGate::Open;
+        }
+        if mark.probing || mark.next_probe_at > now {
+            return CooldownGate::Cooldown;
+        }
+        *probe_seq += 1;
+        let probe_id = *probe_seq;
         mark.probing = true;
         mark.probe_id = probe_id;
         CooldownGate::Probe(CooldownProbe {
             cooldown: self,
-            key: key.to_string(),
+            key,
             probe_id,
         })
     }
@@ -298,21 +353,22 @@ impl FetchFailureCooldown {
             return;
         }
         let now = Instant::now();
-        table
-            .marks
-            .entry(key.to_string())
-            .and_modify(|mark| {
-                mark.until = now + self.ttl;
-                if !mark.probing {
-                    mark.next_probe_at = mark.next_probe_at.max(now + COOLDOWN_PROBE_GAP);
-                }
-            })
-            .or_insert_with(|| CooldownMark {
-                until: now + self.ttl,
-                next_probe_at: now,
-                probing: false,
-                probe_id: 0,
-            });
+        if let Some(mark) = table.marks.get_mut(key) {
+            mark.until = now + self.ttl;
+            if !mark.probing {
+                mark.next_probe_at = mark.next_probe_at.max(now + COOLDOWN_PROBE_GAP);
+            }
+        } else {
+            table.marks.insert(
+                key.to_string(),
+                CooldownMark {
+                    until: now + self.ttl,
+                    next_probe_at: now,
+                    probing: false,
+                    probe_id: 0,
+                },
+            );
+        }
         if table.marks.len() > COOLDOWN_CAPACITY {
             table
                 .marks
@@ -368,7 +424,7 @@ impl FetchFailureCooldown {
     /// unless a `clear_cache` landed meanwhile.
     pub(crate) fn clear_for_success(&self, key: &str, generation: &AtomicU64, expected: u64) {
         let mut table = lock_or_recover(&self.table);
-        if generation.load(Ordering::SeqCst) == expected {
+        if !table.marks.is_empty() && generation.load(Ordering::SeqCst) == expected {
             table.marks.remove(key);
         }
     }
@@ -376,10 +432,12 @@ impl FetchFailureCooldown {
     /// Drop expired marks without disturbing active probes.
     pub(crate) fn purge_expired(&self) {
         let mut table = lock_or_recover(&self.table);
-        let now = Instant::now();
-        table
-            .marks
-            .retain(|_, mark| mark.probing || mark.until > now);
+        if !table.marks.is_empty() {
+            let now = Instant::now();
+            table
+                .marks
+                .retain(|_, mark| mark.probing || mark.until > now);
+        }
         if table.marks.is_empty() {
             table.marks.shrink_to_fit();
         }

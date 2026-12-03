@@ -1,4 +1,6 @@
-import { nonBlank } from '@/lib/utils';
+import { canonicalizeSearchText, foldAsciiCase } from '@/lib/api-cache';
+
+export const MAX_SEARCH_GENRES = 3;
 
 // `all` omits the IPC media type so Rust fetches both movie and series catalogs.
 export type SearchMediaType = 'all' | 'movie' | 'series' | 'anime';
@@ -13,17 +15,25 @@ export interface SearchFacets {
   query: string;
   type: SearchMediaType;
   feed: SearchFeed;
-  genre?: string;
+  genres: string[];
 }
 
 export function readSearchFacets(params: URLSearchParams): SearchFacets {
   const type = params.get('type');
   const feed = params.get('feed');
+  const genres = new Map<string, string>();
+  for (const value of params.getAll('genre')) {
+    const genre = canonicalizeSearchText(value);
+    if (!genre) continue;
+    const key = foldAsciiCase(genre);
+    if (!genres.has(key)) genres.set(key, genre);
+    if (genres.size === MAX_SEARCH_GENRES) break;
+  }
   return {
     query: params.get('q') ?? '',
     type: type === 'movie' || type === 'series' || type === 'anime' ? type : 'all',
     feed: feed === 'featured' || feed === 'new' ? feed : 'popular',
-    genre: nonBlank(params.get('genre')),
+    genres: [...genres.values()],
   };
 }
 

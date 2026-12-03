@@ -11,7 +11,7 @@ use crate::commands::streaming_helpers::prepare_addon_streams;
 use crate::providers::addons::{
     detect_stream_flags, AddonStream, SelectionPriority, StreamEpisodeMatchKind,
     StreamMatchBadgeKind, StreamMatchSummary, StreamMatchTier, StreamPackCoverage,
-    StreamRecommendationReason, StreamResolution, StreamTitleMatch,
+    StreamRecommendationReason, StreamResolution,
 };
 use crate::test_helpers::test_stream;
 use std::collections::HashMap;
@@ -24,45 +24,44 @@ fn selector_badges_preserve_order_tier_precedence_and_pack_suppression() {
 
     let mut stream = test_stream();
     for (episode, seasons, badge, tier, pack_allowed) in [
-        (None, None, None, None, true),
-        (Some(Episode::None), None, None, None, false),
+        (Episode::None, None, None, None, true),
         (
-            Some(Episode::Exact),
+            Episode::Exact,
             None,
             Some(Badge::Episode),
             Some(Tier::Exact),
             true,
         ),
         (
-            Some(Episode::EpisodeRange),
+            Episode::EpisodeRange,
             None,
             Some(Badge::Range),
             Some(Tier::EpisodeRange),
             false,
         ),
         (
-            Some(Episode::SeasonPack),
+            Episode::SeasonPack,
             None,
             Some(Badge::Season),
             Some(Tier::SeasonPack),
             false,
         ),
         (
-            Some(Episode::SeasonPack),
+            Episode::SeasonPack,
             Some(vec![]),
             Some(Badge::Season),
             Some(Tier::SeasonPack),
             false,
         ),
         (
-            Some(Episode::SeasonPack),
+            Episode::SeasonPack,
             Some(vec![1]),
             Some(Badge::Season),
             Some(Tier::SeasonPack),
             false,
         ),
         (
-            Some(Episode::SeasonPack),
+            Episode::SeasonPack,
             Some(vec![1, 2]),
             Some(Badge::MultiSeason),
             Some(Tier::SeasonPack),
@@ -70,29 +69,20 @@ fn selector_badges_preserve_order_tier_precedence_and_pack_suppression() {
         ),
     ] {
         for (title, title_badge, title_tier) in [
-            (None, None, None),
-            (
-                Some(StreamTitleMatch::Close),
-                Some(Badge::Title),
-                Some(Tier::Title),
-            ),
-            (
-                Some(StreamTitleMatch::Partial),
-                Some(Badge::TitlePartial),
-                None,
-            ),
+            (1, None, None),
+            (2, Some(Badge::TitlePartial), None),
+            (3, Some(Badge::TitlePartial), None),
+            (4, Some(Badge::Title), Some(Tier::Title)),
         ] {
             for is_batch in [false, true] {
-                stream.match_summary = Some(StreamMatchSummary {
-                    episode,
-                    title,
-                    pack_coverage: seasons.as_ref().map(|seasons| StreamPackCoverage {
+                stream.match_summary = seasons.as_ref().map(|seasons| StreamMatchSummary {
+                    pack_coverage: StreamPackCoverage {
                         seasons: seasons.clone(),
                         episode_ranges: None,
-                    }),
+                    },
                 });
                 stream.presentation.is_batch = is_batch;
-                set_stream_match_badges(&mut stream);
+                set_stream_match_badges(&mut stream, episode, title);
                 assert_eq!(
                     stream.match_badge_kinds,
                     badge.into_iter().chain(title_badge).collect::<Vec<_>>()
@@ -102,14 +92,6 @@ fn selector_badges_preserve_order_tier_precedence_and_pack_suppression() {
             }
         }
     }
-    for is_batch in [false, true] {
-        stream.match_summary = None;
-        stream.presentation.is_batch = is_batch;
-        set_stream_match_badges(&mut stream);
-        assert!(stream.match_badge_kinds.is_empty());
-        assert_eq!(stream.match_tier, None);
-        assert_eq!(stream.show_pack_badge, is_batch);
-    }
 }
 
 #[test]
@@ -117,6 +99,7 @@ fn selector_badge_fields_are_backend_owned_and_serialize_with_the_ui_contract() 
     let mut stream: AddonStream = serde_json::from_value(serde_json::json!({
         "matchBadgeKinds": { "spoofed": true },
         "matchTier": 123,
+        "matchSummary": "invalid summary",
         "showPackBadge": "true",
     }))
     .unwrap();
@@ -134,6 +117,7 @@ fn selector_badge_fields_are_backend_owned_and_serialize_with_the_ui_contract() 
     stream.match_tier = Some(StreamMatchTier::SeasonPack);
     stream.show_pack_badge = true;
     let dto = serde_json::to_value(&stream).unwrap();
+    assert!(dto.get("matchSummary").is_none());
     assert_eq!(
         dto["matchBadgeKinds"],
         serde_json::json!([
@@ -933,8 +917,8 @@ fn resort_reuses_fetch_context_and_owned_pack_coverage() {
     let coverage_pointer = streams[0]
         .match_summary
         .as_ref()
-        .and_then(|summary| summary.pack_coverage.as_ref())
         .expect("pack coverage")
+        .pack_coverage
         .seasons
         .as_ptr();
     assert_eq!(
@@ -964,6 +948,10 @@ fn resort_reuses_fetch_context_and_owned_pack_coverage() {
     let priority = arrival.selection_priority.expect("selection priority");
     assert_eq!(priority.title_match, 4);
     assert_eq!(priority.language, 6);
+    assert!(serde_json::to_value(arrival)
+        .unwrap()
+        .get("matchSummary")
+        .is_none());
     let pack = streams
         .iter()
         .find(|stream| stream.stream_key == "s:pack")
@@ -972,8 +960,8 @@ fn resort_reuses_fetch_context_and_owned_pack_coverage() {
     assert_eq!(
         pack.match_summary
             .as_ref()
-            .and_then(|summary| summary.pack_coverage.as_ref())
             .expect("reused pack coverage")
+            .pack_coverage
             .seasons
             .as_ptr(),
         coverage_pointer
@@ -986,11 +974,10 @@ fn resort_reuses_fetch_context_and_owned_pack_coverage() {
         serde_json::to_value(&final_streams[0]).unwrap(),
         serde_json::to_value(pack).unwrap()
     );
-    assert!(final_streams[0]
-        .match_summary
-        .as_ref()
-        .and_then(|summary| summary.pack_coverage.as_ref())
-        .is_some());
+    assert_eq!(
+        serde_json::to_value(pack).unwrap()["matchSummary"]["packCoverage"],
+        serde_json::to_value(&pack.match_summary.as_ref().unwrap().pack_coverage).unwrap()
+    );
 }
 
 #[test]

@@ -6,9 +6,8 @@ import { RemoteImage } from '@/components/remote-image';
 import { WatchProgressStrip } from '@/components/watch-progress-strip';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useInlineMenu } from '@/hooks/use-inline-menu';
-import { useLocalDay } from '@/hooks/use-local-day';
 import { copyText } from '@/lib/notify';
-import { warmPlayerChunk } from '@/lib/route-chunks';
+import { warmStreamSelectorChunk } from '@/lib/route-chunks';
 import { formatAirDate, parseLocalScheduleDate, SHORT_DATE_FORMATTER } from '@/lib/schedule-dates';
 import { cn, formatSeasonEpisode, getEpisodeTitle } from '@/lib/utils';
 
@@ -18,6 +17,7 @@ const EMPHASIS_LABELS = { resume: 'Resume', next: 'Up next' } as const;
 
 interface EpisodeCardProps {
   episode: Episode;
+  localDay: Date;
   emphasis: EpisodeEmphasis;
   isSpoiler: boolean;
   isWatched: boolean;
@@ -37,6 +37,7 @@ interface EpisodeCardProps {
 
 export function EpisodeCard({
   episode,
+  localDay,
   emphasis,
   isSpoiler,
   isWatched,
@@ -52,7 +53,6 @@ export function EpisodeCard({
   onToggleWatched,
   onMarkWatchedThrough,
 }: EpisodeCardProps) {
-  const localDay = useLocalDay();
   const [thumbnail, onThumbnailError] = useFailedSrc(episode.thumbnail);
   const descriptionId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -67,10 +67,9 @@ export function EpisodeCard({
     : episode.overview?.trim() || null;
   const title = getEpisodeTitle(isSpoiler ? undefined : episode.title, episode.episode);
   const coordinates = formatSeasonEpisode(episode.season, episode.episode);
-  const airDate = formatAirDate(episode.releaseDate, localDay);
   const releaseDate = !isAired ? parseLocalScheduleDate(episode.releaseDate) : null;
   const releaseLabel = isAired
-    ? airDate
+    ? formatAirDate(episode.releaseDate, localDay)
     : releaseDate
       ? `Not Yet Aired · ${SHORT_DATE_FORMATTER.format(releaseDate)}`
       : 'Not Yet Aired';
@@ -83,8 +82,8 @@ export function EpisodeCard({
         ref={resumeRef}
         data-episode-season={episode.season}
         data-episode-number={episode.episode}
-        onPointerEnter={warmPlayerChunk}
-        onFocus={warmPlayerChunk}
+        onPointerEnter={warmStreamSelectorChunk}
+        onFocus={warmStreamSelectorChunk}
         onClick={() => onPlay(episode)}
         aria-label={watchButtonLabel}
         aria-describedby={description ? descriptionId : undefined}
@@ -145,10 +144,7 @@ export function EpisodeCard({
           <WatchProgressStrip percent={progressPercent} className='z-20' />
         </span>
         <span className={cn('block px-0.5 pb-1 pt-2.5', menu.presence.mounted && 'opacity-0')}>
-          <span
-            title={title}
-            className='line-clamp-2 text-[15px] font-semibold leading-5 text-zinc-100 transition-colors duration-150 group-hover/card:text-white motion-reduce:transition-none'
-          >
+          <span className='line-clamp-2 text-[15px] font-semibold leading-5 text-zinc-100 transition-colors duration-150 group-hover/card:text-white motion-reduce:transition-none'>
             {title}
           </span>
           <span className='mt-1 flex min-w-0 items-center gap-1.5 text-[12px] leading-4 tabular-nums text-zinc-400'>
@@ -197,7 +193,7 @@ export function EpisodeCard({
               'flex h-7 w-7 items-center justify-center rounded-md border transition-colors duration-150',
               isWatched
                 ? 'border-(--accent-act) bg-(--accent-act) text-(--on-accent-act)'
-                : 'border-white/15 bg-black/65 text-white/65 backdrop-blur-xs group-not-aria-disabled/watch:group-hover/watch:border-white/30 group-not-aria-disabled/watch:group-hover/watch:text-white group-focus-visible/watch:text-white',
+                : 'border-white/15 bg-black/70 text-white/65 group-hover/card:backdrop-blur-xs group-focus-within/card:backdrop-blur-xs group-not-aria-disabled/watch:group-hover/watch:border-white/30 group-not-aria-disabled/watch:group-hover/watch:text-white group-focus-visible/watch:text-white',
             )}
           >
             <Check aria-hidden='true' className='h-3.5 w-3.5' strokeWidth={2.5} />

@@ -16,8 +16,8 @@ import {
   PLAYER_ACTIONS,
   type PlayerActionId,
   type PlayerKeymap,
+  type ShortcutRow,
 } from '@/lib/player-keybindings';
-import { BROWSE_SHORTCUTS, CALENDAR_SHORTCUTS } from '@/lib/shortcuts';
 import { cn } from '@/lib/utils';
 import {
   SETTINGS_CAPTION_CLASS,
@@ -34,6 +34,23 @@ const MODIFIER_KEYS = new Set(['shift', 'control', 'alt', 'altgraph', 'meta', 'o
 const KEY_SLOT_CLASS =
   'inline-flex h-8 min-w-8 cursor-pointer items-center justify-center whitespace-nowrap rounded-[5px] border px-2.5 font-mono text-[12.5px] font-medium leading-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/45 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 motion-reduce:transition-none';
 const SHORTCUT_CAPTION_CLASS = `mb-2 border-b border-white/[0.06] pb-2 ${SETTINGS_CAPTION_CLASS}`;
+// Outside the player: global keys from `use-browse-hotkeys`, then the Home hero and collection selection.
+const BROWSE_SHORTCUTS: ShortcutRow[] = [
+  { label: 'Search', keys: ['/', 'Ctrl+K'] },
+  { label: 'Switch section', keys: ['Alt+1–5'] },
+  { label: 'Back', keys: ['Esc', 'Alt+←'] },
+  { label: 'Forward', keys: ['Alt+→'] },
+  { label: 'Previous / next featured title', keys: ['←', '→'] },
+  { label: 'Find in collection or settings', keys: ['Ctrl+F'] },
+  { label: 'Select all while selecting', keys: ['Ctrl+A'] },
+];
+
+// Page-local bindings from the Calendar page's keydown handler.
+const CALENDAR_SHORTCUTS: ShortcutRow[] = [
+  { label: 'Previous / next month', keys: ['←', '→'] },
+  { label: 'This month', keys: ['T'] },
+];
+
 export const FIXED_SHORTCUT_SECTIONS = [
   ['Player', FIXED_PLAYER_SHORTCUTS],
   ['Browsing', BROWSE_SHORTCUTS],
@@ -46,18 +63,23 @@ interface Capture {
 }
 
 export function ShortcutsSection() {
-  const { preferences, isHydrating, preferencesQuery, savePreferences } = useAppUiPreferences();
-  const keymap = createPlayerKeymap(
-    preferences.effectivePlayerKeybindings,
-    preferences.playerKeybindings,
-  );
+  const {
+    preferences: { effectivePlayerKeybindings, playerKeybindings },
+    isHydrating,
+    preferencesQuery,
+    savePreferences,
+  } = useAppUiPreferences((prefs) => ({
+    effectivePlayerKeybindings: prefs.effectivePlayerKeybindings,
+    playerKeybindings: prefs.playerKeybindings,
+  }));
+  const keymap = createPlayerKeymap(effectivePlayerKeybindings, playerKeybindings);
   const [isSaving, setIsSaving] = useState(false);
   const [capture, setCapture] = useState<Capture | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const captureSequence = useRef(0);
   const bindingRevision = useRef(0);
   const mountedRef = useMountedRef();
-  const hasOverrides = Object.keys(preferences.playerKeybindings).length > 0;
+  const hasOverrides = Object.keys(playerKeybindings).length > 0;
 
   const save = (next: Record<string, string[]>): Promise<boolean> => {
     bindingRevision.current += 1;
@@ -76,7 +98,7 @@ export function ShortcutsSection() {
   const handleResetAll = () => {
     if (isSaving || !hasOverrides) return;
     cancelCapture();
-    const previous = preferences.playerKeybindings;
+    const previous = playerKeybindings;
     const saving = save({});
     const resetRevision = bindingRevision.current;
     void saving.then((saved) => {
@@ -295,7 +317,7 @@ function PlayerBindingRow({
       <span className='flex min-w-0 flex-1 items-center gap-2 text-[14.5px] font-medium leading-snug text-zinc-200 transition-colors duration-150 group-hover/shortcut:text-white motion-reduce:transition-none'>
         <span className='truncate'>{label}</span>
         {customized ? (
-          <span title='Customized' className='size-1.5 shrink-0 rounded-full bg-(--accent-nav)'>
+          <span className='size-1.5 shrink-0 rounded-full bg-(--accent-nav)'>
             <span className='sr-only'>Customized</span>
           </span>
         ) : null}
@@ -305,7 +327,6 @@ function PlayerBindingRow({
           <button
             type='button'
             aria-label={`Reset ${label} to default`}
-            title='Reset to default'
             disabled={disabled}
             aria-disabled={isSaving || undefined}
             onClick={() => {
@@ -338,7 +359,6 @@ function PlayerBindingRow({
                     ? `${label}: ${keyLabel}. Change key`
                     : `Add a key for ${label}`
               }
-              title={key === null && !listening ? 'Add alternate key' : undefined}
               onClick={() => {
                 if (isSaving) return;
                 if (listening) onCancelCapture();

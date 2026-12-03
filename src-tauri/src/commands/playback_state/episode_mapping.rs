@@ -95,7 +95,7 @@ fn episode_mapping_scope_key(snapshot_key: &str) -> Option<&str> {
 /// resolves numberless "final season" claims through it: a requested season at/beyond
 /// the max is the only season such a claim can refer to. `None` → caller degrades to "not final".
 pub(super) fn max_mapped_canonical_season<'a>(
-    index_keys: impl IntoIterator<Item = &'a String>,
+    index_keys: impl IntoIterator<Item = &'a str>,
     media_type: &str,
     media_id: &str,
 ) -> Option<u32> {
@@ -444,10 +444,7 @@ fn mapped_canonical_season_is_final(
         let Some(index) = value.and_then(serde_json::Value::as_array) else {
             return false;
         };
-        let keys = index.iter().filter_map(|value| match value {
-            serde_json::Value::String(key) => Some(key),
-            _ => None,
-        });
+        let keys = index.iter().filter_map(serde_json::Value::as_str);
         max_mapped_canonical_season(keys, media_type, media_id)
             .is_some_and(|max_season| season >= max_season)
     })

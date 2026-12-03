@@ -12,9 +12,9 @@ import {
   RotateCcw,
   type LucideIcon,
 } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { AccentControls, resolveAccentPreviewColor } from '@/components/accent-controls';
+import { AccentControls } from '@/components/accent-controls';
 import { Button } from '@/components/ui/button';
 import {
   type AccentTargets,
@@ -24,7 +24,7 @@ import {
 } from '@/hooks/use-local-profile';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { getErrorMessage } from '@/lib/api';
-import { applyAccentVars, cn } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import {
   SETTINGS_INSET_SURFACE_CLASS,
   SettingsBody,
@@ -127,19 +127,6 @@ export function AppearanceSettings() {
   const [draftIntensity, setDraftIntensity] = useState<number>();
   const accentDraftGenerationRef = useRef(0);
   const mountedRef = useMountedRef();
-  const profileRef = useRef(profile);
-  useLayoutEffect(() => {
-    profileRef.current = profile;
-  }, [profile]);
-
-  useEffect(() => {
-    if (draftAccentColor === undefined) return;
-    applyAccentVars(
-      resolveAccentPreviewColor(draftAccentColor, profile.accentColor),
-      profile.accentTargets,
-    );
-    return () => applyAccentVars(profileRef.current.accentColor, profileRef.current.accentTargets);
-  }, [draftAccentColor, profile.accentColor, profile.accentTargets]);
 
   const saveProfile = (updates: LocalProfileUpdate) => {
     if (isHydrating) return;
@@ -202,7 +189,6 @@ export function AppearanceSettings() {
               <Button
                 variant='ghost'
                 aria-label='Reset appearance'
-                title='Reset color, glow and tint targets'
                 aria-disabled={isHydrating || !appearanceChanged || undefined}
                 onClick={resetAppearance}
                 className='h-9 gap-1.5 px-3 text-[13px] text-zinc-400 hover:bg-white/[0.06] hover:text-white aria-disabled:opacity-35'
@@ -224,6 +210,7 @@ export function AppearanceSettings() {
                   idPrefix='setting-appearance'
                   accentColor={draftAccentColor ?? profile.accentColor}
                   committedColor={profile.accentColor}
+                  accentTargets={profile.accentTargets}
                   intensity={draftIntensity ?? profile.accentIntensity}
                   committedIntensity={profile.accentIntensity}
                   onAccentColorChange={changeAccentColor}

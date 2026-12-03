@@ -1,8 +1,9 @@
 use super::{
     normalize_media_id, normalize_media_image_url, normalize_watch_progress_type, now_unix_millis,
-    streaming_helpers::{normalize_source_id, normalize_source_key, normalize_stream_key},
-    WatchProgress, MEDIA_TITLE_MAX_CHARS,
+    streaming_helpers::{normalize_source_id, normalize_stream_key},
+    WatchProgress, MEDIA_ID_MAX_CHARS, MEDIA_TITLE_MAX_CHARS,
 };
+use crate::providers::addon_manifest::MAX_TYPE_CHARS;
 use crate::providers::{bound_optional, non_blank, trim_to_max};
 use std::collections::HashMap;
 
@@ -309,10 +310,10 @@ fn same_source_watch_progress(left: &WatchProgress, right: &WatchProgress) -> bo
     // Pre-`source_id` rows fall back to exact display-name equality rather than
     // treating every id-less pair as the same source.
     match (
-        left.source_name.as_deref().and_then(normalize_source_key),
-        right.source_name.as_deref().and_then(normalize_source_key),
+        left.source_name.as_deref().and_then(normalize_source_id),
+        right.source_name.as_deref().and_then(normalize_source_id),
     ) {
-        (Some(left_source), Some(right_source)) => left_source == right_source,
+        (Some(left_source), Some(right_source)) => left_source.eq_ignore_ascii_case(right_source),
         _ => false,
     }
 }
@@ -356,10 +357,19 @@ fn merge_missing_source_metadata_from_donor(target: &mut WatchProgress, donor: &
     }
 }
 
+fn is_valid_media_id(input: &str) -> bool {
+    let trimmed = input.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("null")
+        && !trimmed.eq_ignore_ascii_case("undefined")
+        && (trimmed.len() <= MEDIA_ID_MAX_CHARS
+            || trimmed.chars().nth(MEDIA_ID_MAX_CHARS).is_none())
+}
+
 fn has_usable_resume_lookup_id(item: &WatchProgress) -> bool {
     item.last_stream_lookup_id
         .as_deref()
-        .is_some_and(|id| super::normalize_media_id(id).is_some())
+        .is_some_and(is_valid_media_id)
 }
 
 fn has_meaningful_resume_position(item: &WatchProgress) -> bool {
@@ -392,14 +402,20 @@ pub(super) fn continue_watching_candidates<'a>(
     items: impl Iterator<Item = &'a WatchProgress> + Clone,
 ) -> impl Iterator<Item = &'a WatchProgress> {
     let mut completed = HashMap::new();
-    for row in items.clone().filter(|row| is_watched_progress(row)) {
-        if let Some((season, episode)) =
-            watch_progress_absolute_season(row).zip(watch_progress_absolute_episode(row))
-        {
-            completed
-                .entry((row.type_.as_str(), row.id.as_str(), season, episode))
-                .and_modify(|stamp: &mut u64| *stamp = (*stamp).max(row.last_watched))
-                .or_insert(row.last_watched);
+    // Skip building the completed-episode map when every row is already watched (common Up Next path).
+    if items
+        .clone()
+        .any(|row| playable_resume_start_time(row).is_some())
+    {
+        for row in items.clone().filter(|row| is_watched_progress(row)) {
+            if let Some((season, episode)) =
+                watch_progress_absolute_season(row).zip(watch_progress_absolute_episode(row))
+            {
+                completed
+                    .entry((row.type_.as_str(), row.id.as_str(), season, episode))
+                    .and_modify(|stamp: &mut u64| *stamp = (*stamp).max(row.last_watched))
+                    .or_insert(row.last_watched);
+            }
         }
     }
     items.filter(move |row| {
@@ -655,6 +671,20 @@ pub(crate) enum HistoryEntryQuery<'a> {
     },
 }
 
+fn matches_watch_progress_type(raw_type: &str, normalized_target: &str) -> bool {
+    let trimmed = raw_type.trim();
+    if trimmed.is_empty()
+        || (trimmed.len() > MAX_TYPE_CHARS && trimmed.chars().nth(MAX_TYPE_CHARS).is_some())
+    {
+        return false;
+    }
+    if normalized_target == "series" {
+        trimmed.eq_ignore_ascii_case("series") || trimmed.eq_ignore_ascii_case("anime")
+    } else {
+        trimmed.eq_ignore_ascii_case(normalized_target)
+    }
+}
+
 pub(crate) fn choose_entry(
     mut items: Vec<WatchProgress>,
     query: HistoryEntryQuery<'_>,
@@ -674,8 +704,7 @@ pub(crate) fn choose_entry(
         }
         items.retain(|item| {
             item.id == normalized_id
-                && normalize_watch_progress_type(&item.type_).as_deref()
-                    == Some(normalized_type.as_str())
+                && matches_watch_progress_type(&item.type_, normalized_type.as_str())
         });
         let has_canonical_match = items
             .iter()

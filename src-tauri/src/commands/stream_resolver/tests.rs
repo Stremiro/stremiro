@@ -1,5 +1,5 @@
 use super::{
-    build_resolved_direct_stream, format_mpv_http_header_fields, is_advisory_probe_status,
+    build_resolved_direct_stream_from_url, format_mpv_http_header_fields, is_advisory_probe_status,
     proxy_header_map, resolve_stream_inner, validate_probe_content_type,
 };
 use crate::commands::streaming_helpers::PLAYBACK_URL_MAX_BYTES;
@@ -44,8 +44,9 @@ fn resolved_headers_stay_on_first_hop_origin() {
         ("http://cdn.test/next.mkv", false),
         ("https://cdn.test:444/next.mkv", false),
     ] {
-        let resolved = build_resolved_direct_stream(&initial, final_url.to_string(), &headers())
-            .expect("valid urls resolve");
+        let resolved =
+            build_resolved_direct_stream_from_url(&initial, final_url.parse().unwrap(), &headers())
+                .expect("valid urls resolve");
         assert_eq!(resolved.url, final_url);
         if keep_headers {
             assert_eq!(
@@ -75,11 +76,10 @@ fn resolved_playback_urls_preserve_unicode_encoding_and_opaque_fragments() {
         let canonical = reqwest::Url::parse(&raw).unwrap().to_string();
         assert!(canonical.len() > 4_096);
         assert!(canonical.len() <= PLAYBACK_URL_MAX_BYTES);
-        for final_url in [raw, canonical] {
-            let resolved = build_resolved_direct_stream(&initial, final_url.clone(), &[]).unwrap();
-            assert_eq!(resolved.url, final_url);
-            assert!(resolved.url.ends_with(fragment));
-        }
+        let resolved =
+            build_resolved_direct_stream_from_url(&initial, raw.parse().unwrap(), &[]).unwrap();
+        assert_eq!(resolved.url, canonical);
+        assert!(resolved.url.ends_with(fragment));
     }
 }
 
@@ -91,36 +91,43 @@ fn resolved_playback_urls_enforce_native_bounds_and_schemes() {
         "{prefix}{}",
         "x".repeat(PLAYBACK_URL_MAX_BYTES - prefix.len())
     );
-    let resolved = build_resolved_direct_stream(&initial, at_limit.clone(), &[]).unwrap();
+    let resolved =
+        build_resolved_direct_stream_from_url(&initial, at_limit.parse().unwrap(), &[]).unwrap();
     assert_eq!(resolved.url, at_limit);
-    assert!(build_resolved_direct_stream(&initial, format!("{at_limit}x"), &[]).is_err());
+    assert!(build_resolved_direct_stream_from_url(
+        &initial,
+        format!("{at_limit}x").parse().unwrap(),
+        &[]
+    )
+    .is_err());
 
     let raw = format!(
         "{prefix}{}",
         "\u{10000}".repeat(PLAYBACK_URL_MAX_BYTES / 12 + 1)
     );
     assert!(raw.len() <= PLAYBACK_URL_MAX_BYTES);
-    let canonical = reqwest::Url::parse(&raw).unwrap().to_string();
-    assert!(canonical.len() > PLAYBACK_URL_MAX_BYTES);
-    for final_url in [raw, canonical] {
-        assert!(build_resolved_direct_stream(&initial, final_url, &[]).is_err());
-    }
+    let canonical = reqwest::Url::parse(&raw).unwrap();
+    assert!(canonical.as_str().len() > PLAYBACK_URL_MAX_BYTES);
+    assert!(build_resolved_direct_stream_from_url(&initial, canonical, &[]).is_err());
 
     for final_url in [
         "file:///C:/video.mkv",
         "ftp://cdn.test/video.mkv",
         "magnet:?xt=urn:btih:x",
-        "https://",
-        "http://?video",
     ] {
-        assert!(build_resolved_direct_stream(&initial, final_url.to_string(), &[]).is_err());
+        assert!(
+            build_resolved_direct_stream_from_url(&initial, final_url.parse().unwrap(), &[])
+                .is_err()
+        );
     }
     for final_url in [
         "http://127.0.0.1:11470/video",
         "http://localhost:11470/video",
         "http://[::1]:11470/video",
     ] {
-        let resolved = build_resolved_direct_stream(&initial, final_url.to_string(), &[]).unwrap();
+        let resolved =
+            build_resolved_direct_stream_from_url(&initial, final_url.parse().unwrap(), &[])
+                .unwrap();
         assert_eq!(resolved.url, final_url);
     }
 }
@@ -128,9 +135,9 @@ fn resolved_playback_urls_enforce_native_bounds_and_schemes() {
 #[test]
 fn mpv_http_header_fields_escape_commas_and_backslashes() {
     assert_eq!(format_mpv_http_header_fields(&[]), "");
-    let resolved = build_resolved_direct_stream(
+    let resolved = build_resolved_direct_stream_from_url(
         &reqwest::Url::parse("https://cdn.test/start").unwrap(),
-        "https://cdn.test/video.mkv".to_string(),
+        "https://cdn.test/video.mkv".parse().unwrap(),
         &[
             ("X-Custom".to_string(), r"one,two\three\,four".to_string()),
             ("Authorization".to_string(), "Bearer fixture".to_string()),

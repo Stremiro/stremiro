@@ -17,8 +17,8 @@ use crate::providers::addon_resource::AddonResourceClient;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{command, AppHandle, State};
+use tauri::ipc::{InvokeResponseBody, JavaScriptChannelId};
+use tauri::{command, AppHandle, State, Webview};
 
 #[derive(Debug)]
 pub struct UpNextCandidate {
@@ -143,16 +143,18 @@ pub(crate) fn build_resume_rail(
 
 /// The home rail is one snapshot: both halves derive from the same loaded rows so
 /// the merged order can't skew. The local continue-watching half ships over the
-/// channel before the schedule fetch.
+/// channel on a cold read before the schedule fetch.
 #[command]
 pub async fn get_resume_rail(
     app: AppHandle,
+    webview: Webview,
     playback_state: State<'_, PlaybackStateService>,
     client: State<'_, AddonResourceClient>,
     local_today: String,
     local_today_ms: u64,
-    on_progress: Channel<InvokeResponseBody>,
+    on_progress: Option<JavaScriptChannelId>,
 ) -> Result<Vec<ResumeRailEntry>, String> {
+    let on_progress = on_progress.map(|id| id.channel_on(webview));
     if date_ordinal(&local_today).is_none() || local_today_ms == 0 {
         return Err("Invalid local schedule date.".to_string());
     }
@@ -168,8 +170,9 @@ pub async fn get_resume_rail(
                 })
                 .map(|(id, _)| id.as_str())
                 .collect();
-            let mut rows =
-                resume_rows(service.load_continue_watching_entries(app, &terminal_status_ids)?);
+            let mut rows = resume_rows(service.with_resume_store(app, |store| {
+                store.load_continue_watching_entries(&terminal_status_ids)
+            })?);
             let continue_watching =
                 annotate_watch_progress_list(build_continue_watching_entries(&rows));
             let resumable: HashSet<(&str, &str)> = continue_watching
@@ -217,16 +220,20 @@ pub async fn get_resume_rail(
     if sources.is_empty() {
         return Ok(build_resume_rail(continue_watching, Vec::new()));
     }
-    if let Ok(snapshot) = serde_json::to_string(
-        &continue_watching
+    if let Some(channel) = on_progress
+        .as_ref()
+        .filter(|_| !continue_watching.is_empty())
+    {
+        let rows: Vec<_> = continue_watching
             .iter()
             .map(|row| ResumeRailEntry {
                 row,
                 is_new_episode: None,
             })
-            .collect::<Vec<_>>(),
-    ) {
-        let _ = on_progress.send(InvokeResponseBody::Json(snapshot));
+            .collect();
+        if let Ok(snapshot) = serde_json::to_string(&rows) {
+            let _ = channel.send(InvokeResponseBody::Json(snapshot));
+        }
     }
     let requests = sources
         .iter()

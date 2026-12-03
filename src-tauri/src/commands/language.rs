@@ -386,9 +386,8 @@ pub(crate) fn normalize_track_language_candidate(
 
 /// mpv matches `alang`/`slang` against container tags (often 639-2/B like
 /// `ger`/`fre`/`chi`), so a preference expands to every alias of the canonical code.
-fn mpv_language_priority_list(preferred: Option<&str>) -> Option<String> {
-    let normalized = normalize_language_token(preferred, false)?;
-    let mut aliases = vec![normalized.as_str()];
+fn mpv_language_priority_list(normalized: &str) -> String {
+    let mut aliases = vec![normalized];
     for alias in SUPPORTED_LANGUAGES
         .iter()
         .filter(|language| language.code == normalized)
@@ -398,7 +397,7 @@ fn mpv_language_priority_list(preferred: Option<&str>) -> Option<String> {
             aliases.push(alias);
         }
     }
-    Some(aliases.join(","))
+    aliases.join(",")
 }
 
 /// Track auto-selection options for mpv init, built from the canonical table the
@@ -406,25 +405,29 @@ fn mpv_language_priority_list(preferred: Option<&str>) -> Option<String> {
 pub(crate) fn build_mpv_language_selection_options(
     preferred_audio_language: Option<&str>,
     preferred_subtitle_language: Option<&str>,
-) -> HashMap<String, String> {
+) -> HashMap<&'static str, String> {
     let mut options = HashMap::new();
 
-    if let Some(list) = mpv_language_priority_list(preferred_audio_language) {
-        options.insert("track-auto-selection".to_string(), "yes".to_string());
-        options.insert("aid".to_string(), "auto".to_string());
-        options.insert("alang".to_string(), list);
+    if let Some(audio) = normalize_language_token(preferred_audio_language, false) {
+        options.insert("aid", "auto".to_string());
+        options.insert("alang", mpv_language_priority_list(&audio));
     }
 
-    if normalize_language_token(preferred_subtitle_language, true).as_deref() == Some("off") {
-        options.insert("track-auto-selection".to_string(), "yes".to_string());
-        options.insert("sid".to_string(), "no".to_string());
-    } else if let Some(list) = mpv_language_priority_list(preferred_subtitle_language) {
-        options.insert("track-auto-selection".to_string(), "yes".to_string());
-        options.insert("sid".to_string(), "auto".to_string());
-        options.insert("slang".to_string(), list);
-        options.insert("subs-fallback".to_string(), "no".to_string());
+    match normalize_language_token(preferred_subtitle_language, true).as_deref() {
+        Some("off") => {
+            options.insert("sid", "no".to_string());
+        }
+        Some(subtitle) => {
+            options.insert("sid", "auto".to_string());
+            options.insert("slang", mpv_language_priority_list(subtitle));
+            options.insert("subs-fallback", "no".to_string());
+        }
+        None => {}
     }
 
+    if !options.is_empty() {
+        options.insert("track-auto-selection", "yes".to_string());
+    }
     options
 }
 
@@ -544,19 +547,14 @@ fn track_matches_preferred_language(
         return language == preferred_language;
     }
 
-    let lang = normalize_lower(lang).unwrap_or_default();
-    let title_text = title.map(super::normalize_token_text).unwrap_or_default();
-    let title_tokens = title_text.split_whitespace().collect::<Vec<_>>();
-
-    language_aliases(preferred_language)
-        .iter()
-        .any(|candidate| {
-            lang == *candidate
-                || lang
-                    .strip_prefix(candidate)
-                    .is_some_and(|rest| rest.starts_with('-'))
-                || title_tokens.contains(candidate)
-        })
+    let Some(title) = title else {
+        return false;
+    };
+    let aliases = language_aliases(preferred_language);
+    let title_text = super::normalize_token_text(title);
+    title_text
+        .split_whitespace()
+        .any(|token| aliases.contains(&token))
 }
 
 fn find_track_by_language(

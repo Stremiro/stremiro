@@ -162,9 +162,14 @@ pub(crate) fn bind_player_key(
     } else if slot < updated.len() {
         updated.remove(slot);
     }
-    let mut seen = HashSet::new();
-    updated.retain(|key| seen.insert(key.clone()));
-    updated.truncate(PLAYER_KEYBINDING_MAX_KEYS);
+    let mut write = 0;
+    for read in 0..updated.len() {
+        if !updated[..write].iter().any(|seen| seen == &updated[read]) {
+            updated.swap(write, read);
+            write += 1;
+        }
+    }
+    updated.truncate(write.min(PLAYER_KEYBINDING_MAX_KEYS));
     if updated
         .iter()
         .map(String::as_str)

@@ -18,6 +18,20 @@ static ADDON_ORIGINS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
 static ADDON_RATE_LIMITS: LazyLock<TtlCache<Instant>> =
     LazyLock::new(|| TtlCache::new(128, ADDON_RATE_LIMIT_DEFAULT, ADDON_RATE_LIMIT_DEFAULT));
 
+pub(crate) fn purge_expired_caches() {
+    if let Some(limits) = LazyLock::get(&ADDON_RATE_LIMITS) {
+        limits.purge_expired();
+    }
+    if let Some(origins) = LazyLock::get(&ADDON_ORIGINS) {
+        let mut origins = lock_or_recover(origins);
+        origins.retain(|_, limit| limit.strong_count() > 0);
+        if origins.is_empty() || (origins.capacity() > 32 && origins.len() * 4 < origins.capacity())
+        {
+            origins.shrink_to_fit();
+        }
+    }
+}
+
 pub(super) async fn fetch_addon_body(
     request: reqwest::RequestBuilder,
     max_bytes: usize,
@@ -51,7 +65,7 @@ pub(super) async fn fetch_addon_body(
         .acquire()
         .await
         .expect("addon semaphore is never closed");
-    // A sibling may have received 429 while this request waited for a slot.
+    // A sibling may have received 429 after our first cooldown check.
     if ADDON_RATE_LIMITS.get(&origin).is_some() {
         return Err(FetchFailure::Deferred(ADDON_RATE_LIMITED.to_string()));
     }
@@ -59,14 +73,7 @@ pub(super) async fn fetch_addon_body(
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let delay = retry_after_delay(response.headers(), ADDON_RATE_LIMIT_DEFAULT);
-        let now = Instant::now();
-        let _origins = lock_or_recover(&ADDON_ORIGINS);
-        let until = ADDON_RATE_LIMITS
-            .get(&origin)
-            .map_or(now + delay, |old| old.max(now + delay));
-        ADDON_RATE_LIMITS.put_for(&origin, until, until.saturating_duration_since(now), || {
-            true
-        });
+        ADDON_RATE_LIMITS.extend_deadline(&origin, delay);
         return Err(FetchFailure::Deferred(status_message(status)));
     }
     if !status.is_success() {
@@ -160,7 +167,7 @@ pub(crate) fn is_blocked_ip_literal(url: &reqwest::Url) -> bool {
     ip_literal(url).is_some_and(|ip| is_non_routable_ip(&ip.to_canonical()))
 }
 
-pub(super) fn is_local_address(url: &reqwest::Url) -> bool {
+pub(crate) fn is_local_address(url: &reqwest::Url) -> bool {
     is_blocked_ip_literal(url)
         || url
             .host_str()
@@ -256,7 +263,10 @@ pub(crate) fn same_origin_for_proxy_headers(initial: &reqwest::Url, next: &reqwe
         && initial.port_or_known_default() == next.port_or_known_default()
 }
 
-fn resolve_redirect_url(base: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn resolve_redirect_url(
+    base: &reqwest::Url,
+    location: &str,
+) -> Result<reqwest::Url, String> {
     let mut target = base
         .join(location)
         .map_err(|_| "redirect target URL is invalid".to_string())?;

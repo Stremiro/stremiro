@@ -76,11 +76,7 @@ impl AddonConfig {
                 .filter_map(Self::from_identity)
                 .collect()
         });
-        let mut configs = resolve_addon_configs(Some(configs));
-        for config in &mut configs {
-            config.capabilities = None;
-        }
-        configs
+        resolve_addon_configs_inner(Some(configs), false)
     }
 
     pub(crate) fn needs_classification(&self) -> bool {
@@ -90,7 +86,7 @@ impl AddonConfig {
     }
 }
 
-/// IPC view of an [`AddonConfig`]: `display_url` masks all config path/query values.
+/// IPC view of an [`AddonConfig`]: `display_url` masks the config path and query.
 /// Output-only; the masked string is never persisted.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,39 +114,19 @@ pub(in crate::commands) fn addon_display_url(url: &str) -> String {
         return "•••".to_string();
     };
     let path = parsed.path().trim_end_matches('/');
-    let base_path = strip_manifest_suffix(path);
-    let suffix_start = ["/stream/", "/catalog/", "/meta/", "/subtitles/"]
-        .into_iter()
-        .filter_map(|resource| path.rfind(resource))
-        .filter(|&start| {
-            base_path.len() == path.len()
-                && path.ends_with(".json")
-                && path[start + 1..].split('/').count() >= 3
-        })
-        .max()
-        .unwrap_or(base_path.len());
-    let (config_path, suffix) = path.split_at(suffix_start);
-    let masked_path = config_path
-        .split('/')
-        .map(|segment| if segment.is_empty() { "" } else { "•••" })
-        .collect::<Vec<_>>()
-        .join("/");
-    let mut display = format!(
-        "{}{masked_path}{suffix}",
-        parsed.origin().ascii_serialization()
-    );
-    if let Some(query) = parsed.query() {
-        display.push('?');
-        display.push_str(
-            &query
-                .split('&')
-                .map(|pair| {
-                    pair.split_once('=')
-                        .map_or_else(|| "•••".to_string(), |(key, _)| format!("{key}=•••"))
-                })
-                .collect::<Vec<_>>()
-                .join("&"),
-        );
+    let (config_path, suffix) = path.split_at(strip_manifest_suffix(path).len());
+    let mut display = parsed.origin().ascii_serialization();
+    for (index, segment) in config_path.split('/').enumerate() {
+        if index > 0 {
+            display.push('/');
+        }
+        if !segment.is_empty() {
+            display.push_str("•••");
+        }
+    }
+    display.push_str(suffix);
+    if parsed.query().is_some() {
+        display.push_str("?•••");
     }
     display
 }
@@ -192,7 +168,7 @@ pub(in crate::commands) fn strip_ascii_prefix_ignore_case<'a>(
 
 pub(in crate::commands) const LEGACY_INSTALL_SCHEME: &str = concat!("strem", "io://");
 
-fn rewrite_install_reference(trimmed: &str) -> String {
+fn rewrite_install_reference(trimmed: &str) -> std::borrow::Cow<'_, str> {
     let rest = strip_ascii_prefix_ignore_case(trimmed, APP_LINK_SCHEME)
         .or_else(|| strip_ascii_prefix_ignore_case(trimmed, LEGACY_INSTALL_SCHEME))
         .unwrap_or(trimmed);
@@ -201,9 +177,9 @@ fn rewrite_install_reference(trimmed: &str) -> String {
         .split_once("://")
         .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
     {
-        rest.to_string()
+        std::borrow::Cow::Borrowed(rest)
     } else {
-        format!("https://{rest}")
+        std::borrow::Cow::Owned(format!("https://{rest}"))
     }
 }
 
@@ -236,16 +212,21 @@ pub(crate) fn normalize_addon_url(config: &str) -> Result<Option<String>, String
 
     parsed.set_fragment(None);
 
-    let normalized_path = strip_manifest_suffix(parsed.path()).to_string();
-
-    if normalized_path.is_empty() {
-        parsed.set_path("/");
-    } else {
+    let stripped_len = strip_manifest_suffix(parsed.path())
+        .trim_end_matches('/')
+        .len();
+    if stripped_len == 0 {
+        if parsed.path() != "/" {
+            parsed.set_path("/");
+        }
+    } else if stripped_len != parsed.path().len() {
+        let normalized_path = parsed.path()[..stripped_len].to_string();
         parsed.set_path(&normalized_path);
     }
 
-    let mut normalized = parsed.to_string();
-    if parsed.query().is_none() && normalized.ends_with('/') {
+    let has_query = parsed.query().is_some();
+    let mut normalized: String = parsed.into();
+    if !has_query && normalized.ends_with('/') {
         normalized.pop();
     }
 
@@ -396,19 +377,34 @@ pub(in crate::commands) fn is_default_cinemeta_url(url: &str) -> bool {
 
 /// Default addons are pinned: each `DEFAULT_ADDON_INSTALLS` entry always occupies its
 /// index and can't be removed. A user's `enabled: false` toggle is preserved.
-fn pin_default_addons(mut configs: Vec<AddonConfig>) -> Vec<AddonConfig> {
+fn pin_default_addons(
+    mut configs: Vec<AddonConfig>,
+    include_capabilities: bool,
+) -> Vec<AddonConfig> {
     for (index, default) in DEFAULT_ADDON_CONFIGS.iter().enumerate() {
         // A stored copy keeps the user's toggle/name/snapshot; a missing one seeds enabled.
         let pinned = match configs.iter().position(|config| config.url == default.url) {
             Some(position) => {
                 let mut pinned = configs.remove(position);
-                if pinned.capabilities.is_none() {
+                if include_capabilities && pinned.capabilities.is_none() {
                     pinned.capabilities.clone_from(&default.capabilities);
+                } else if !include_capabilities {
+                    pinned.capabilities = None;
                 }
                 pinned
             }
             None => {
-                let mut pinned = default.clone();
+                let mut pinned = if include_capabilities {
+                    default.clone()
+                } else {
+                    AddonConfig {
+                        id: default.id.clone(),
+                        name: default.name.clone(),
+                        url: default.url.clone(),
+                        enabled: default.enabled,
+                        capabilities: None,
+                    }
+                };
                 let mut suffix = 1;
                 while configs.iter().any(|config| config.id == pinned.id) {
                     pinned.id = format!("{}-{suffix}", default.id);
@@ -422,11 +418,19 @@ fn pin_default_addons(mut configs: Vec<AddonConfig>) -> Vec<AddonConfig> {
     configs
 }
 
-pub(crate) fn resolve_addon_configs(stored_configs: Option<Vec<AddonConfig>>) -> Vec<AddonConfig> {
+fn resolve_addon_configs_inner(
+    stored_configs: Option<Vec<AddonConfig>>,
+    include_capabilities: bool,
+) -> Vec<AddonConfig> {
     // A missing registry is first-run — the pin pass seeds both defaults.
-    pin_default_addons(normalize_loaded_addon_configs(
-        stored_configs.unwrap_or_default(),
-    ))
+    pin_default_addons(
+        normalize_loaded_addon_configs(stored_configs.unwrap_or_default()),
+        include_capabilities,
+    )
+}
+
+pub(crate) fn resolve_addon_configs(stored_configs: Option<Vec<AddonConfig>>) -> Vec<AddonConfig> {
+    resolve_addon_configs_inner(stored_configs, true)
 }
 
 pub(crate) fn load_addon_configs(store: &DurableStore) -> Vec<AddonConfig> {

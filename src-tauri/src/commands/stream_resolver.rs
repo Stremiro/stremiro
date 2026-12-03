@@ -1,4 +1,3 @@
-use super::streaming_helpers::parse_playback_url;
 use crate::providers::fetch_policy::{
     build_media_http_client, follow_media_redirects, same_origin_for_proxy_headers,
 };
@@ -122,7 +121,7 @@ async fn resolve_stream_redirects(
     response: reqwest::Response,
     headers: &reqwest::header::HeaderMap,
     context: &str,
-) -> Result<String, ProbeError> {
+) -> Result<reqwest::Url, ProbeError> {
     let (landed, response) = follow_media_redirects(initial, response, headers, |url| {
         client.get(url).header(reqwest::header::RANGE, "bytes=0-0")
     })
@@ -141,13 +140,13 @@ async fn resolve_stream_redirects(
         ));
     }
     // Let mpv handle advisory responses at the vetted URL with that origin's headers.
-    Ok(landed.into())
+    Ok(landed)
 }
 
 async fn resolve_final_direct_url(
     direct_url: &reqwest::Url,
     request_headers: &[(String, String)],
-) -> Result<String, ProbeError> {
+) -> Result<reqwest::Url, ProbeError> {
     let client = PROBE_CLIENT
         .as_ref()
         .map_err(|_| "Could not initialize the stream probe HTTP client.".to_string())?;
@@ -165,7 +164,7 @@ async fn resolve_final_direct_url(
         // Some servers report a default type on HEAD only; the range GET decides.
         Ok(resp) if resp.status().is_success() => match validate_probe_content_type(resp.headers())
         {
-            Ok(()) => return Ok(direct_url.to_string()),
+            Ok(()) => return Ok(direct_url.clone()),
             Err(message) => message,
         },
         Ok(resp) => {
@@ -199,10 +198,10 @@ async fn resolve_final_direct_url(
         }
         Ok(resp) if resp.status().is_success() => {
             validate_probe_content_type(resp.headers())?;
-            Ok(direct_url.to_string())
+            Ok(direct_url.clone())
         }
         // Only the GET's own advisory statuses pass — a HEAD-only advisory never overrides a hard GET failure.
-        Ok(resp) if is_advisory_probe_status(resp.status().as_u16()) => Ok(direct_url.to_string()),
+        Ok(resp) if is_advisory_probe_status(resp.status().as_u16()) => Ok(direct_url.clone()),
         Ok(resp) => {
             let status = resp.status().as_u16();
             Err(ProbeError::status(
@@ -217,8 +216,15 @@ async fn resolve_final_direct_url(
 }
 
 fn format_mpv_http_header_fields(headers: &[(String, String)]) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let capacity = headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 3)
+        .sum();
     // mpv's string-list uses comma separators and backslash escaping.
-    let mut formatted = String::new();
+    let mut formatted = String::with_capacity(capacity);
     for (index, (name, value)) in headers.iter().enumerate() {
         if index > 0 {
             formatted.push(',');
@@ -233,22 +239,33 @@ fn format_mpv_http_header_fields(headers: &[(String, String)]) -> String {
     formatted
 }
 
-fn build_resolved_direct_stream(
+const INVALID_RESOLVED_URL_MESSAGE: &str =
+    "Resolved stream URL is invalid, oversized or an unverifiable HTTPS IP address.";
+
+fn resolved_mpv_headers(
     initial: &reqwest::Url,
-    final_url: String,
+    landed: &reqwest::Url,
+    request_headers: &[(String, String)],
+) -> String {
+    if same_origin_for_proxy_headers(initial, landed) {
+        format_mpv_http_header_fields(request_headers)
+    } else {
+        String::new()
+    }
+}
+
+fn build_resolved_direct_stream_from_url(
+    initial: &reqwest::Url,
+    landed: reqwest::Url,
     request_headers: &[(String, String)],
 ) -> Result<ResolvedStream, String> {
-    let landed = parse_playback_url(&final_url).ok_or_else(|| {
-        "Resolved stream URL is invalid, oversized or an unverifiable HTTPS IP address.".to_string()
-    })?;
-    let request_headers = if same_origin_for_proxy_headers(initial, &landed) {
-        request_headers
-    } else {
-        &[]
-    };
+    if !super::streaming_helpers::is_valid_playback_url(&landed) {
+        return Err(INVALID_RESOLVED_URL_MESSAGE.to_string());
+    }
+    let mpv_http_header_fields = resolved_mpv_headers(initial, &landed, request_headers);
     Ok(ResolvedStream {
-        url: final_url,
-        mpv_http_header_fields: format_mpv_http_header_fields(request_headers),
+        url: landed.into(),
+        mpv_http_header_fields,
     })
 }
 
@@ -259,14 +276,14 @@ pub(crate) async fn resolve_stream_inner(
     url: &reqwest::Url,
     request_headers: &[(String, String)],
 ) -> Result<ResolvedStream, ProbeError> {
-    let final_url = resolve_final_direct_url(url, request_headers)
+    let landed = resolve_final_direct_url(url, request_headers)
         .await
         .map_err(|error| ProbeError {
             message: format!("Direct stream validation failed: {}", error.message),
             rate_limited: error.rate_limited,
         })?;
 
-    build_resolved_direct_stream(url, final_url, request_headers).map_err(ProbeError::from)
+    build_resolved_direct_stream_from_url(url, landed, request_headers).map_err(ProbeError::from)
 }
 
 #[cfg(test)]

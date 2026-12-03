@@ -4,8 +4,8 @@ use super::ttl_cache::{
 use super::{
     addon_manifest::{AddonCatalogCapability, AddonManifest},
     bound_optional, build_provider_http_client, encode_uri_component, strip_manifest_suffix,
-    trim_to_max, DiskEnvelope, Episode, MediaDetails, MediaItem, MediaSeason, Trailer,
-    ADDON_URL_INVALID_MESSAGE, MAGNET_PREFIX,
+    trim_to_max, Episode, MediaDetails, MediaItem, MediaSeason, Trailer, ADDON_URL_INVALID_MESSAGE,
+    MAGNET_PREFIX,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -29,9 +29,8 @@ const MAX_CATALOG_ITEMS: usize = 500;
 const MAX_EPISODES: usize = 2_000;
 const MAX_TRAILERS: usize = 32;
 const MAX_TRAILER_NAME_CHARS: usize = 80;
-const MAX_CAST: usize = 64;
-const MAX_CREDITS: usize = 8;
 const MAX_GENRES: usize = 32;
+const MAX_SEARCH_CREDIT_LINKS: usize = 72 + MAX_GENRES;
 const MAX_STRING_CHARS: usize = 2_048;
 const MAX_SERIALIZED_IMAGE_URL_CHARS: usize = MAX_STRING_CHARS * 4 * 3;
 const MAX_ID_CHARS: usize = 256;
@@ -61,21 +60,23 @@ fn resource_cache_key(resource: &str, url: &str) -> String {
     format!("{resource}:{}", hash_segment(url))
 }
 
+const SUBTITLE_DISK_POLICY: super::DiskCachePolicy = super::DiskCachePolicy {
+    gate: &SUBTITLE_DISK_GATE,
+    max_file_bytes: SUBTITLE_DISK_MAX_BYTES,
+    max_body_bytes: SUBTITLE_DISK_MAX_BYTES,
+    max_entries: SUBTITLE_CACHE_MAX_ENTRIES,
+    max_ttl: RESOURCE_CACHE_TTL,
+};
+
 fn read_subtitle_disk(path: &Path) -> Option<(Arc<[AddonSubtitle]>, SystemTime)> {
-    let bytes = {
-        let _guard = super::lock_or_recover(&SUBTITLE_DISK_GATE);
-        super::read_cache_file(path, SUBTITLE_DISK_MAX_BYTES)?
-    };
-    let entry: DiskEnvelope = serde_json::from_slice(&bytes).ok()?;
-    let remaining = entry.expires_at.duration_since(SystemTime::now()).ok()?;
-    if remaining > RESOURCE_CACHE_TTL {
-        return None;
-    }
-    // Disk is untrusted too: reapply the URL, item-count and field validation.
-    let response = serde_json::from_str(entry.response.get()).ok()?;
-    let subtitles = parse_subtitle_items(response);
-    (!subtitles.is_empty() && SystemTime::now() < entry.expires_at)
-        .then_some((subtitles, entry.expires_at))
+    let (subtitles, expires_at) =
+        super::read_disk_envelope(&SUBTITLE_DISK_POLICY, path, None, |raw| {
+            // Disk is untrusted too: reapply the URL, item-count and field validation.
+            let response = serde_json::from_str(raw).ok()?;
+            let subtitles = parse_subtitle_items(response);
+            (!subtitles.is_empty()).then_some(subtitles)
+        })?;
+    (SystemTime::now() < expires_at).then_some((subtitles, expires_at))
 }
 
 fn write_subtitle_disk(
@@ -85,20 +86,9 @@ fn write_subtitle_disk(
     generation: &AtomicU64,
     expected: u64,
 ) -> Option<()> {
-    let bytes = serde_json::to_vec(&DiskEnvelope {
-        key: None,
-        expires_at,
-        response: serde_json::from_slice(bytes).ok()?,
+    super::write_disk_envelope(&SUBTITLE_DISK_POLICY, path, None, bytes, expires_at, || {
+        generation.load(Ordering::SeqCst) == expected && SystemTime::now() < expires_at
     })
-    .ok()?;
-    if bytes.len() > SUBTITLE_DISK_MAX_BYTES {
-        return None;
-    }
-    let _guard = super::lock_or_recover(&SUBTITLE_DISK_GATE);
-    if generation.load(Ordering::SeqCst) != expected || SystemTime::now() >= expires_at {
-        return None;
-    }
-    super::write_cache_file(path, &bytes, SUBTITLE_CACHE_MAX_ENTRIES)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,9 +307,6 @@ pub(crate) fn meta_for_shape(details: &MediaDetails, include_episodes: bool) -> 
         rating: details.rating.clone(),
         rating_percent: details.rating_percent,
         runtime: details.runtime.clone(),
-        cast: details.cast.clone(),
-        directors: details.directors.clone(),
-        writers: details.writers.clone(),
         genres: details.genres.clone(),
         country: details.country.clone(),
         awards: details.awards.clone(),
@@ -432,14 +419,14 @@ impl AddonResourceClient {
             || self.meta_missed_grace(base_url, type_, id)
     }
 
+    fn meta_cache_key(base_url: &str, type_: &str, id: &str) -> Option<String> {
+        let url = build_resource_url(base_url, "meta", type_, id, &[]).ok()?;
+        Some(resource_cache_key("meta", &url))
+    }
+
     pub(crate) fn meta_missed_grace(&self, base_url: &str, type_: &str, id: &str) -> bool {
-        build_resource_url(base_url, "meta", type_, id, &[])
-            .ok()
-            .is_some_and(|url| {
-                self.meta_stragglers
-                    .get(&resource_cache_key("meta", &url))
-                    .is_some()
-            })
+        Self::meta_cache_key(base_url, type_, id)
+            .is_some_and(|key| self.meta_stragglers.get(&key).is_some())
     }
 
     pub(crate) fn cached_meta(
@@ -448,8 +435,8 @@ impl AddonResourceClient {
         type_: &str,
         id: &str,
     ) -> Option<Arc<MediaDetails>> {
-        let url = build_resource_url(base_url, "meta", type_, id, &[]).ok()?;
-        self.meta_cache.get(&resource_cache_key("meta", &url))
+        self.meta_cache
+            .get(&Self::meta_cache_key(base_url, type_, id)?)
     }
 
     pub(crate) fn note_meta_straggler(
@@ -459,11 +446,9 @@ impl AddonResourceClient {
         id: &str,
         generation: u64,
     ) {
-        if let Ok(url) = build_resource_url(base_url, "meta", type_, id, &[]) {
+        if let Some(key) = Self::meta_cache_key(base_url, type_, id) {
             self.meta_stragglers
-                .put(&resource_cache_key("meta", &url), (), false, || {
-                    self.cache_generation() == generation
-                });
+                .put(&key, (), false, || self.cache_generation() == generation);
         }
     }
 
@@ -487,12 +472,11 @@ impl AddonResourceClient {
         catalog_id: &str,
         extras: &[CatalogExtra],
         normalize: fn(MediaItem) -> MediaItem,
-    ) -> Result<CatalogPage, String> {
+    ) -> Result<Arc<CatalogPage>, String> {
         let url = build_resource_url(base_url, "catalog", type_, catalog_id, extras)?;
         let cache_key = resource_cache_key("catalog", &url);
         let addon_key = hash_segment(base_url);
-        let page = self
-            .fetch_contract()
+        self.fetch_contract()
             .run(
                 &self.catalog_cache,
                 &cache_key,
@@ -525,8 +509,7 @@ impl AddonResourceClient {
                     })?
                 },
             )
-            .await?;
-        Ok(page.as_ref().clone())
+            .await
     }
 
     pub(crate) async fn fetch_meta(
@@ -826,12 +809,8 @@ fn json_string_list(value: Option<&Value>, max_items: usize) -> Option<Vec<Strin
 }
 
 fn json_u32(value: Option<&Value>) -> Option<u32> {
-    match value {
-        // Reject on overflow: a wrapping cast would corrupt season/episode mappings.
-        Some(Value::Number(number)) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
-        Some(Value::String(text)) => text.trim().parse().ok(),
-        _ => None,
-    }
+    // Reject on overflow: a wrapping cast would corrupt season/episode mappings.
+    u32::try_from(super::json_u64(value)?).ok()
 }
 
 fn meta_link_names(value: &Value, category: &str, max_items: usize) -> Option<Vec<String>> {
@@ -878,31 +857,26 @@ fn catalog_matches_search_credit(links: Option<&RawValue>, query: &str) -> bool 
     else {
         return false;
     };
-    links
-        .into_iter()
-        .take(MAX_CAST + MAX_CREDITS + MAX_GENRES)
-        .any(|link| {
-            let Some(link) = parse_object_fields(link, |key| matches!(key, "category" | "name"))
-            else {
-                return false;
-            };
-            let is_credit = link
-                .get("category")
+    links.into_iter().take(MAX_SEARCH_CREDIT_LINKS).any(|link| {
+        let Some(link) = parse_object_fields(link, |key| matches!(key, "category" | "name")) else {
+            return false;
+        };
+        let is_credit = link
+            .get("category")
+            .and_then(Value::as_str)
+            .is_some_and(|category| {
+                category.trim().eq_ignore_ascii_case("Cast")
+                    || category.trim().eq_ignore_ascii_case("Directors")
+            });
+        is_credit
+            && link
+                .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|category| {
-                    category.trim().eq_ignore_ascii_case("Cast")
-                        || category.trim().eq_ignore_ascii_case("Directors")
-                });
-            is_credit
-                && link
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| {
-                        name.chars().take(MAX_STRING_CHARS + 1).count() <= MAX_STRING_CHARS
-                            && crate::commands::search_commands::normalize_search_text(name)
-                                == query
-                    })
-        })
+                .is_some_and(|name| {
+                    name.chars().take(MAX_STRING_CHARS + 1).count() <= MAX_STRING_CHARS
+                        && crate::commands::search_commands::normalize_search_text(name) == query
+                })
+    })
 }
 
 fn parse_object_fields(raw: &RawValue, keep: fn(&str) -> bool) -> Option<Value> {
@@ -989,12 +963,9 @@ fn parse_meta_item(raw: &RawValue) -> Option<MediaDetails> {
                         | "imdbRating"
                         | "rating"
                         | "runtime"
-                        | "cast"
-                        | "director"
                         | "genre"
                         | "genres"
                         | "links"
-                        | "writer"
                         | "country"
                         | "awards"
                         | "trailers"
@@ -1042,12 +1013,6 @@ fn parse_meta_item(raw: &RawValue) -> Option<MediaDetails> {
             .or_else(|| json_string_field(&value, "rating")),
         rating_percent: None,
         runtime: json_string_field(&value, "runtime"),
-        cast: json_string_list(value.get("cast"), MAX_CAST)
-            .or_else(|| meta_link_names(&value, "Cast", MAX_CAST)),
-        directors: json_string_list(value.get("director"), MAX_CREDITS)
-            .or_else(|| meta_link_names(&value, "Directors", MAX_CREDITS)),
-        writers: json_string_list(value.get("writer"), MAX_CREDITS)
-            .or_else(|| meta_link_names(&value, "Writers", MAX_CREDITS)),
         genres: json_string_list(value.get("genre"), MAX_GENRES)
             .or_else(|| json_string_list(value.get("genres"), MAX_GENRES))
             .or_else(|| meta_link_names(&value, "Genres", MAX_GENRES)),
@@ -1394,11 +1359,7 @@ fn is_metahub_episode_thumbnail(url: &str) -> bool {
 }
 
 fn canonical_imdb_anchor(details: &MediaDetails) -> Option<String> {
-    details
-        .imdb_id
-        .as_deref()
-        .and_then(super::skip_times::normalize_imdb_id)
-        .or_else(|| super::skip_times::normalize_imdb_id(&details.id))
+    super::skip_times::resolve_imdb_id(&details.id, details.imdb_id.as_deref())
 }
 
 pub(crate) fn needs_cinemeta_artwork(details: &MediaDetails) -> bool {
@@ -1543,39 +1504,67 @@ struct TvmazeEpisodeArtwork {
     special: bool,
     airdate: Option<String>,
     title: Option<String>,
-    image: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawTvmazeEpisode {
+    #[serde(rename = "type", default)]
+    type_: Value,
+    #[serde(default)]
+    number: Value,
+    #[serde(default)]
+    airdate: Value,
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    image: Value,
 }
 
 fn compact_tvmaze_episodes(body: Vec<u8>) -> Result<Vec<u8>, String> {
     let rows: Vec<&RawValue> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    let rows: Vec<_> = rows
+    let mut out = Vec::from(*b"[");
+    let mut row_buf = Vec::new();
+    for row in rows
         .into_iter()
         .filter_map(|raw| {
-            let row: Value = serde_json::from_str(raw.get()).ok()?;
+            // Typed deserialization skips huge `summary` HTML and `_links` without allocating them.
+            let row: RawTvmazeEpisode = serde_json::from_str(raw.get()).ok()?;
             let image = ["original", "medium"]
                 .into_iter()
-                .find_map(|size| row["image"][size].as_str().and_then(normalize_image_url))?;
+                .find_map(|size| row.image[size].as_str().and_then(normalize_image_url));
             Some(TvmazeEpisodeArtwork {
-                special: row["type"].as_str() != Some("regular") || row["number"].is_null(),
-                airdate: json_string_field(&row, "airdate").filter(|day| !day.is_empty()),
-                title: artwork_title(json_string_field(&row, "name").as_deref()),
+                special: row.type_.as_str() != Some("regular") || row.number.is_null(),
+                airdate: json_string(&row.airdate).filter(|day| !day.is_empty()),
+                title: artwork_title(json_string(&row.name).as_deref()),
                 image,
             })
         })
         .take(2_500)
-        .scan(2, |size, row| {
-            // Leave headroom below the shared 256 KiB enrichment cache envelope.
-            *size += serde_json::to_vec(&row).ok()?.len() + 1;
-            (*size <= 200 * 1024).then_some(row)
-        })
-        .collect();
-    serde_json::to_vec(&rows).map_err(|e| e.to_string())
+    {
+        row_buf.clear();
+        if serde_json::to_writer(&mut row_buf, &row).is_err() {
+            break;
+        }
+        let sep = usize::from(out.len() > 1);
+        // Leave headroom below the shared 256 KiB enrichment cache envelope.
+        if out.len() + sep + row_buf.len() + 1 > 200 * 1024 {
+            break;
+        }
+        if sep == 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&row_buf);
+    }
+    out.push(b']');
+    Ok(out)
 }
 
 fn decode_tvmaze_episodes(bytes: &[u8]) -> Result<(Vec<TvmazeEpisodeArtwork>, bool), String> {
     let rows: Vec<TvmazeEpisodeArtwork> =
         serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    let empty = rows.is_empty();
+    let empty = rows.iter().all(|row| row.image.is_none());
     Ok((rows, empty))
 }
 
@@ -1611,22 +1600,8 @@ pub(crate) async fn enrich_missing_episode_artwork(
     let Some(imdb) = canonical_imdb_anchor(details) else {
         return;
     };
-    let url = format!(
-        "{}/lookup/shows?imdb={imdb}",
-        enrichment.base_url(Source::Tvmaze)
-    );
-    let Ok(Some(show)) = enrichment
-        .load(
-            &format!("tvmaze-lookup:{imdb}"),
-            Source::Tvmaze,
-            enrichment.get(&url),
-            super::title_credits::decode_tvmaze_show,
-        )
-        .await
+    let Ok(Some((show_id, _))) = super::title_credits::load_tvmaze_show(enrichment, &imdb).await
     else {
-        return;
-    };
-    let Some(show_id) = show["id"].as_u64().filter(|&id| id > 0) else {
         return;
     };
     let url = format!(
@@ -1635,11 +1610,11 @@ pub(crate) async fn enrich_missing_episode_artwork(
     );
     let Ok(rows) = enrichment
         .load_compacted(
-            &format!("tvmaze-episodes:v1:{show_id}"),
+            &format!("tvmaze-episodes:v2:{show_id}"),
             Source::Tvmaze,
             enrichment.get(&url),
             4 * 1024 * 1024,
-            compact_tvmaze_episodes,
+            Some(compact_tvmaze_episodes),
             decode_tvmaze_episodes,
         )
         .await
@@ -1665,7 +1640,9 @@ pub(crate) async fn enrich_missing_episode_artwork(
     for (index, (ep, target)) in episodes.iter_mut().zip(pairs).enumerate() {
         if let Some(target) = target.filter(|_| needs_artwork(index, ep)) {
             // Disk cache is untrusted too; reapply the image gate on replay.
-            ep.thumbnail = normalize_image_url(&rows[target].image);
+            if let Some(image) = rows[target].image.as_deref().and_then(normalize_image_url) {
+                ep.thumbnail = Some(image);
+            }
         }
     }
 }

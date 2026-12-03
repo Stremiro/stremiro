@@ -1,7 +1,4 @@
-//! Webview-facing mpv surface behind allowlists — the plugin's raw IPC would let any
-//! in-webview script issue the full mpv command language (`run`/`subprocess`,
-//! `loadfile` of arbitrary targets, `screenshot-to-file` writes) and unconstrained
-//! init options. These commands expose only the verbs/properties the player UI uses.
+//! Allowlisted mpv commands, properties, and startup options for the player webview.
 
 use super::config_store::{
     normalize_audio_delay, normalize_subtitle_delay, normalize_subtitle_pos,
@@ -23,6 +20,7 @@ use std::sync::Mutex;
 use tauri::{command, AppHandle, Manager, Window};
 use tauri_plugin_libmpv::{Error as MpvError, MpvConfig, MpvExt, VideoMarginRatio};
 
+mod media_proxy;
 mod subtitles;
 
 /// Properties writable via the property-batch command.
@@ -43,22 +41,24 @@ static MPV_OP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static MPV_MUTE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MPV_WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Preloads the bundled libmpv DLL and shader cache directory while stream lookup waits on network I/O.
+fn ensure_mpv_shader_cache_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| dir.join("mpv-shaders"))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+}
+
+/// Loads the native DLL pair while stream lookup waits on network I/O.
 pub(crate) fn warm_mpv_in_background(app: &AppHandle) {
     if MPV_WARMED.swap(true, Ordering::Relaxed) {
         return;
     }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(dir) = app
-            .path()
-            .app_cache_dir()
-            .ok()
-            .map(|dir| dir.join("mpv-shaders"))
-        {
-            let _ = std::fs::create_dir_all(dir);
+        if app.mpv().warm_libraries().is_err() {
+            MPV_WARMED.store(false, Ordering::Relaxed);
         }
-        let _ = app.mpv().warm_wrapper();
     });
 }
 
@@ -76,14 +76,20 @@ fn is_unmute_value(value: &Value) -> bool {
     value.as_bool() == Some(false) || value.as_str() == Some("no")
 }
 
-/// Headers are committed with the active load, and forwarded only to same-origin subtitles.
-static MPV_STREAM_HEADERS: Mutex<Option<(Url, HeaderMap)>> = Mutex::new(None);
+struct ActiveStream {
+    source: Url,
+    proxy_url: Url,
+    headers: HeaderMap,
+}
 
-fn subtitle_headers(stream: &(Url, HeaderMap), path: &str, subtitle: &Url) -> HeaderMap {
-    if same_origin_for_proxy_headers(&stream.0, subtitle)
-        && Url::parse(path).is_ok_and(|path| path == stream.0)
+/// Headers are committed with the active load, and forwarded only to same-origin subtitles.
+static MPV_STREAM_HEADERS: Mutex<Option<ActiveStream>> = Mutex::new(None);
+
+fn subtitle_headers(stream: &ActiveStream, path: &str, subtitle: &Url) -> HeaderMap {
+    if same_origin_for_proxy_headers(&stream.source, subtitle)
+        && Url::parse(path).is_ok_and(|path| path == stream.proxy_url)
     {
-        stream.1.clone()
+        stream.headers.clone()
     } else {
         HeaderMap::new()
     }
@@ -125,6 +131,7 @@ pub async fn player_mpv_destroy(app: AppHandle, window: Window) -> Result<(), St
     subtitles::SESSION.cancel();
     run_mpv_op("destroy", move || {
         subtitles::SESSION.cancel();
+        media_proxy::clear_global_session();
         let result = app
             .mpv()
             .destroy(window.label())
@@ -153,8 +160,7 @@ pub async fn player_mpv_set_video_margin_ratio(
     .await
 }
 
-/// Every option must be verified against the bundled mpv build — the wrapper DLL
-/// wedges instead of erroring on unknown options. Only verified names are safe to add.
+// The wrapper can hang on options the bundled mpv does not recognize.
 fn build_player_mpv_config(
     initial_volume: f64,
     initial_muted: bool,
@@ -169,11 +175,13 @@ fn build_player_mpv_config(
             ("hwdec", "auto-safe"),
             ("gpu-api", "d3d11"),
             ("gpu-context", "d3d11"),
+            ("force-window", "yes"),
             ("keep-open", "yes"),
             ("osc", "no"),
             ("osd-level", "0"),
             ("input-default-bindings", "no"),
             ("input-builtin-bindings", "no"),
+            ("input-builtin-drag-and-drop", "no"),
             ("load-scripts", "no"),
             ("load-stats-overlay", "no"),
             ("load-console", "no"),
@@ -212,23 +220,9 @@ fn build_player_mpv_config(
         .map(|(name, format)| (name.to_string(), format.to_string()))
         .collect(),
     };
-    // Webview input: a non-finite or out-of-range level would fail init outright.
-    let initial_volume = if initial_volume.is_finite() {
-        initial_volume.clamp(0.0, 100.0)
-    } else {
-        100.0
-    };
-    config.initial_options.insert(
-        "volume".to_string(),
-        Value::String(initial_volume.to_string()),
-    );
-    config.initial_options.insert(
-        "mute".to_string(),
-        Value::String(if initial_muted { "yes" } else { "no" }.to_string()),
-    );
-    config.initial_options.insert(
-        "pause".to_string(),
-        Value::String(if start_paused { "yes" } else { "no" }.to_string()),
+    config.initial_options.extend(
+        mpv_start_properties(initial_volume, initial_muted, start_paused)
+            .map(|(name, value)| (name.to_string(), value)),
     );
     // `config=no` disables mpv's default cache path, so shaders need an explicit one.
     if let Some(dir) = shader_cache_dir.and_then(Path::to_str) {
@@ -240,9 +234,67 @@ fn build_player_mpv_config(
     config.initial_options.extend(
         build_mpv_language_selection_options(preferred_audio_language, preferred_subtitle_language)
             .into_iter()
-            .map(|(key, value)| (key, Value::String(value))),
+            .map(|(key, value)| (key.to_string(), Value::String(value))),
     );
     config
+}
+
+fn mpv_start_properties(
+    initial_volume: f64,
+    initial_muted: bool,
+    start_paused: bool,
+) -> [(&'static str, Value); 3] {
+    let initial_volume = if initial_volume.is_finite() {
+        initial_volume.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    [
+        ("volume", Value::from(initial_volume.to_string())),
+        (
+            "mute",
+            Value::from(if initial_muted { "yes" } else { "no" }),
+        ),
+        (
+            "pause",
+            Value::from(if start_paused { "yes" } else { "no" }),
+        ),
+    ]
+}
+
+fn build_reused_mpv_reset_properties(
+    initial_volume: f64,
+    initial_muted: bool,
+    start_paused: bool,
+    preferred_audio_language: Option<&str>,
+    preferred_subtitle_language: Option<&str>,
+) -> Vec<(String, Value)> {
+    let mut language_options =
+        build_mpv_language_selection_options(preferred_audio_language, preferred_subtitle_language);
+    mpv_start_properties(initial_volume, initial_muted, start_paused)
+        .into_iter()
+        .chain([
+            ("speed", Value::from(1.0)),
+            ("sub-delay", Value::from(0.0)),
+            ("sub-pos", Value::from(100.0)),
+            ("sub-scale", Value::from(1.0)),
+            ("sub-visibility", Value::from("yes")),
+            ("audio-delay", Value::from(0.0)),
+            ("af", Value::from("")),
+            ("track-auto-selection", Value::from("yes")),
+            ("aid", Value::from("auto")),
+            ("alang", Value::from("")),
+            ("sid", Value::from("auto")),
+            ("slang", Value::from("")),
+            ("subs-fallback", Value::from("default")),
+        ])
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                language_options.remove(name).map_or(value, Value::String),
+            )
+        })
+        .collect()
 }
 
 fn is_scalar_arg(value: &Value) -> bool {
@@ -276,6 +328,7 @@ fn is_mpv_property_value(name: &str, value: &Value) -> bool {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum PlayerMpvCommand {
     TogglePause {},
+    Stop {},
     Seek {
         seconds: f64,
     },
@@ -303,6 +356,20 @@ pub(crate) async fn player_mpv_command(
 ) -> Result<(), String> {
     let (name, args) = match command {
         PlayerMpvCommand::TogglePause {} => ("cycle", vec![Value::from("pause")]),
+        PlayerMpvCommand::Stop {} => {
+            subtitles::SESSION.cancel();
+            return run_mpv_op("stop", move || {
+                subtitles::SESSION.cancel();
+                media_proxy::clear_global_session();
+                *lock_or_recover(&MPV_STREAM_HEADERS) = None;
+                subtitles::SESSION.clear_tracks();
+                match app.mpv().command("stop", &[], window.label()) {
+                    Ok(()) | Err(MpvError::InstanceNotFound(_)) => Ok(()),
+                    Err(error) => Err(format!("mpv command 'stop' failed: {error}")),
+                }
+            })
+            .await;
+        }
         PlayerMpvCommand::Seek { seconds } if seconds.is_finite() && seconds >= 0.0 => {
             ("seek", vec![Value::from(seconds), Value::from("absolute")])
         }
@@ -310,23 +377,37 @@ pub(crate) async fn player_mpv_command(
         PlayerMpvCommand::Load { url, headers } => {
             let headers = headers.unwrap_or_default();
             let source = validate_stream_load(&url, &headers)?;
+            let proxy = media_proxy::global_proxy().await?;
+            proxy.reject_self_target(&source)?;
             subtitles::SESSION.cancel();
             return run_mpv_op("loadfile", move || {
                 // Fence subtitle requests issued while this load waited for the gate.
                 subtitles::SESSION.cancel();
                 *lock_or_recover(&MPV_STREAM_HEADERS) = None;
-                let request_headers = subtitles::request_headers(&headers);
+                proxy.clear_session();
                 let label = window.label();
-                set_native_mpv_property(&app, label, "http-header-fields", &Value::from(headers))?;
-                app.mpv()
+                // Keep addon headers in the Rust loopback proxy; mpv never holds credentials.
+                set_native_mpv_property(&app, label, "http-header-fields", &Value::from(""))?;
+                let request_headers = subtitles::request_headers(&headers);
+                let proxy_url = proxy.open_session(source.clone(), request_headers.clone());
+                let load_result = app
+                    .mpv()
                     .command(
                         "loadfile",
-                        &[Value::from(url), Value::from("replace")],
+                        &[Value::from(proxy_url.as_str()), Value::from("replace")],
                         label,
                     )
-                    .map_err(|error| format!("mpv command 'loadfile' failed: {error}"))?;
+                    .map_err(|error| format!("mpv command 'loadfile' failed: {error}"));
+                if let Err(error) = load_result {
+                    proxy.clear_session();
+                    return Err(error);
+                }
                 subtitles::SESSION.clear_tracks();
-                *lock_or_recover(&MPV_STREAM_HEADERS) = Some((source, request_headers));
+                *lock_or_recover(&MPV_STREAM_HEADERS) = Some(ActiveStream {
+                    source,
+                    proxy_url,
+                    headers: request_headers,
+                });
                 Ok(())
             })
             .await;
@@ -516,7 +597,7 @@ fn mpv_audio_properties(
         ));
     }
     if let Some(enabled) = night_mode {
-        // Verified on bundled mpv 0.41: one fixed filter, never a webview-supplied graph.
+        // The filter graph is a fixed app preset.
         let filter = if enabled {
             "lavfi=[dynaudnorm=f=250:g=15:p=0.9:m=4]"
         } else {
@@ -585,7 +666,7 @@ fn mpv_subtitle_appearance_properties(
         SubtitleColor::Blue => "#FF57A8FF",
         SubtitleColor::Pink => "#FFFF7AC6",
     };
-    // Verified against mpv 0.41: `sub-back-color` is both the shadow and the
+    // In mpv 0.42, `sub-back-color` is both the shadow and the
     // background-box color, and `sub-shadow-offset` doubles as the box margin.
     // Outline restores the stock `config=no` values.
     let (border_style, outline_size, shadow_offset, back_color) = match edge {
@@ -767,24 +848,26 @@ fn classify_playback_active(
     }
 }
 
-fn read_playback_active_sync(app: &AppHandle) -> Result<bool, String> {
-    classify_playback_active(|name| app.mpv().get_property(name, "flag", "main"))
-}
-
 pub(crate) async fn is_playback_active(app: AppHandle) -> bool {
-    run_mpv_op("activity probe", move || read_playback_active_sync(&app))
-        .await
-        .unwrap_or_else(|error| {
-            crate::operational_log::log_warn(
-                "player",
-                "activity-probe",
-                "failed",
-                &[crate::operational_log::field("error", error)],
-            );
-            true
-        })
+    if !app.mpv().may_have_instance("main") {
+        return false;
+    }
+    run_mpv_op("activity probe", move || {
+        classify_playback_active(|name| app.mpv().get_property(name, "flag", "main"))
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::operational_log::log_warn(
+            "player",
+            "activity-probe",
+            "failed",
+            &[crate::operational_log::field("error", error)],
+        );
+        true
+    })
 }
 
+/// Returns whether initialization reused an existing core.
 #[command]
 pub async fn player_mpv_init(
     app: AppHandle,
@@ -794,15 +877,32 @@ pub async fn player_mpv_init(
     start_paused: bool,
     preferred_audio_language: Option<String>,
     preferred_subtitle_language: Option<String>,
-) -> Result<String, String> {
+) -> Result<bool, String> {
     subtitles::SESSION.cancel();
-    let shader_cache_dir = app
-        .path()
-        .app_cache_dir()
-        .ok()
-        .map(|dir| dir.join("mpv-shaders"));
-    run_mpv_op("init", move || {
-        let shader_cache_dir = shader_cache_dir.filter(|dir| std::fs::create_dir_all(dir).is_ok());
+    let init = run_mpv_op("init", move || {
+        subtitles::SESSION.cancel();
+        media_proxy::clear_global_session();
+        *lock_or_recover(&MPV_STREAM_HEADERS) = None;
+        subtitles::SESSION.clear_tracks();
+        let label = window.label();
+        if app.mpv().may_have_instance(label) {
+            let reset_properties = build_reused_mpv_reset_properties(
+                initial_volume,
+                initial_muted,
+                start_paused,
+                preferred_audio_language.as_deref(),
+                preferred_subtitle_language.as_deref(),
+            );
+            if app.mpv().command("stop", &[], label).is_ok()
+                && set_native_property_batch(&app, label, &reset_properties).is_ok()
+            {
+                return Ok(true);
+            }
+            app.mpv()
+                .destroy(label)
+                .map_err(|error| format!("mpv reset recovery destroy failed: {error}"))?;
+        }
+        let shader_cache_dir = ensure_mpv_shader_cache_dir(&app);
         let mpv_config = build_player_mpv_config(
             initial_volume,
             initial_muted,
@@ -812,10 +912,13 @@ pub async fn player_mpv_init(
             shader_cache_dir.as_deref(),
         );
         app.mpv()
-            .init(mpv_config, window.label())
-            .map_err(|error| format!("mpv init failed: {error}"))
-    })
-    .await
+            .init(mpv_config, label)
+            .map_err(|error| format!("mpv init failed: {error}"))?;
+        Ok(false)
+    });
+    // Open the loopback listener during native setup. Load can retry if binding failed here.
+    let (initialized, _) = tokio::join!(init, media_proxy::global_proxy());
+    initialized
 }
 
 #[cfg(test)]

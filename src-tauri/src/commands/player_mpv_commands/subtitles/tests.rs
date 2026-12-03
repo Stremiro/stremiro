@@ -294,7 +294,23 @@ fn staged_subtitle_preserves_encoding_identity_and_native_lifetime() {
         b"[Reference]\nRef1=http://localhost/stall",
         b"; not a subtitle\n<html>error</html>",
         b"<?xml version=\"1.0\"?><!doctype tt><tt/>",
+        br#"<?xml version="1.0"?><!DOCTYPE timedtext><timedtext format="3"></timedtext>"#,
+        br#"<timedtext format="2"><body/></timedtext>"#,
+        br#"<timedtext-example format="3"><body/></timedtext-example>"#,
     ] {
         assert!(SubtitleInput::create(bytes).is_err());
     }
+}
+
+#[test]
+fn stages_srv3_as_native_subtitle_bytes() {
+    for bytes in [
+        br#"<?xml version="1.0"?><timedtext format="3"><head/><body><p t="0" d="5000">Cue</p></body></timedtext>"#.as_slice(),
+        br#"<timedtext format = '3'><head/><body><p t="0" d="5000">Cue</p></body></timedtext>"#,
+    ] {
+        let input = SubtitleInput::create(bytes).unwrap();
+        assert_eq!(input.path.extension().and_then(|ext| ext.to_str()), Some("srv3"));
+        assert_eq!(std::fs::read(&input.path).unwrap(), bytes);
+    }
+    assert!(SubtitleInput::create(b"<timedtext format=\"3\"><p>\xff</p></timedtext>").is_err());
 }

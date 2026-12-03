@@ -176,7 +176,6 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
           ref={returnFocusRef}
           type='button'
           aria-label='Watch trailer'
-          title='Trailer'
           className={cn(triggerClassName, 'w-auto gap-2 px-3')}
           onPointerEnter={warmTrailer}
           onFocus={warmTrailer}
@@ -211,7 +210,6 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
             <button
               type='button'
               aria-label='Watch on YouTube'
-              title='Watch on YouTube'
               onClick={openSelectedTrailer}
               className={TRAILER_ICON_BUTTON_CLASS}
             >
@@ -223,7 +221,6 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
               type='button'
               aria-label='Close trailer'
               aria-keyshortcuts='Escape'
-              title='Close (Esc)'
               className={TRAILER_ICON_BUTTON_CLASS}
             >
               <X aria-hidden='true' className='h-4 w-4' />
@@ -282,6 +279,7 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
                 scripts+same-origin to function; the sandbox still bounds
                 top-level navigation, forms, and downloads. */}
           {trailerUrl && (
+            // eslint-disable-next-line jsx-a11y/iframe-has-title -- aria-label names the frame without a native hover tooltip.
             <iframe
               key={frameKey}
               ref={setFrame}
@@ -291,7 +289,7 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
               )}
               src={trailerUrl}
               onLoad={() => setLoadedFrameKey(frameKey)}
-              title={`${title} — ${trailerLabel}`}
+              aria-label={`${title} — ${trailerLabel}`}
               sandbox='allow-scripts allow-same-origin allow-presentation allow-popups'
               allow='accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture'
               referrerPolicy='strict-origin-when-cross-origin'
@@ -332,7 +330,6 @@ export function DetailsTrailer({ trailers, title, triggerClassName }: DetailsTra
                     aria-selected={isActive}
                     aria-controls={panelId}
                     tabIndex={trailer.id === (focusedTrailerId ?? selectedKey) ? 0 : -1}
-                    title={label}
                     className={cn(
                       'nav-switch-item h-8 max-w-56 shrink-0 truncate rounded-md px-3 text-xs font-medium focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--accent-nav)/70 motion-reduce:transition-none',
                       isActive

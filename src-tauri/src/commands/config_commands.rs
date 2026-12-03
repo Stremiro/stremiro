@@ -44,7 +44,7 @@ pub struct BootstrapSnapshot {
 }
 
 #[command]
-pub fn get_default_player_keybindings() -> BTreeMap<String, Vec<String>> {
+pub fn get_default_player_keybindings() -> &'static BTreeMap<String, Vec<String>> {
     default_player_keybindings()
 }
 
@@ -140,8 +140,7 @@ pub async fn record_recent_search(
     app: AppHandle,
     query: String,
 ) -> Result<AppUiPreferencesView, String> {
-    super::run_blocking_store_op(move || {
-        let store = super::open_store(&app, super::SETTINGS_STORE_FILE)?;
+    super::with_store(app, super::SETTINGS_STORE_FILE, move |store| {
         let mut preferences = load_app_ui_preferences(&store);
         let previous = preferences.recent_searches.clone();
         push_recent_search(&mut preferences, query);
@@ -187,21 +186,28 @@ pub async fn get_profile_preferences(app: AppHandle) -> Result<ProfilePreference
     .await
 }
 
+pub(super) async fn update_profile_preferences(
+    app: AppHandle,
+    update: impl FnOnce(ProfilePreferences) -> ProfilePreferences + Send + 'static,
+) -> Result<ProfilePreferences, String> {
+    super::run_blocking_store_op(move || {
+        let store = super::open_store(&app, super::SETTINGS_STORE_FILE)?;
+        let avatars = super::open_store(&app, super::PROFILE_AVATAR_STORE_FILE)?;
+        let preferences = update(load_profile_preferences(&store, &avatars));
+        save_profile_preferences_to_store(&store, &avatars, &preferences)?;
+        store.save()?;
+        Ok(preferences)
+    })
+    .await
+}
+
 #[command]
 pub async fn save_profile_preferences(
     app: AppHandle,
     patch: ProfilePreferencesPatch,
 ) -> Result<ProfilePreferences, String> {
-    super::run_blocking_store_op(move || {
-        let store = super::open_store(&app, super::SETTINGS_STORE_FILE)?;
-        let avatars = super::open_store(&app, super::PROFILE_AVATAR_STORE_FILE)?;
-        let preferences =
-            apply_profile_preferences_patch(load_profile_preferences(&store, &avatars), patch);
-
-        save_profile_preferences_to_store(&store, &avatars, &preferences)?;
-        store.save()?;
-
-        Ok(preferences)
+    update_profile_preferences(app, move |preferences| {
+        apply_profile_preferences_patch(preferences, patch)
     })
     .await
 }

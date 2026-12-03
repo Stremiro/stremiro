@@ -48,6 +48,10 @@ pub(crate) fn parse_app_link(input: &str) -> Option<AppLink> {
     }
 }
 
+pub(crate) fn is_app_link(value: &str) -> bool {
+    strip_ascii_prefix_ignore_case(super::js_trim(value), APP_LINK_SCHEME).is_some()
+}
+
 /// The first `stremiro://` argument; the OS passes the link as one argv entry.
 pub(crate) fn find_app_link(args: impl IntoIterator<Item = String>) -> Option<AppLink> {
     args.into_iter()
@@ -317,5 +321,13 @@ mod tests {
             title("movie", "tt1")
         );
         assert_eq!(find_app_link(args(&["stremiro.exe", "--autostart"])), None);
+        assert_eq!(
+            find_app_link(args(&[
+                "stremiro.exe",
+                "\u{feff}stremiro://details/movie/tt2",
+                "\u{85}stremiro://details/movie/tt1\u{85}",
+            ])),
+            title("movie", "tt1")
+        );
     }
 }

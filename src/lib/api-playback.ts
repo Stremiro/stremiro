@@ -23,17 +23,15 @@ import type {
 } from '@/lib/api';
 import {
   buildStreamCacheKey,
+  buildStreamRankingCacheKey,
   runBestStreamRequest,
+  type StreamRankingOptions,
   trackWatchProgressEpochWrite,
   trackWatchProgressSave,
   withStreamingCacheClear,
 } from '@/lib/api-cache';
 import { cancelStreamRequest, safeInvoke, withIpcProgress } from '@/lib/api-core';
 import { trackNoncriticalAppWrite, trackPendingAppWrite } from '@/lib/pending-app-writes';
-import {
-  buildStreamRankingCacheKey,
-  type StreamRankingOptions,
-} from '@/lib/stream-ranking-cache-key';
 import { nonBlank } from '@/lib/utils';
 
 // One fold for the four preferred-identity hints so cache key and IPC payload agree on "absent".
@@ -326,7 +324,7 @@ export const playbackApi = {
   getResumeRail: (
     localToday: string,
     localTodayMs: number,
-    onProgress: (snapshot: ResumeRailEntry[]) => void,
+    onProgress?: (snapshot: ResumeRailEntry[]) => void,
   ) =>
     withIpcProgress(onProgress, (channel) =>
       safeInvoke<ResumeRailEntry[]>('get_resume_rail', {

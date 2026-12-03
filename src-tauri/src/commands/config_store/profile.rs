@@ -11,7 +11,7 @@ const PROFILE_NAME_DEFAULT: &str = "Guest User";
 const PROFILE_ACCENT_COLOR_DEFAULT: &str = "#ffffff";
 
 /// Which surfaces follow the profile accent — defaults keep pre-flag stores' look (on, seekbar white).
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccentTargets {
     pub navigation: bool,
@@ -35,17 +35,15 @@ impl Default for AccentTargets {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalProfile {
     pub username: String,
     pub accent_color: String,
     pub accent_intensity: u8,
-    // Older renderers omit the field entirely — fall back to all targets on.
-    #[serde(default)]
     pub accent_targets: AccentTargets,
     /// Base64 image data URL; absent means the initial-letter fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
 }
 
@@ -69,7 +67,7 @@ pub enum ProfileViewMode {
     List,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfilePreferences {
     pub profile: LocalProfile,
@@ -130,7 +128,7 @@ struct StoredLocalProfile {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct StoredProfilePreferences {
+struct StoredProfilePreferences {
     #[serde(default, deserialize_with = "lenient_option")]
     profile: Option<StoredLocalProfile>,
     #[serde(default, deserialize_with = "lenient_option")]
@@ -207,14 +205,16 @@ pub(crate) fn sanitize_local_profile(profile: LocalProfile) -> LocalProfile {
 
 fn normalize_stored_local_profile(profile: Option<StoredLocalProfile>) -> LocalProfile {
     let profile = profile.unwrap_or_default();
-
-    LocalProfile {
-        username: normalize_profile_username(profile.username),
-        accent_color: normalize_profile_accent_color(profile.accent_color),
-        accent_intensity: normalize_profile_accent_intensity(profile.accent_intensity),
+    let defaults = LocalProfile::default();
+    sanitize_local_profile(LocalProfile {
+        username: profile.username.unwrap_or(defaults.username),
+        accent_color: profile.accent_color.unwrap_or(defaults.accent_color),
+        accent_intensity: profile
+            .accent_intensity
+            .unwrap_or(defaults.accent_intensity),
         accent_targets: normalize_accent_targets(profile.accent_targets),
-        avatar: normalize_profile_avatar(profile.avatar),
-    }
+        avatar: profile.avatar,
+    })
 }
 
 pub(crate) fn sanitize_profile_preferences(preferences: ProfilePreferences) -> ProfilePreferences {
@@ -256,7 +256,7 @@ pub(crate) fn apply_profile_preferences_patch(
     sanitize_profile_preferences(current)
 }
 
-pub(super) fn normalize_stored_profile_preferences(
+fn normalize_stored_profile_preferences(
     preferences: StoredProfilePreferences,
 ) -> ProfilePreferences {
     ProfilePreferences {

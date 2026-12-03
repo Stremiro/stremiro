@@ -11,10 +11,8 @@ import { toLocalDate } from '@/lib/schedule-dates';
 import { cn, isSeriesLikeMediaType, queryNeedsRetry } from '@/lib/utils';
 import { HorizontalMediaRail, HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS } from './horizontal-media-rail';
 
-// A stable empty keeps the rail's key-set diff from re-running while loading.
 const EMPTY_ENTRIES: ResumeRailEntry[] = [];
 
-// Stable callbacks keep the rail's key-set diff from re-running per render.
 const resumeEntryKey = (entry: ResumeRailEntry) => watchProgressItemKey(entry.row);
 
 const renderResumeEntry = (entry: ResumeRailEntry) => <ResumeCard entry={entry} />;
@@ -50,7 +48,7 @@ export function ResumeSection() {
     if (!session?.id) return entries;
     return entries.filter(({ row }) => !isActiveResumeRow(row, session));
   }, [entries, session]);
-  const showRetry = queryNeedsRetry(resumeRailQuery) && entries.length === 0;
+  const showRetry = queryNeedsRetry(resumeRailQuery) && visibleEntries.length === 0;
   if (!showRetry && !isLoading && visibleEntries.length === 0) return null;
 
   const retryBanner = (showRetry || isError) && (

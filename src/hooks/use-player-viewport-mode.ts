@@ -261,11 +261,7 @@ export function usePlayerViewportMode(
     const syncGeneration = syncGenerationRef;
     let isActive = true;
     let disposeWindowListener: (() => void) | undefined;
-    if (appWindow)
-      void waitForViewportTransition()
-        .then(syncPlayerPip)
-        .catch(() => undefined);
-    // Docked mounts keep no chrome in sync — the PiP drain above still runs.
+    // Docked mounts keep no chrome in sync — PiP drain runs after the viewport transition below.
     if (expanded) {
       document.addEventListener('fullscreenchange', sync);
       if (appWindow) {
@@ -295,9 +291,13 @@ export function usePlayerViewportMode(
   useEffect(() => {
     expandedRef.current = expanded;
     // Also the mount-time sync. Docking always restores the window, even mid-entry.
-    const ready = expanded ? Promise.resolve() : enqueueViewportTransition(exitFullscreenIfNeeded);
-    void ready.then(() => syncFullscreenState()).catch(() => undefined);
-  }, [expanded, exitFullscreenIfNeeded, syncFullscreenState]);
+    const ready = expanded
+      ? waitForViewportTransition()
+      : enqueueViewportTransition(exitFullscreenIfNeeded);
+    void ready
+      .then(() => Promise.all([syncFullscreenState(), appWindow ? syncPlayerPip() : undefined]))
+      .catch(() => undefined);
+  }, [appWindow, expanded, exitFullscreenIfNeeded, syncFullscreenState]);
 
   return {
     isFullscreen,

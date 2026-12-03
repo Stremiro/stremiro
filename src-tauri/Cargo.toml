@@ -1,6 +1,6 @@
 [package]
 name = "stremiro"
-version = "0.9.7-beta"
+version = "0.9.8-beta"
 description = "Lightweight addon-compatible desktop client"
 authors = ["Stremiro contributors"]
 edition = "2021"
@@ -30,7 +30,7 @@ reqwest = { version = "0.13", features = ["rustls-no-provider", "stream", "gzip"
 rustls = { version = "0.23", features = ["ring"], default-features = false }
 tauri-plugin-libmpv = "0.3.2"
 regex = "1.13.1"
-tokio = { version = "1.53.1", features = ["time", "rt", "macros", "sync"] }
+tokio = { version = "1.53.1", features = ["time", "rt", "macros", "sync", "net", "io-util"] }
 percent-encoding = "2.3"
 uuid = { version = "1.26.1", features = ["v4"] }
 futures-util = "0.3.34"
@@ -38,7 +38,7 @@ tauri-plugin-dialog = "2.8.0"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 sha2 = "0.10"
 image = { version = "0.25.4", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-base64 = "0.22"
+base64 = "0.23"
 tauri-plugin-single-instance = "2.5.1"
 tauri-plugin-autostart = "2.7.0"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
@@ -48,7 +48,7 @@ tokio = { version = "1.53.1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [patch.crates-io]
 tauri-plugin-libmpv = { path = "vendor/tauri-plugin-libmpv" }

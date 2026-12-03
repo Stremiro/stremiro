@@ -1,11 +1,13 @@
-use super::anime_ids::ANIME_ID_MAX;
+use super::anime_ids::bounded_anime_id;
 use super::enrichment::{EnrichmentClient, Source};
-use super::title_credits::anilist_lookup_ids;
+use super::title_credits::{anilist_lookup_ids, anilist_media_request_body, decode_anilist_media};
 
 const MAX_RECOMMENDATIONS: usize = 25;
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_SYNONYMS: usize = 16;
 const INVALID: &str = "Invalid anime recommendations response.";
+const ANILIST_RECOMMENDATIONS_FIELDS: &str =
+    "id idMal recommendations(perPage: 25, sort: [RATING_DESC, ID]) { nodes { rating mediaRecommendation { id idMal type title { romaji english native } synonyms } } }";
 
 #[derive(Debug)]
 pub(crate) struct AnimeRecommendation {
@@ -21,12 +23,8 @@ pub(crate) async fn anime_recommendations(
     let Some((argument, id)) = anilist_lookup_ids(client, source_id, None).await? else {
         return Ok(Vec::new());
     };
-    let query = format!(
-        "query SimilarAnime(${argument}: Int!) {{ Media({argument}: ${argument}, type: ANIME) {{ id idMal recommendations(perPage: 25, sort: [RATING_DESC, ID]) {{ nodes {{ rating mediaRecommendation {{ id idMal type title {{ romaji english native }} synonyms }} }} }} }} }}"
-    );
-    let body = serde_json::json!({"query": query, "variables": {argument: id}})
-        .to_string()
-        .into_bytes();
+    let body =
+        anilist_media_request_body("SimilarAnime", argument, id, ANILIST_RECOMMENDATIONS_FIELDS);
     let url = client.base_url(Source::AniList);
     client
         .load(
@@ -38,38 +36,14 @@ pub(crate) async fn anime_recommendations(
         .await
 }
 
-fn numeric_id(value: &serde_json::Value) -> Option<u32> {
-    value
-        .as_u64()
-        .filter(|id| (1..=ANIME_ID_MAX).contains(id))
-        .map(|id| id as u32)
-}
-
 fn decode_recommendations(
     bytes: &[u8],
     argument: &str,
     expected_id: u32,
 ) -> Result<(Vec<AnimeRecommendation>, bool), String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| INVALID.to_string())?;
-    if value.is_null() {
+    let Some(media) = decode_anilist_media(bytes, argument, expected_id, INVALID)? else {
         return Ok((Vec::new(), true));
-    }
-    if let Some(errors) = value.get("errors") {
-        if !errors.as_array().is_some_and(Vec::is_empty) {
-            return Err(INVALID.to_string());
-        }
-    }
-    let media = value
-        .get("data")
-        .and_then(|data| data.get("Media"))
-        .ok_or_else(|| INVALID.to_string())?;
-    if media.is_null() {
-        return Ok((Vec::new(), true));
-    }
-    if numeric_id(&media[argument]) != Some(expected_id) || numeric_id(&media["id"]).is_none() {
-        return Err(INVALID.to_string());
-    }
+    };
     let nodes = media["recommendations"]["nodes"]
         .as_array()
         .ok_or_else(|| INVALID.to_string())?;
@@ -83,7 +57,7 @@ fn decode_recommendations(
             if item["type"].as_str() != Some("ANIME") {
                 return None;
             }
-            let anilist_id = numeric_id(&item["id"])?;
+            let anilist_id = bounded_anime_id(&item["id"])?;
             if !seen.insert(anilist_id) {
                 return None;
             }
@@ -104,7 +78,7 @@ fn decode_recommendations(
                 rating,
                 AnimeRecommendation {
                     anilist_id,
-                    mal_id: numeric_id(&item["idMal"]),
+                    mal_id: bounded_anime_id(&item["idMal"]),
                     titles,
                 },
             ))

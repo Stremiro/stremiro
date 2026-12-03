@@ -1,4 +1,13 @@
-import { Pause, Play, RotateCcw, SkipBack, SkipForward } from 'lucide-react';
+import {
+  Pause,
+  Play,
+  RotateCcw,
+  SkipBack,
+  SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { type MouseEventHandler, type ReactNode, useState, type WheelEventHandler } from 'react';
 import {
   CHROME_ICON_BUTTON_CLASS,
@@ -8,14 +17,27 @@ import {
   CHROME_VALUE_BUBBLE_CLASS,
 } from '@/components/player-chrome-styles';
 import { PlayerSlider } from '@/components/player-slider';
-import { PlayerVolumeIcon } from '@/components/player-volume-icon';
-import {
-  ariaKeyShortcuts,
-  type PlayerActionId,
-  type PlayerKeymap,
-  withShortcutHint,
-} from '@/lib/player-keybindings';
+import { ariaKeyShortcuts, type PlayerActionId, type PlayerKeymap } from '@/lib/player-keybindings';
 import { cn } from '@/lib/utils';
+
+/** One loudness ladder for every surface — expanded chrome, mini player, and
+    the OSD can't drift on which glyph muted/quiet/loud shows. */
+export function PlayerVolumeIcon({
+  muted,
+  volume,
+  className,
+  strokeWidth,
+}: {
+  /** True when the channel is silent — a muted flag or a zeroed level. */
+  muted: boolean;
+  /** 0–100 loudness; picks the half/full glyph while unmuted. */
+  volume: number;
+  className?: string;
+  strokeWidth?: number;
+}) {
+  const Icon = muted ? VolumeX : volume < 50 ? Volume1 : Volume2;
+  return <Icon aria-hidden='true' className={className} strokeWidth={strokeWidth} />;
+}
 
 export const MINI_ICON_BUTTON_CLASS =
   'flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/90 transition-colors hover:bg-white/15 hover:text-white active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/60 disabled:opacity-35 disabled:pointer-events-none motion-reduce:transition-none motion-reduce:active:scale-100';
@@ -32,7 +54,6 @@ interface PlayerButtonProps {
   variant: PlayerControlVariant;
   keymap: PlayerKeymap;
   label: string;
-  title?: string;
   disabled?: boolean;
   onClick: MouseEventHandler<HTMLButtonElement>;
 }
@@ -41,7 +62,6 @@ function PlayerControlButton({
   variant,
   keymap,
   label,
-  title,
   action,
   className,
   ...props
@@ -56,7 +76,6 @@ function PlayerControlButton({
       type='button'
       aria-label={label}
       aria-keyshortcuts={action && ariaKeyShortcuts(keymap, action)}
-      title={title ?? (action ? withShortcutHint(label, keymap, action) : label)}
       className={cn(
         variant === 'mini' ? MINI_ICON_BUTTON_CLASS : CHROME_ICON_BUTTON_CLASS,
         className,
@@ -78,10 +97,10 @@ export function PlayerPlayButton({
       action='togglePlay'
       className={
         variant === 'pip'
-          ? 'bg-white/10 text-white hover:bg-white/20'
+          ? 'action-accent-hover bg-white/10 text-white'
           : variant === 'mini'
-            ? 'h-9 w-9 rounded-lg bg-(--accent-act) text-(--on-accent-act) hover:bg-(--accent-act)/90 hover:text-(--on-accent-act)'
-            : 'bg-(--accent-act) text-(--on-accent-act) hover:bg-(--accent-act)/90 hover:text-(--on-accent-act) [&_svg]:drop-shadow-none'
+            ? 'play-action-accent h-9 w-9 rounded-lg bg-(--accent-act) text-(--on-accent-act)'
+            : 'play-action-accent bg-(--accent-act) text-(--on-accent-act) [&_svg]:drop-shadow-none'
       }
       {...props}
     >
@@ -217,7 +236,6 @@ export function PlayerVolumeControl({
           step={1}
           aria-label='Volume'
           aria-valuetext={isMuted ? 'Muted' : `${displayedVolume}%`}
-          title={isMuted ? 'Volume: muted' : `Volume: ${displayedVolume}%`}
           onAimChange={setAimedVolume}
           onValueChange={(value) =>
             void Promise.resolve(onVolumeChange(value[0] ?? 0)).catch(() => undefined)

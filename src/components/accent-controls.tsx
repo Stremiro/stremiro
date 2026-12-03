@@ -2,8 +2,16 @@ import * as SliderPrimitive from '@radix-ui/react-slider';
 import { Check } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Input } from '@/components/ui/input';
+import type { AccentTargets } from '@/lib/api';
 import { registerPendingAppWriteFlusher } from '@/lib/pending-app-writes';
-import { cn, clamp, clearTimer, getAccentTextColor, HEX_COLOR_PATTERN } from '@/lib/utils';
+import {
+  applyAccentVars,
+  cn,
+  clamp,
+  clearTimer,
+  getAccentTextColor,
+  HEX_COLOR_PATTERN,
+} from '@/lib/utils';
 
 const ACCENT_PRESETS = [
   { label: 'White', soft: '#ffffff', vivid: '#ffffff' },
@@ -55,6 +63,8 @@ interface AccentControlsProps {
   accentColor: string;
   /** Persisted color: the preview fallback while the draft is invalid. */
   committedColor: string;
+  /** When supplied, live-previews `--app-accent-*` vars while mounted and reverts on unmount. */
+  accentTargets?: AccentTargets;
   intensity: number;
   /** Persisted intensity: restored on unmount so closing without saving
       undoes the live drag preview. */
@@ -75,6 +85,7 @@ export function AccentControls({
   idPrefix,
   accentColor,
   committedColor,
+  accentTargets,
   intensity,
   committedIntensity,
   onAccentColorChange,
@@ -90,11 +101,19 @@ export function AccentControls({
   const isAccentHexInvalid = !HEX_COLOR_PATTERN.test(accentColor);
   const validationId = useId();
   const colorCommitRef = useRef(onAccentColorCommit);
-  const committedIntensityRef = useRef(committedIntensity);
+  const committedAccentRef = useRef({
+    color: committedColor,
+    targets: accentTargets,
+    intensity: committedIntensity,
+  });
   useLayoutEffect(() => {
     colorCommitRef.current = onAccentColorCommit;
-    committedIntensityRef.current = committedIntensity;
-  }, [onAccentColorCommit, committedIntensity]);
+    committedAccentRef.current = {
+      color: committedColor,
+      targets: accentTargets,
+      intensity: committedIntensity,
+    };
+  }, [onAccentColorCommit, committedColor, accentTargets, committedIntensity]);
   const pendingColorRef = useRef<string | null>(null);
   const colorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flushColor = useCallback(async () => {
@@ -120,10 +139,20 @@ export function AccentControls({
   }, [flushColor]);
   const previewIntensity = normalizeAccentPreviewIntensity(intensity);
 
-  useLayoutEffect(() => setGlowVar(previewIntensity), [previewIntensity]);
+  useLayoutEffect(() => {
+    setGlowVar(previewIntensity);
+    if (accentTargets) applyAccentVars(active, accentTargets);
+  }, [active, accentTargets, previewIntensity]);
 
-  // On unmount, snap the ambient back to whatever is actually persisted.
-  useEffect(() => () => setGlowVar(committedIntensityRef.current), []);
+  // On unmount, snap accent and ambient vars back to whatever is actually persisted.
+  useEffect(
+    () => () => {
+      const committed = committedAccentRef.current;
+      setGlowVar(committed.intensity);
+      if (committed.targets) applyAccentVars(committed.color, committed.targets);
+    },
+    [],
+  );
 
   return (
     <>
@@ -188,7 +217,6 @@ export function AccentControls({
               <button
                 key={preset.label}
                 type='button'
-                title={`${preset.label} · ${tone}`}
                 aria-label={`${preset.label} accent`}
                 aria-pressed={isActive}
                 onClick={() => changeColor(color)}
@@ -232,7 +260,6 @@ export function AccentControls({
               value={active}
               onChange={(e) => changeColor(e.target.value)}
               aria-label='Pick a custom accent color'
-              title='Pick a custom color'
               className='absolute inset-0 h-full w-full cursor-pointer opacity-0'
             />
           </div>

@@ -4,6 +4,7 @@
   ReadRegStr $R0 SHCTX "Software\stremiro\Stremiro" ""
   ${If} $R0 != ""
     StrCpy $INSTDIR $R0
+    SetOutPath "$INSTDIR"
   ${EndIf}
 !macroend
 

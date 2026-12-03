@@ -13,8 +13,8 @@ import {
 } from '@/components/player-chrome-styles';
 import type { SkipSegment } from '@/lib/api';
 import { useWindowRelease } from '@/hooks/use-window-release';
-import { chapterCutMask } from '@/lib/player-chapter-cuts';
 import { subscribeWhileHidden, type PlaybackClock } from '@/lib/player-clock';
+import { chapterCutMask } from '@/lib/player-dom';
 import { SKIP_SEGMENT_LABELS } from '@/lib/player-skip';
 import { clamp, cn, formatTime } from '@/lib/utils';
 
@@ -68,43 +68,59 @@ export function PlayerTimeDisplay({
     ),
   );
   const [endsAtMinute, setEndsAtMinute] = useState<number | null>(null);
-  const updateEndsAt = useCallback(() => {
-    const remainingWallClockSecs = (duration - clock.getSnapshot()) / (playbackSpeed || 1);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const showEndsAt = active && (hovered || focused);
+  useEffect(() => {
+    if (!showEndsAt) return;
+    const remainingSecs = showRemainingTime ? displayTime : duration - displayTime;
+    const remainingWallClockSecs = remainingSecs / (playbackSpeed || 1);
     setEndsAtMinute(
       duration > 0 && remainingWallClockSecs >= 60
         ? Math.floor((Date.now() + remainingWallClockSecs * 1000) / 60_000)
         : null,
     );
-  }, [clock, duration, playbackSpeed]);
-  useEffect(() => {
-    updateEndsAt();
-  }, [displayTime, updateEndsAt]);
+  }, [displayTime, duration, playbackSpeed, showEndsAt, showRemainingTime]);
 
   const toggleLabel = showRemainingTime ? 'Show elapsed time' : 'Show remaining time';
   const displayedTime =
     showRemainingTime && duration > 0 ? `−${formatTime(displayTime)}` : formatTime(displayTime);
   const totalTime = formatTime(duration);
-  const endsAtText = endsAtMinute === null ? null : ENDS_AT_FORMATTER.format(endsAtMinute * 60_000);
+  const endsAtText =
+    showEndsAt && endsAtMinute !== null ? ENDS_AT_FORMATTER.format(endsAtMinute * 60_000) : null;
   return (
     <button
       type='button'
-      onPointerEnter={updateEndsAt}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
       onClick={(e) => {
         e.stopPropagation();
         setShowRemainingTime((value) => !value);
       }}
       aria-pressed={showRemainingTime}
-      aria-label={`${displayedTime} of ${totalTime}, ${toggleLabel}`}
+      aria-label={`${displayedTime} of ${totalTime}, ${toggleLabel}${endsAtText ? `, ends at ${endsAtText}` : ''}`}
       className={cn(
         // Cap-height trimming centers the digits optically; line-box centering leaves them sitting low.
-        'flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-[13px] font-semibold leading-none tabular-nums tracking-tight text-white transition-colors hover:bg-white/12 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 [&>span]:[text-box:trim-both_cap_alphabetic]',
+        'group/time relative flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-[13px] font-semibold leading-none tabular-nums tracking-tight text-white transition-colors hover:bg-white/12 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 [&>span]:[text-box:trim-both_cap_alphabetic]',
         className,
       )}
-      title={endsAtText ? `${toggleLabel} · Ends at ${endsAtText}` : toggleLabel}
     >
       <span>{displayedTime}</span>
       <span className='font-medium text-white/40'>/</span>
       <span className='font-medium text-white/60'>{totalTime}</span>
+      {endsAtText && (
+        <span
+          aria-hidden='true'
+          className={cn(
+            CHROME_VALUE_BUBBLE_CLASS,
+            'pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 opacity-0 group-hover/time:opacity-100 group-focus-visible/time:opacity-100',
+          )}
+        >
+          Ends at {endsAtText}
+        </span>
+      )}
     </button>
   );
 }

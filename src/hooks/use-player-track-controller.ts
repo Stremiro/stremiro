@@ -585,8 +585,7 @@ export function usePlayerTrackController({
     if (isAutoApplyHandled('sub', fingerprint)) return;
 
     if (preferredSubtitleLanguage === 'off') {
-      const hasSelectedSubtitle = subTracks.some((track) => !!track.selected);
-      if (!hasSelectedSubtitle) {
+      if (activeSubTrack?.id === undefined) {
         autoAppliedTrackPrefsRef.current.sub = fingerprint;
         return;
       }

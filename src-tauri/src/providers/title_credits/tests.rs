@@ -136,8 +136,13 @@ fn tvmaze_schedule_and_runtime_validation() {
 #[test]
 fn anilist_request_carries_exactly_one_identifier() {
     // The body shape is fixed: one variable key, matching Media argument.
-    let body: serde_json::Value =
-        serde_json::from_slice(&anilist_request_body("idMal", 16498)).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&anilist_media_request_body(
+        "TitleCredits",
+        "idMal",
+        16498,
+        ANILIST_CREDITS_FIELDS,
+    ))
+    .unwrap();
     let variables = body["variables"].as_object().unwrap();
     assert_eq!(variables.len(), 1);
     assert_eq!(variables["idMal"], 16498);

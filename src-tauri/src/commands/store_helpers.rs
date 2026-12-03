@@ -101,6 +101,10 @@ pub(super) fn persist_index_map<T: serde::Serialize>(
     store.save()
 }
 
+pub(super) fn raw_media_item_id(value: &serde_json::Value) -> Option<&str> {
+    value.get("id").or_else(|| value.get(0))?.as_str()
+}
+
 /// Targeted removal for index+item domains: deletes the item rows of `ids` and
 /// drops them from the index without rewriting the rest of the domain. Stages
 /// only; returns how many distinct requested titles had item rows deleted.
@@ -125,8 +129,7 @@ pub(super) fn remove_index_ids(
         // Snapshot reads follow row identity, so removal must also handle aliases and swapped keys.
         let identity = if is_library {
             store.with_value((layout.item_key)(stored_id), |value| {
-                let value = value?;
-                normalize_media_id(value.get("id").or_else(|| value.get(0))?.as_str()?)
+                normalize_media_id(raw_media_item_id(value?)?)
             })
         } else {
             normalize_media_id(stored_id)
@@ -268,8 +271,23 @@ pub(super) fn load_library_map(store: &DurableStore) -> Result<HashMap<String, M
     load_snapshot(store, LIBRARY_LAYOUT, read_library_snapshot(store)?)
 }
 
-pub(super) fn load_library_item_identities(store: &DurableStore) -> Result<Vec<MediaItem>, String> {
-    let index = load_library_index(store)?;
+pub(super) fn load_library_ids(store: &DurableStore) -> Result<Vec<String>, String> {
+    let index = load_index(store, LIBRARY_LAYOUT.index_key)?;
+    let count = index.len();
+    let index = unique_sorted(index);
+    if index.len() != count {
+        return Ok(load_library_map(store)?.into_keys().collect());
+    }
+    Ok(load_library_item_identities(store, index)?
+        .into_iter()
+        .map(|item| item.id)
+        .collect())
+}
+
+pub(super) fn load_library_item_identities(
+    store: &DurableStore,
+    index: Vec<String>,
+) -> Result<Vec<MediaItem>, String> {
     let mut items = Vec::with_capacity(index.len());
     for id in index {
         match store
@@ -414,6 +432,27 @@ mod tests {
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn library_ids_repair_duplicates_while_calendar_identity_reads_project_metadata() {
+        let fixture = test_store();
+        let store = &fixture.store;
+        let item = MediaItem {
+            description: Some("Keep this description".into()),
+            ..test_media_item("a", "movie")
+        };
+        store.set(library_item_key("a"), json!(item));
+        store.set(LIBRARY_INDEX_KEY, json!(["a", "a"]));
+        let projected =
+            load_library_item_identities(store, load_library_index(store).unwrap()).unwrap();
+        assert_eq!(projected[0].id, "a");
+        assert!(projected[0].description.is_none());
+        assert_eq!(load_index(store, LIBRARY_INDEX_KEY).unwrap(), ["a", "a"]);
+        assert_eq!(load_library_ids(store).unwrap(), ["a"]);
+        assert_eq!(load_index(store, LIBRARY_INDEX_KEY).unwrap(), ["a"]);
+        assert_eq!(load_library_ids(store).unwrap(), ["a"]);
+        assert_eq!(store.get(library_item_key("a")), Some(json!(item)));
     }
 
     #[test]

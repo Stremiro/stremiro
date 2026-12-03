@@ -26,7 +26,6 @@ import {
   invalidatePlaybackHistoryQueries,
   invalidatePlaybackLanguageQueries,
   invalidateStoredDataQueries,
-  invalidateWatchStatusQueries,
 } from '@/lib/query-invalidation';
 import { cn, pluralize } from '@/lib/utils';
 import {
@@ -303,7 +302,7 @@ function DataManager() {
       count: stats?.watch_statuses_count,
       unitSingular: 'label',
       clearFn: api.clearAllWatchStatuses,
-      invalidateCaches: () => invalidateWatchStatusQueries(queryClient),
+      invalidateCaches: () => invalidateLibraryQueries(queryClient, { refetchLibrary: false }),
     },
     {
       key: 'searches',

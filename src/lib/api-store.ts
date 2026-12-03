@@ -40,7 +40,7 @@ import {
   DATA_STATS_STALE_TIME_MS,
 } from '@/lib/query-invalidation';
 
-/** Persist only `MediaItem` fields — a `MediaDetails` caller must not ship episode/cast/trailer arrays over IPC. */
+/** Persist only `MediaItem` fields — a `MediaDetails` caller must not ship episode/trailer arrays over IPC. */
 export function toMediaItem({
   id,
   title,

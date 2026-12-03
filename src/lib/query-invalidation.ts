@@ -1,5 +1,6 @@
 import { hashKey, type QueryClient, type QueryFilters } from '@tanstack/react-query';
 import type { CalendarRange, LibraryFilters } from '@/lib/api';
+import { clearBestStreamCache } from '@/lib/api-cache';
 import { createGeneration, nonBlank } from '@/lib/utils';
 
 export const LIBRARY_QUERY_KEY = ['library'] as const;
@@ -231,10 +232,6 @@ export async function invalidateListQueries(
   ]);
 }
 
-export async function invalidateWatchStatusQueries(queryClient: QueryClient) {
-  await invalidateLibraryQueries(queryClient, { refetchLibrary: false });
-}
-
 // Selector pages key under the streams prefix so invalidateStreamQueries sweeps them.
 export function streamSelectorQueryKey(
   type: string | undefined,
@@ -283,6 +280,7 @@ const ADDON_ROUTING_QUERY_KEYS = [
   DETAILS_QUERY_KEY,
   SEARCH_CATALOG_QUERY_KEY,
   CALENDAR_EVENTS_QUERY_KEY,
+  [RESUME_RAIL_QUERY_KEY],
   TRENDING_QUERY_KEY,
   BROWSE_GENRES_QUERY_KEY,
 ] as const;
@@ -295,24 +293,26 @@ export async function invalidateDiscoveryQueries(queryClient: QueryClient, refre
   queryClient.removeQueries({ queryKey: STREAMS_QUERY_KEY, type: 'inactive' });
   await Promise.all([
     queryClient.resetQueries({ queryKey: STREAMS_QUERY_KEY, type: 'active' }),
-    ...[
-      ...ADDON_ROUTING_QUERY_KEYS,
-      [RESUME_RAIL_QUERY_KEY],
-      ...(refreshSeed ? [RECENT_WATCH_SEED_QUERY_KEY] : []),
-    ].map((queryKey) => invalidateQuery(queryClient, queryKey)),
+    ...[...ADDON_ROUTING_QUERY_KEYS, ...(refreshSeed ? [RECENT_WATCH_SEED_QUERY_KEY] : [])].map(
+      (queryKey) => invalidateQuery(queryClient, queryKey),
+    ),
   ]);
 }
 
-// Background manifest refreshes can change catalog/metadata/subtitle routing; active streams stay attached.
-// Display-only changes (logo, version) leave loaded catalogs and their in-flight fetches alone.
 export async function invalidateAddonCapabilityQueries(
   queryClient: QueryClient,
   routingChanged: boolean,
 ) {
+  if (routingChanged) {
+    discoveryEpoch.bump();
+    clearBestStreamCache();
+  }
+  // Background refresh retains settled selector rows while the new lookup runs.
   await Promise.all(
-    [ADDON_CONFIGS_QUERY_KEY, ...(routingChanged ? ADDON_ROUTING_QUERY_KEYS : [])].map((queryKey) =>
-      invalidateQuery(queryClient, queryKey),
-    ),
+    [
+      ADDON_CONFIGS_QUERY_KEY,
+      ...(routingChanged ? [...ADDON_ROUTING_QUERY_KEYS, STREAMS_QUERY_KEY] : []),
+    ].map((queryKey) => invalidateQuery(queryClient, queryKey)),
   );
 }
 

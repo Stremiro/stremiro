@@ -77,18 +77,20 @@ impl From<HistoryMergeError> for BackupError {
     }
 }
 
+fn has_json_extension(bytes: &[u8]) -> bool {
+    // Byte-level suffix check — `str` indexing could land mid-codepoint.
+    bytes
+        .last_chunk::<5>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".json"))
+}
+
 pub(super) fn normalize_backup_path(input: &str) -> Option<String> {
-    const JSON_EXTENSION: &[u8; 5] = b".json";
     let trimmed = input.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_BACKUP_PATH_LEN
         || trimmed.contains('\0')
         || !std::path::Path::new(trimmed).is_absolute()
-        // Byte-level suffix check — `str` indexing could land mid-codepoint.
-        || !trimmed
-            .as_bytes()
-            .get(trimmed.len().saturating_sub(JSON_EXTENSION.len())..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(JSON_EXTENSION))
+        || !has_json_extension(trimmed.as_bytes())
     {
         return None;
     }
@@ -472,7 +474,14 @@ async fn export_app_data(
         move || {
             // Only opaque stream-key identities may leave the app. A failed history read
             // must fail the export — a backup with zero history is only noticed on restore.
-            let history = resume_rows(service.load_resume_entries(&app)?);
+            let (history, continue_watching_dismissals, watch_status_dismissals) = service
+                .with_resume_store(&app, |store| {
+                    Ok((
+                        resume_rows(store.load_entries()?),
+                        store.load_continue_watching_dismissals(DismissalSource::Manual)?,
+                        store.load_continue_watching_dismissals(DismissalSource::WatchStatus)?,
+                    ))
+                })?;
 
             let lib_store = super::open_store(&app, LIBRARY_STORE_FILE)?;
             let library: Vec<MediaItem> = load_library_map(&lib_store)?.into_values().collect();
@@ -487,10 +496,8 @@ async fn export_app_data(
                 version: 1,
                 exported_at: now_unix_millis(),
                 history,
-                continue_watching_dismissals: service
-                    .load_continue_watching_dismissals(&app, DismissalSource::Manual)?,
-                watch_status_dismissals: service
-                    .load_continue_watching_dismissals(&app, DismissalSource::WatchStatus)?,
+                continue_watching_dismissals,
+                watch_status_dismissals,
                 library,
                 library_status_added: load_status_added_ids(&lib_store),
                 lists,
@@ -816,6 +823,36 @@ fn backup_file_name() -> String {
     format!("stremiro-backup-{year:04}-{month:02}-{day:02}.json")
 }
 
+async fn prompt_backup_path(
+    app: &AppHandle,
+    window: &tauri::Window,
+    title: &str,
+    default_file_name: Option<String>,
+) -> Result<Option<std::path::PathBuf>, BackupError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let dialog = app
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .add_filter("JSON", &["json"]);
+    if let Some(file_name) = default_file_name {
+        dialog.set_file_name(file_name).save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    } else {
+        dialog.pick_file(move |path| {
+            let _ = sender.send(path);
+        });
+    }
+    let Some(path) = receiver.await.map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    path.into_path()
+        .map(Some)
+        .map_err(|error| error.to_string().into())
+}
+
 /// Exports app data to a native-dialog selection. Atomic: temp file fsynced and renamed
 /// over the target, so a crash mid-export can't leave a torn file.
 #[command]
@@ -823,27 +860,17 @@ pub async fn export_app_data_to_file(
     app: AppHandle,
     window: tauri::Window,
 ) -> Result<bool, BackupError> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_parent(&window)
-        .set_title("Export Stremiro Backup")
-        .set_file_name(backup_file_name())
-        .add_filter("JSON", &["json"])
-        .save_file(move |path| {
-            let _ = sender.send(path);
-        });
-    let Some(path) = receiver.await.map_err(|error| error.to_string())? else {
+    let Some(mut path) = prompt_backup_path(
+        &app,
+        &window,
+        "Export Stremiro Backup",
+        Some(backup_file_name()),
+    )
+    .await?
+    else {
         return Ok(false);
     };
-    let mut path = path.into_path().map_err(|error| error.to_string())?;
-    if !path
-        .as_os_str()
-        .to_string_lossy()
-        .as_bytes()
-        .last_chunk::<5>()
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".json"))
-    {
+    if !has_json_extension(path.as_os_str().to_string_lossy().as_bytes()) {
         path.as_mut_os_string().push(".json");
     }
     let target_path = path
@@ -872,19 +899,10 @@ pub async fn import_app_data_from_file(
     app: AppHandle,
     window: tauri::Window,
 ) -> Result<Option<ImportResult>, BackupError> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_parent(&window)
-        .set_title("Import Stremiro Backup")
-        .add_filter("JSON", &["json"])
-        .pick_file(move |path| {
-            let _ = sender.send(path);
-        });
-    let Some(path) = receiver.await.map_err(|error| error.to_string())? else {
+    let Some(path) = prompt_backup_path(&app, &window, "Import Stremiro Backup", None).await?
+    else {
         return Ok(None);
     };
-    let path = path.into_path().map_err(|error| error.to_string())?;
     let source_path = path
         .to_str()
         .and_then(normalize_backup_path)

@@ -1,7 +1,7 @@
 use super::{
-    apply_browse_filters, browse_year_catalog, catalog_browse_extras, catalog_fetch_genres,
-    normalize_genres, rank_search_results, retain_matching_search_items, SearchFeed,
-    SearchMediaType, SearchYearRange, CINEMETA_ANIME_GENRE,
+    apply_browse_filters, browse_year_catalog, catalog_browse_extras, normalize_genres,
+    retain_matching_search_items, SearchFeed, SearchMediaType, SearchYearRange,
+    CINEMETA_ANIME_GENRE,
 };
 use crate::commands::media_normalization::normalize_media_item;
 use crate::providers::addon_manifest::parse_addon_manifest;
@@ -643,6 +643,46 @@ async fn text_search_does_not_relax_when_the_first_page_has_a_match() {
 }
 
 #[tokio::test]
+async fn filtered_text_search_uses_genres_from_another_copy_of_the_title() {
+    let dated = TestHttpServer::new(vec![(
+        200,
+        r#"{"metas":[{"id":"tt1","name":"Match","type":"movie","year":"2024","poster":"https://example.com/poster.jpg"}]}"#,
+        None,
+    )]);
+    let genres = TestHttpServer::new(vec![(
+        200,
+        r#"{"metas":[{"id":"tt1","name":"Match","type":"movie","genres":["Drama"]}]}"#,
+        None,
+    )]);
+    let snapshot = [
+        search_catalog_addon(&dated.url),
+        search_catalog_addon(&genres.url),
+    ];
+    let criteria = search_criteria(serde_json::json!({
+        "query": "match", "mediaType": "movie", "genres": ["Drama"], "yearFrom": 2024,
+        "yearTo": 2024,
+    }));
+    let page = super::fetch_query_results_from_snapshot(
+        &snapshot,
+        &super::AddonResourceClient::new(),
+        criteria,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(ids(&page.items), ["tt1"]);
+    assert_eq!(page.items[0].primary_year, Some(2024));
+    assert_eq!(
+        page.items[0].poster.as_deref(),
+        Some("https://example.com/poster.jpg")
+    );
+    assert!(!page.partial);
+    for server in [dated, genres] {
+        assert_eq!(server.finish(), ["/catalog/movie/top/search=match.json"]);
+    }
+}
+
+#[tokio::test]
 async fn text_search_relaxes_once_and_pins_the_recovered_query_across_pages() {
     let server = TestHttpServer::new(vec![
         (200, r#"{"metas":[]}"#, None),
@@ -982,27 +1022,36 @@ fn relaxed_search_query_normalizes_then_widens_only_the_trailing_word() {
 
 #[test]
 fn search_page_match_uses_normalized_title_year_and_credit_tiers() {
-    assert!(super::search_page_has_match(
-        "amelie",
-        &[build_item("match", "Amélie", None)]
-    ));
-    assert!(!super::search_page_has_match(
-        "napolean",
-        &[build_item("near", "Napoleon", None)]
-    ));
-    assert!(super::search_page_has_match(
+    let has_match = |query, item| super::rank_search_results(query, vec![item]).1;
+    assert!(has_match("amelie", build_item("match", "Amélie", None)));
+    assert!(!has_match("napolean", build_item("near", "Napoleon", None)));
+    assert!(has_match(
         "dune 2021",
-        &[build_item("dated", "Dune", Some("2021"))]
+        build_item("dated", "Dune", Some("2021"))
     ));
-    assert!(!super::search_page_has_match(
+    assert!(!has_match(
         "dune 2021",
-        &[build_item("dated", "Dune", Some("1984"))]
+        build_item("dated", "Dune", Some("1984"))
     ));
     let credit = MediaItem {
         matches_search_credit: true,
         ..build_item("credit", "Unrelated", None)
     };
-    assert!(super::search_page_has_match("missing title", &[credit]));
+    assert!(has_match("missing title", credit));
+    let posterless = MediaItem {
+        poster: None,
+        ..build_item("posterless", "Amélie: The Story", None)
+    };
+    assert!(!has_match("amelie", posterless));
+}
+
+fn rank_search_results(
+    query: &str,
+    mut items: Vec<MediaItem>,
+    range: SearchYearRange,
+) -> Vec<MediaItem> {
+    items.retain(|item| range.matches(item.primary_year));
+    super::rank_search_results(query, items).0
 }
 
 #[test]
@@ -1258,6 +1307,10 @@ fn search_ranking_prioritizes_exact_titles_and_provider_relevance() {
     );
     assert_eq!(ids(&ranked[..3]), ["tt1520211", "movie-1936", "movie-1995"]);
     assert_eq!(
+        rank_search_results("the walking dea", ranked.clone(), NO_RANGE)[0].id,
+        "tt1520211",
+    );
+    assert_eq!(
         ids(&rank_search_results("walking dead", ranked.clone(), NO_RANGE)[..3]),
         ["tt1520211", "movie-1936", "movie-1995"]
     );
@@ -1419,14 +1472,7 @@ fn normalize_genres_owns_unicode_bound_deduplication_and_count_limit() {
     ]));
     assert_eq!(
         normalized,
-        vec![
-            bounded,
-            "Action".to_string(),
-            "Comedy".to_string(),
-            "Drama".to_string(),
-            "Thriller".to_string(),
-            "Mystery".to_string()
-        ]
+        vec![bounded, "Action".to_string(), "Comedy".to_string(),]
     );
 }
 
@@ -1645,6 +1691,7 @@ async fn browse_trusts_only_declared_provider_genres_and_enforces_other_filters(
         {"id":"sent-only","name":"Sent only","type":"movie","year":"2024","genres":["Drama"]},
         {"id":"missing-second","name":"Missing second","type":"movie","year":"2024","genres":["Action"]},
         {"id":"both","name":"Both","type":"movie","year":"2024","genres":["Action","Drama"]},
+        {"id":"unrelated","name":"Unrelated","type":"movie","year":"2024","genres":["Western"]},
         {"id":"unknown","name":"Unknown","type":"movie","year":"2024"},
         {"id":"older","name":"Older","type":"movie","year":"2019","genres":["Drama"]}
     ]}"#;
@@ -1678,14 +1725,14 @@ async fn browse_trusts_only_declared_provider_genres_and_enforces_other_filters(
         let genres = genres_of(&["Action", "Drama"]);
         let kept = apply_browse_filters(
             page.items.clone(),
-            SearchMediaType::Movie,
+            Some(SearchMediaType::Movie),
             &genres,
             SearchYearRange::resolve(Some(2024), Some(2024)),
         );
         let expected = if declares_genre == Some(true) {
-            vec!["sent-only", "both"]
+            vec!["sent-only", "missing-second", "both", "unknown"]
         } else {
-            vec!["both"]
+            vec!["sent-only", "missing-second", "both"]
         };
         assert_eq!(
             ids(&kept),
@@ -1698,12 +1745,16 @@ async fn browse_trusts_only_declared_provider_genres_and_enforces_other_filters(
                 &genres,
                 Some(SearchMediaType::Movie),
             )),
-            ["both"],
+            ["sent-only", "missing-second", "both", "older"],
         );
-        let single =
-            apply_browse_filters(page.items, SearchMediaType::Movie, &genres[..1], NO_RANGE);
+        let single = apply_browse_filters(
+            page.items,
+            Some(SearchMediaType::Movie),
+            &genres[..1],
+            NO_RANGE,
+        );
         let expected = if declares_genre == Some(true) {
-            vec!["sent-only", "missing-second", "both", "unknown", "older"]
+            vec!["missing-second", "both", "unknown"]
         } else {
             vec!["missing-second", "both"]
         };
@@ -1712,13 +1763,97 @@ async fn browse_trusts_only_declared_provider_genres_and_enforces_other_filters(
             expected,
             "genre declaration: {declares_genre:?}"
         );
-        assert_eq!(page.next_skip, declares_genre.is_none().then_some(5));
+        assert_eq!(page.next_skip, declares_genre.is_none().then_some(6));
         let path = if declares_genre == Some(false) {
             "/catalog/movie/top.json"
         } else {
             "/catalog/movie/top/genre=Action.json"
         };
         assert_eq!(server.finish(), [path]);
+    }
+}
+
+#[tokio::test]
+async fn three_genres_browse_all_matches_and_continue_without_duplicate_cards() {
+    let genres = ["Action", "Comedy", "Sci-Fi"];
+    let fixtures = genres.map(|genre| {
+        let rows = |offset| {
+            let mut metas: Vec<_> = (offset..offset + 8)
+                .map(|n| {
+                    serde_json::json!({
+                        "id": format!("{genre}-{n}"), "name": genre, "type": "movie"
+                    })
+                })
+                .collect();
+            metas.push(serde_json::json!({"id":"shared","name":"Shared","type":"movie"}));
+            metas.push(serde_json::json!({"id":"series","name":"Wrong type","type":"series"}));
+            serde_json::json!({ "metas": metas }).to_string()
+        };
+        TestHttpServer::new(
+            [0, 8]
+                .into_iter()
+                .map(|offset| (200, Box::leak(rows(offset).into_boxed_str()) as &str, None))
+                .collect(),
+        )
+    });
+    let snapshot: Vec<_> =
+        genres
+            .iter()
+            .zip(&fixtures)
+            .map(|(genre, fixture)| {
+                super::AddonConfig {
+            capabilities: Some(parse_addon_manifest(&serde_json::to_vec(&serde_json::json!({
+                "name": genre, "catalogs": [{"type":"movie","id":"top","extra":[
+                    {"name":"genre","options":[genre],"isRequired":true}, {"name":"skip"}
+                ]}]
+            })).unwrap()).unwrap()),
+            ..addon_at(&fixture.url, genre, genre)
+        }
+            })
+            .collect();
+    let client = super::AddonResourceClient::new();
+    let mut criteria = search_criteria(serde_json::json!({
+        "mediaType": "movie", "genres": genres
+    }));
+    for offset in [0, 10] {
+        let (page, claims) = super::fetch_browse_page(
+            &snapshot,
+            &client,
+            &criteria,
+            SearchMediaType::Movie,
+            offset,
+        )
+        .await
+        .unwrap();
+        assert!(!page.partial);
+        let page = super::finish_catalog_page(
+            page.items,
+            criteria.continuation,
+            page.next_skip,
+            None,
+            None,
+            claims,
+        );
+        assert_eq!(page.items.len(), if offset == 0 { 25 } else { 24 });
+        assert!(page.items.iter().all(|item| item.type_ == "movie"));
+        assert!(page.items[..3]
+            .iter()
+            .zip(genres)
+            .all(|(item, genre)| item.id.starts_with(genre)));
+        assert!(genres
+            .iter()
+            .all(|genre| page.items.iter().any(|item| item.id.starts_with(genre))));
+        assert_eq!(page.continuation.skip, Some(offset + 10));
+        criteria.continuation = page.continuation;
+    }
+    for (genre, fixture) in genres.iter().zip(fixtures) {
+        assert_eq!(
+            fixture.finish(),
+            [
+                format!("/catalog/movie/top/genre={genre}.json"),
+                format!("/catalog/movie/top/genre={genre}&skip=10.json"),
+            ]
+        );
     }
 }
 
@@ -1757,12 +1892,12 @@ fn compound_genres_match_whole_labels_or_trimmed_parts_without_prefixes() {
 #[test]
 fn anime_still_requires_animation_when_the_provider_filtered_animation() {
     let item = MediaItem {
-        catalog_genre: Some(CINEMETA_ANIME_GENRE.to_string()),
+        catalog_genre: Some(CINEMETA_ANIME_GENRE.into()),
         ..test_media_item("unlabeled", "series")
     };
     assert!(apply_browse_filters(
         vec![item],
-        SearchMediaType::Anime,
+        Some(SearchMediaType::Anime),
         &[CINEMETA_ANIME_GENRE.to_string()],
         NO_RANGE,
     )
@@ -1853,7 +1988,7 @@ fn genre_and_year_filters_preserve_browse_and_search_contracts() {
                 item("tt2", "Comedy Only", current, &["Comedy"]),
                 item("tt3", "Action Comedy", current, &["Action", "Comedy"]),
             ],
-            &["tt3"],
+            &["tt1", "tt2", "tt3"],
         ),
         (
             "case-insensitive Animation",
@@ -1869,7 +2004,7 @@ fn genre_and_year_filters_preserve_browse_and_search_contracts() {
         let kept = if search {
             retain_matching_search_items(items, &genres, Some(media_type))
         } else {
-            apply_browse_filters(items, media_type, &genres, range)
+            apply_browse_filters(items, Some(media_type), &genres, range)
         };
         assert_eq!(ids(&kept), expected, "{label}");
     }
@@ -2187,20 +2322,6 @@ async fn filtered_search_bounds_stalled_metadata_and_keeps_completed_hits() {
         )),
         ["tagged"]
     );
-}
-
-#[test]
-fn catalog_fetch_genres_does_not_union_animation_with_extra_anime_filters() {
-    for (media_type, genres, expected) in [
-        (SearchMediaType::Anime, &[][..], &[CINEMETA_ANIME_GENRE][..]),
-        (SearchMediaType::Anime, &["Action"], &["Action"]),
-        (SearchMediaType::Movie, &["Action"], &["Action"]),
-    ] {
-        assert_eq!(
-            catalog_fetch_genres(media_type, &genres_of(genres)),
-            genres_of(expected)
-        );
-    }
 }
 
 #[test]

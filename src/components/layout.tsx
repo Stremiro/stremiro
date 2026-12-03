@@ -91,23 +91,12 @@ export function Layout({ onRouteRetry }: { onRouteRetry: () => void }) {
         Skip to content
       </a>
       <DesktopTitlebar historyControls className='vt-pin-titlebar' />
-      <div data-mini-mask className='fixed inset-0 bg-background -z-10' />
-      {/* One top-left gradient avoids WebView2 blur rings and clipped bottom-edge washes.
-          --app-glow previews the intensity slider live. */}
+      {/* Single full-viewport backdrop layer: base surface + accent glow + dithering grain.
+          --app-glow previews the intensity slider live without spawning extra compositor surfaces. */}
       <div
         aria-hidden='true'
         data-mini-mask
-        className='pointer-events-none fixed inset-0 z-0'
-        style={{
-          background: `radial-gradient(55% 42% at 12% 0%, rgb(var(--app-accent-rgb) / calc(0.09 * var(--app-glow))) 0%, rgb(var(--app-accent-rgb) / calc(0.045 * var(--app-glow))) 42%, transparent 70%)`,
-        }}
-      />
-      {/* Dithering grain behind page content — dithers gradients through
-          translucent panels without sitting over text. */}
-      <div
-        aria-hidden='true'
-        data-mini-mask
-        className='grain-overlay pointer-events-none fixed inset-0 z-0 opacity-[0.05]'
+        className='app-shell-backdrop pointer-events-none fixed inset-0 z-0'
       />
       <div className='relative z-10 min-h-screen text-foreground font-sans antialiased'>
         <Sidebar className='vt-pin-sidebar fixed left-0 top-0 z-50 flex' />

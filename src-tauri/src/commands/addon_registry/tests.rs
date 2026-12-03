@@ -1,12 +1,11 @@
 use super::{
-    add_subtitle_if_unique, addon_allows_catalog, addon_allows_resource,
-    catalog_fetch_page_from_source, catalog_page_next_skip, catalog_search_extras,
-    collect_catalog_outcomes, collect_with_deadline, extra_skip_value,
-    fetch_catalog_pages_for_target_groups, fetch_subtitles_for_addon, merge_catalog_pages,
-    merge_search_catalog_pages, run_catalog_work_pool, searchable_catalogs,
-    select_search_catalog_work, AddonResourceError, AddonResourceErrorKind, CatalogFetchPage,
-    CatalogGraceStart, CatalogGroupSelection, CatalogTarget, CatalogWorkItem, SearchCatalogSource,
-    SearchSourceCursor, SourcedAddonSubtitle, CATALOG_STRAGGLER_GRACE,
+    add_subtitle_if_unique, addon_allows_catalog, catalog_fetch_page_from_source,
+    catalog_page_next_skip, catalog_search_extras, collect_catalog_outcomes, collect_with_deadline,
+    extra_skip_value, fetch_catalog_pages_for_target_groups, fetch_subtitles_for_addon,
+    merge_catalog_pages, merge_search_catalog_pages, resource_request_type, run_catalog_work_pool,
+    searchable_catalogs, select_search_catalog_work, AddonResourceError, AddonResourceErrorKind,
+    CatalogFetchPage, CatalogGraceStart, CatalogGroupSelection, CatalogTarget, CatalogWorkItem,
+    SearchCatalogSource, SearchSourceCursor, SourcedAddonSubtitle, CATALOG_STRAGGLER_GRACE,
 };
 use crate::commands::config_store::{resolve_addon_configs, AddonConfig};
 use crate::providers::addon_manifest::parse_addon_manifest;
@@ -19,13 +18,21 @@ use crate::test_helpers::{
 };
 use futures_util::StreamExt;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-fn catalog_page(items: Vec<crate::providers::MediaItem>, source_item_count: usize) -> CatalogPage {
-    CatalogPage {
+fn catalog_page(
+    items: Vec<crate::providers::MediaItem>,
+    source_item_count: usize,
+) -> Arc<CatalogPage> {
+    Arc::new(CatalogPage {
         items,
         source_item_count,
-    }
+    })
+}
+
+fn empty_page() -> Arc<CatalogPage> {
+    Arc::new(CatalogPage::default())
 }
 
 #[test]
@@ -37,25 +44,22 @@ fn pinned_defaults_route_before_manifest_fetch_and_cinemeta_searches_each_type_o
     let [cinemeta, opensubtitles, custom] = addons.as_slice() else {
         panic!("expected both defaults and the custom addon");
     };
-    assert!(addon_allows_resource(cinemeta, "meta", "series", "tt123"));
-    assert!(!addon_allows_resource(
-        cinemeta,
-        "stream",
-        "series",
-        "tt123:1:1"
-    ));
-    assert!(addon_allows_resource(
-        opensubtitles,
-        "subtitles",
-        "series",
-        "tt123:1:1"
-    ));
-    assert!(!addon_allows_resource(
-        opensubtitles,
-        "subtitles",
-        "series",
-        "kitsu:1:1"
-    ));
+    assert_eq!(
+        resource_request_type(cinemeta, "meta", "series", "tt123"),
+        Some("series")
+    );
+    assert_eq!(
+        resource_request_type(cinemeta, "stream", "series", "tt123:1:1"),
+        None
+    );
+    assert_eq!(
+        resource_request_type(opensubtitles, "subtitles", "series", "tt123:1:1"),
+        Some("series")
+    );
+    assert_eq!(
+        resource_request_type(opensubtitles, "subtitles", "series", "kitsu:1:1"),
+        None
+    );
 
     let (work, sources) = select_search_catalog_work(
         &addons,
@@ -81,7 +85,7 @@ fn pinned_defaults_route_before_manifest_fetch_and_cinemeta_searches_each_type_o
     );
 }
 
-fn item_page(id: &str, source_item_count: usize) -> CatalogPage {
+fn item_page(id: &str, source_item_count: usize) -> Arc<CatalogPage> {
     catalog_page(vec![test_media_item(id, "movie")], source_item_count)
 }
 
@@ -281,7 +285,9 @@ async fn metadata_source_selection_rejects_cross_kind_payloads_and_keeps_anime_a
 async fn anime_metadata_uses_declared_type_and_preserves_series_fallbacks() {
     for (types, expected_type) in [
         (Some(vec!["anime"]), "anime"),
+        (Some(vec!["Anime"]), "Anime"),
         (Some(vec!["series"]), "series"),
+        (Some(vec!["Series"]), "Series"),
         (Some(vec!["anime", "series"]), "anime"),
         (None, "series"),
     ] {
@@ -334,7 +340,6 @@ async fn catalog_pool_bounds_all_groups_and_restores_source_order() {
                     media_type: "series".into(),
                     catalog_id: format!("group-{group}-source-{order}"),
                     extras: Vec::new(),
-                    catalog_genre: None,
                 })
             })
             .rev()
@@ -409,7 +414,7 @@ async fn catalog_pool_bounds_all_groups_and_restores_source_order() {
 async fn catalog_grace_preserves_unanswered_groups_and_drops_stragglers() {
     let page = || item_page("tt1", 1);
     let outcomes = futures_util::stream::iter([
-        (0, 0, Ok(CatalogPage::default())),
+        (0, 0, Ok(empty_page())),
         (2, 0, Err("offline".to_string())),
         (1, 0, Ok(page())),
         (0, 1, Ok(page())),
@@ -709,7 +714,7 @@ async fn browse_supplies_required_zero_offset_for_typed_year_and_custom_catalogs
         ] {
             let server = TestHttpServer::new(vec![(
                 200,
-                r#"{"metas":[{"id":"one","name":"One","type":"movie"}]}"#,
+                r#"{"metas":[{"id":"one","name":"One","type":"movie"},{"id":"two","name":"Two","type":"movie"}]}"#,
                 None,
             )]);
             let mut declared_extras = Vec::new();
@@ -757,7 +762,13 @@ async fn browse_supplies_required_zero_offset_for_typed_year_and_custom_catalogs
             .await
             .remove(0)
             .unwrap();
-            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items.len(), 2);
+            if let Some(genre) = genre {
+                let first = page.items[0].catalog_genre.as_ref().unwrap();
+                let second = page.items[1].catalog_genre.as_ref().unwrap();
+                assert_eq!(first.as_ref(), genre);
+                assert!(std::sync::Arc::ptr_eq(first, second));
+            }
             let mut sent_extras = genre
                 .map(|genre| format!("genre={genre}"))
                 .into_iter()
@@ -920,10 +931,7 @@ fn search_sources_advance_independently_and_drop_exhausted_sources() {
     assert!(work.iter().all(|item| item.addon_url == snapshot[1].url));
     let page = merge_search_catalog_pages(
         sources,
-        vec![vec![
-            (0, Ok(CatalogPage::default())),
-            (1, Ok(item_page("next", 3))),
-        ]],
+        vec![vec![(0, Ok(empty_page())), (1, Ok(item_page("next", 3)))]],
         false,
     )
     .unwrap();
@@ -940,14 +948,12 @@ fn search_sources_advance_independently_and_drop_exhausted_sources() {
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].catalog_id, "larger");
     assert_eq!(extra_skip_value(&work[0].extras), 7);
-    assert!(merge_search_catalog_pages(
-        sources,
-        vec![vec![(0, Ok(CatalogPage::default()))]],
-        false
-    )
-    .unwrap()
-    .cursors
-    .is_empty());
+    assert!(
+        merge_search_catalog_pages(sources, vec![vec![(0, Ok(empty_page()))]], false)
+            .unwrap()
+            .cursors
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1153,14 +1159,14 @@ fn catalog_page_next_skip_continues_on_any_non_empty_page() {
 
 #[test]
 fn catalog_cursor_counts_source_entries_before_cards_are_dropped() {
-    let page = catalog_fetch_page_from_source(item_page("tt1", 3), 50);
+    let page = catalog_fetch_page_from_source(&item_page("tt1", 3), 50);
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.next_skip, Some(53));
 
-    let rejected_page = catalog_fetch_page_from_source(catalog_page(vec![], 3), 50);
+    let rejected_page = catalog_fetch_page_from_source(&catalog_page(vec![], 3), 50);
     assert_eq!(rejected_page.next_skip, Some(53));
     assert_eq!(
-        catalog_fetch_page_from_source(CatalogPage::default(), 50).next_skip,
+        catalog_fetch_page_from_source(&CatalogPage::default(), 50).next_skip,
         None
     );
 }
@@ -1221,7 +1227,7 @@ fn empty_search_pages_preserve_constituent_failures_for_retry() {
     };
     for failure_first in [false, true] {
         let mut pages = vec![
-            Ok(CatalogPage::default()),
+            Ok(empty_page()),
             Err("movie search unavailable".to_string()),
         ];
         if failure_first {
@@ -1239,10 +1245,7 @@ fn empty_search_pages_preserve_constituent_failures_for_retry() {
     }
     let page = merge_search_catalog_pages(
         sources(),
-        vec![vec![
-            (0, Ok(CatalogPage::default())),
-            (1, Ok(CatalogPage::default())),
-        ]],
+        vec![vec![(0, Ok(empty_page())), (1, Ok(empty_page()))]],
         true,
     )
     .expect("all-success empty search");
@@ -1545,7 +1548,7 @@ async fn capability_gaps_are_tagged_and_other_failures_are_not() {
     }
 }
 fn allows_subtitles(addon: &AddonConfig, type_: &str, id: &str) -> bool {
-    addon_allows_resource(addon, "subtitles", type_, id)
+    resource_request_type(addon, "subtitles", type_, id).is_some()
 }
 
 #[test]
@@ -1555,7 +1558,7 @@ fn subtitle_routing_follows_declared_resource_type_and_prefix() {
         ("movie", "tt1234567", true),
         ("series", "tt1234567:1:2", true),
         ("movie", "kitsu:42", false),
-        ("anime", "tt1234567:1:2", false),
+        ("anime", "tt1234567:1:2", true),
     ] {
         assert_eq!(
             allows_subtitles(&addon, type_, id),

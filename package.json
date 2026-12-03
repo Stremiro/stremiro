@@ -1,14 +1,13 @@
 {
   "name": "stremiro",
   "private": true,
-  "version": "0.9.7-beta",
+  "version": "0.9.8-beta",
   "type": "module",
   "packageManager": "bun@1.4.2",
   "engines": {
     "bun": ">=1.4.2"
   },
   "overrides": {
-    "@tauri-apps/api": "^2.12.4",
     "source-map-js": "^1.2.2"
   },
   "scripts": {
@@ -21,7 +20,7 @@
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "lint": "oxlint --type-aware --deny-warnings",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "typecheck": "tsc -b --noEmit tsconfig.json tsconfig.node.json",
     "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets",
     "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check",
     "clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings",
@@ -54,7 +53,7 @@
     "lucide-react": "^1.61.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router": "^8.5.0",
+    "react-router": "^8.5.1",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.0"
   },

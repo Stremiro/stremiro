@@ -497,6 +497,7 @@ fn addon_link_replacement_preserves_identity_position_and_enabled_state() {
         AddonConfig {
             url: "https://original.example".into(),
             enabled: false,
+            capabilities: Some(crate::test_helpers::cinemeta_manifest()),
             ..test_addon("original", "Original")
         },
         AddonConfig {
@@ -525,6 +526,13 @@ fn addon_link_replacement_preserves_identity_position_and_enabled_state() {
             .duplicate_of
             .is_none()
     );
+    assert!(!apply_addon_configs_op(
+        &mut addons,
+        replace("original", "https://original.example/manifest.json"),
+        "",
+    )
+    .unwrap());
+    assert_eq!(addons, before);
 
     assert!(apply_addon_configs_op(
         &mut addons,
@@ -589,12 +597,22 @@ fn addon_url_inspection_matches_the_save_normalizer() {
     );
     assert_eq!(
         private.display_url.as_deref(),
-        Some("https://addon.example/•••?token=•••")
+        Some("https://addon.example/•••?•••")
     );
     let serialized = serde_json::to_string(&private).unwrap();
     assert!(!serialized.contains("AbCdEfGhIjKlMnOpQrStUvWxYz012345"));
     assert!(!serialized.contains("sekrit"));
     assert!(!serialized.contains("normalizedUrl"));
+
+    let private = inspect_addon_url_against(
+        "https://addon.example/stream/setup/demo-secret.json?demo-key=value",
+        &installed,
+        None,
+    );
+    assert_eq!(
+        private.display_url.as_deref(),
+        Some("https://addon.example/•••/•••/•••?•••")
+    );
 
     let configure = inspect_addon_url_against("https://addon.example/Configure/", &installed, None);
     assert!(configure.display_url.is_none());

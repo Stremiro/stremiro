@@ -3,6 +3,12 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { SubtitleColor, SubtitleEdge, SubtitleFont } from '@/lib/api';
 import type { Track } from '@/lib/player-track-utils';
+import { createSerialTaskQueue } from '@/lib/utils';
+
+// mpv belongs to the window, not a mount — setup/teardown must serialize or a late teardown can destroy a fresh instance.
+const playerLifecycle = createSerialTaskQueue();
+
+export const enqueuePlayerLifecycle = playerLifecycle.enqueue;
 
 export interface VideoMarginRatio {
   left?: number;
@@ -12,7 +18,7 @@ export interface VideoMarginRatio {
 }
 
 /** Fields consumed by the player; native events can carry additional metadata. */
-export interface PlayerMpvEvent {
+interface PlayerMpvEvent {
   event: string;
   name?: string;
   data?: unknown;
@@ -31,6 +37,7 @@ export async function listenMpvEvents(
 export function mpvCommand(
   command:
     | { kind: 'togglePause' }
+    | { kind: 'stop' }
     | { kind: 'load'; url: string; headers?: string }
     | { kind: 'seek'; seconds: number },
 ): Promise<void> {
@@ -46,7 +53,8 @@ type MpvInitOptions = {
   preferredSubtitleLanguage?: string;
 };
 
-export function mpvInit(options: MpvInitOptions): Promise<string> {
+/** Reports whether the native instance was reused. */
+export function mpvInit(options: MpvInitOptions): Promise<boolean> {
   return invoke('player_mpv_init', options);
 }
 

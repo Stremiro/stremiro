@@ -191,6 +191,38 @@ fn restore_window(window: &Window, saved: &WindowPlacement) -> tauri::Result<()>
     window.set_focus()
 }
 
+fn capture_window_placement(window: &Window) -> tauri::Result<WindowPlacement> {
+    Ok(WindowPlacement {
+        position: window.outer_position()?,
+        size: window.inner_size()?,
+        maximized: window.is_maximized()?,
+        always_on_top: window.is_always_on_top()?,
+        resizable: window.is_resizable()?,
+        maximizable: window.is_maximizable()?,
+    })
+}
+
+fn set_player_fullscreen_inner(
+    window: &Window,
+    enabled: bool,
+    restore_maximized: bool,
+) -> tauri::Result<()> {
+    if enabled {
+        if restore_maximized && window.is_maximized()? {
+            window.unmaximize()?;
+        }
+        window.set_fullscreen(true)?;
+    } else {
+        if window.is_fullscreen()? {
+            window.set_fullscreen(false)?;
+        }
+        if restore_maximized {
+            window.maximize()?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn set_player_pip(
     window: Window,
@@ -208,16 +240,7 @@ pub(crate) async fn set_player_pip(
         let monitor = window_monitor(&window)
             .map_err(|error| error.to_string())?
             .ok_or("No monitor is available for picture in picture.")?;
-        let mut saved = WindowPlacement {
-            position: window.outer_position().map_err(|error| error.to_string())?,
-            size: window.inner_size().map_err(|error| error.to_string())?,
-            maximized: window.is_maximized().map_err(|error| error.to_string())?,
-            always_on_top: window
-                .is_always_on_top()
-                .map_err(|error| error.to_string())?,
-            resizable: window.is_resizable().map_err(|error| error.to_string())?,
-            maximizable: window.is_maximizable().map_err(|error| error.to_string())?,
-        };
+        let mut saved = capture_window_placement(&window).map_err(|error| error.to_string())?;
         let mut enter = || -> tauri::Result<()> {
             if saved.maximized {
                 window.unmaximize()?;
@@ -251,24 +274,8 @@ pub(crate) async fn set_player_fullscreen(
     enabled: bool,
     restore_maximized: bool,
 ) -> Result<(), String> {
-    if enabled {
-        if restore_maximized && window.is_maximized().map_err(|error| error.to_string())? {
-            window.unmaximize().map_err(|error| error.to_string())?;
-        }
-        window
-            .set_fullscreen(true)
-            .map_err(|error| error.to_string())?;
-    } else {
-        if window.is_fullscreen().map_err(|error| error.to_string())? {
-            window
-                .set_fullscreen(false)
-                .map_err(|error| error.to_string())?;
-        }
-        if restore_maximized {
-            window.maximize().map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(())
+    set_player_fullscreen_inner(&window, enabled, restore_maximized)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -283,9 +290,11 @@ pub(crate) async fn snap_player_pip(
     let monitor = window_monitor(&window)
         .map_err(|error| error.to_string())?
         .ok_or("No monitor is available for picture in picture.")?;
-    let size = window.inner_size().map_err(|error| error.to_string())?;
-    place_pip(&window, monitor.work_area(), monitor.scale_factor(), size)
-        .map_err(|error| error.to_string())
+    (|| -> tauri::Result<()> {
+        let size = window.inner_size()?;
+        place_pip(&window, monitor.work_area(), monitor.scale_factor(), size)
+    })()
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

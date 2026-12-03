@@ -402,13 +402,14 @@ impl AddonTransport {
         source: (&str, &str),
         not_before: Option<Instant>,
         prepare: fn(Vec<AddonStream>, &str, &str) -> Vec<AddonStream>,
-    ) -> Result<Vec<AddonStream>, String> {
+    ) -> Result<Arc<[AddonStream]>, String> {
         // Validate before the contract: an unbuildable URL never had a fetch to cache.
         let base_url = addon_url.trim();
         if base_url.is_empty() {
-            return Ok(vec![]);
+            return Ok(Arc::from([]));
         }
         let url = build_resource_url(base_url, "stream", type_, id, &[])?;
+        let origin = Self::build_request_origin(base_url)?;
 
         let addon_key = config_cache_segment(addon_url);
         let cache_key = stream_cache_key(type_, id, &addon_key, source);
@@ -420,8 +421,6 @@ impl AddonTransport {
                 not_before,
                 |streams| streams.is_empty(),
                 || async {
-                    let origin =
-                        Self::build_request_origin(base_url).map_err(FetchFailure::Fatal)?;
                     let (source_name, source_id) = (source.0.to_string(), source.1.to_string());
                     self.fetch_streams_once(&url, &origin, move |streams| {
                         prepare(streams, &source_name, &source_id)
@@ -431,7 +430,6 @@ impl AddonTransport {
                 },
             )
             .await
-            .map(|streams| streams.to_vec())
     }
 
     /// One attempt: request → status gate → bounded body → decode → hydrate → prepare.
@@ -619,7 +617,8 @@ async fn fresh_stream_fetch_bypasses_seeded_values_but_keeps_negative_cache() {
             "cached failure",
             provider.cache_generation(),
         );
-        assert!(fetch(None).await.is_ok());
+        let cached = fetch(None).await.unwrap();
+        assert!(Arc::ptr_eq(&cached, &fetch(None).await.unwrap()));
         assert_eq!(fetch(Some(not_before)).await.unwrap_err(), "cached failure");
 
         let not_before = Instant::now();

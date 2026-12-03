@@ -104,7 +104,7 @@ function Assert-NativeRuntimePair {
     throw "Expected exactly one libmpv-2.dll plus one libmpv-wrapper.dll in $stagedDir, found $($stagedDlls.Count). Remove stale duplicates before packaging."
   }
 
-  # Hash each file once: these are ~95 MB natives, so a single pass each.
+  # Hash each file once to keep the large native runtime preflight cheap.
   $hashes = @{}
   foreach ($candidate in @($stagedMpv, $stagedWrapper, $devMpv, $devWrapper)) {
     if (-not (Test-Path -LiteralPath $candidate)) {
@@ -128,7 +128,40 @@ function Assert-NativeRuntimePair {
     }
   }
 
-  Write-Host "Native runtime pair verified: libmpv-2.dll $($hashes[$stagedMpv]), libmpv-wrapper.dll $($hashes[$stagedWrapper])"
+  $provenancePath = Join-Path $stagedDir 'PROVENANCE.txt'
+  if (-not (Test-Path -LiteralPath $provenancePath -PathType Leaf)) {
+    throw "Missing native provenance manifest: $provenancePath"
+  }
+  $expectedHashes = @{}
+  $seenSections = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+  $currentBinary = $null
+  foreach ($line in (Get-Content -LiteralPath $provenancePath)) {
+    if ($line -match '^(libmpv-2\.dll|libmpv-wrapper\.dll)\s*$') {
+      $currentBinary = $Matches[1]
+      if (-not $seenSections.Add($currentBinary)) {
+        throw "Duplicate provenance section for $currentBinary in $provenancePath"
+      }
+    } elseif ($line -match '^\S') {
+      $currentBinary = $null
+    } elseif ($null -ne $currentBinary -and $line -match '^\s*SHA-256\s*:\s*([0-9A-Fa-f]{64})\s*$') {
+      if ($expectedHashes.ContainsKey($currentBinary)) {
+        throw "Duplicate SHA-256 record for $currentBinary in $provenancePath"
+      }
+      $expectedHashes[$currentBinary] = $Matches[1].ToUpperInvariant()
+    }
+  }
+  foreach ($entry in @(@('libmpv-2.dll', $stagedMpv), @('libmpv-wrapper.dll', $stagedWrapper))) {
+    $name = $entry[0]
+    $path = $entry[1]
+    if (-not $expectedHashes.ContainsKey($name)) {
+      throw "Missing SHA-256 record for $name in $provenancePath"
+    }
+    if ($hashes[$path].ToUpperInvariant() -ne $expectedHashes[$name]) {
+      throw "Provenance hash mismatch for $($name): staged $($hashes[$path]) does not match PROVENANCE.txt $($expectedHashes[$name])."
+    }
+  }
+
+  Write-Host "Native runtime pair matches PROVENANCE.txt: libmpv-2.dll $($hashes[$stagedMpv]), libmpv-wrapper.dll $($hashes[$stagedWrapper])"
 }
 
 Push-Location $root
@@ -146,6 +179,12 @@ try {
   Assert-NativeRuntimePair
 
   if ($Unsigned) {
+    $buildTarget = $env:CARGO_TARGET_DIR
+    if ([string]::IsNullOrWhiteSpace($buildTarget)) {
+      $buildTarget = Join-Path $root 'src-tauri\target'
+    }
+    # A same-version smoke build must not replace a signed installer and leave its old .sig.
+    $env:CARGO_TARGET_DIR = Join-Path $buildTarget 'unsigned'
     # PowerShell 5.1 strips literal quotes from native-command arguments —
     # \" survives CommandLineToArgvW and reaches cargo as real JSON quotes.
     & bun tauri build --ci --bundles nsis --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}' -- --locked

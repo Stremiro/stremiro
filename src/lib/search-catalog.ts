@@ -35,7 +35,9 @@ export function searchCatalogQueryOptions(facets: SearchFacets, localYear: numbe
   // The UI key and request share the same bounded text; Rust validates it.
   const query = canonicalizeSearchText(facets.query);
   const normalizedQuery = query && foldAsciiCase(query);
-  const normalizedGenre = canonicalizeSearchText(facets.genre);
+  const genres = facets.genres
+    .map((genre) => ({ genre, key: foldAsciiCase(genre) }))
+    .toSorted((a, b) => (a.key < b.key ? -1 : Number(a.key > b.key)));
   // Feeds pick a browse catalog; text search always hits the search catalog,
   // so a feed must neither filter it nor split its cache key.
   const browseFeed = normalizedQuery ? undefined : facets.feed;
@@ -52,7 +54,7 @@ export function searchCatalogQueryOptions(facets: SearchFacets, localYear: numbe
       normalizedQuery ?? null,
       facets.type,
       browseFeed ?? null,
-      normalizedGenre ? foldAsciiCase(normalizedGenre) : null,
+      genres.map(({ key }) => key),
       // `new` pins a year; key it so a rollover can't serve a stale catalog.
       newFeedYear ?? null,
     ],
@@ -62,7 +64,7 @@ export function searchCatalogQueryOptions(facets: SearchFacets, localYear: numbe
           query: normalizedQuery,
           mediaType: facets.type === 'all' ? undefined : facets.type,
           feed: browseFeed === 'featured' ? 'featured' : undefined,
-          genres: normalizedGenre ? [normalizedGenre] : undefined,
+          genres: genres.length ? genres.map(({ genre }) => genre) : undefined,
           yearFrom: newFeedYear,
           yearTo: newFeedYear,
           continuation: pageParam,

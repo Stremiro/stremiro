@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import { CHROME_ICON_STROKE } from '@/components/player-chrome-styles';
-import { PlayerVolumeIcon } from '@/components/player-volume-icon';
+import { PlayerVolumeIcon } from '@/components/player-control-buttons';
 import type { SubscribableStore } from '@/lib/subscribable-store';
 import { clamp, cn, formatTime } from '@/lib/utils';
 

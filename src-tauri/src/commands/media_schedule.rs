@@ -102,7 +102,7 @@ pub(super) async fn fetch_media_schedules(
     items: Vec<MediaScheduleRequest>,
     delivery: ScheduleDelivery<'_>,
 ) -> Result<Vec<MediaSchedule>, String> {
-    let mut fetch_index_by_key: HashMap<String, usize> = HashMap::new();
+    let mut fetch_index_by_key: HashMap<String, usize> = HashMap::with_capacity(items.len());
     let mut requests: Vec<(Vec<String>, String, String)> = Vec::with_capacity(items.len());
     for item in items {
         let Some(id) = normalize_media_id(&item.id) else {
@@ -112,7 +112,12 @@ pub(super) async fn fetch_media_schedules(
             continue;
         };
         let key = format!("{media_type}:{id}");
-        let request_type = item.media_type.trim().to_string();
+        let trimmed_type = item.media_type.trim();
+        let request_type = if trimmed_type.len() == item.media_type.len() {
+            item.media_type
+        } else {
+            trimmed_type.to_string()
+        };
         // Calendar and Up Next look up the result using the original request type.
         let index = *fetch_index_by_key.entry(key).or_insert(requests.len());
         if let Some((request_types, _, _)) = requests.get_mut(index) {
@@ -166,7 +171,7 @@ fn project_schedules(
     outcomes: Vec<ScheduleOutcome>,
     errors: &mut Vec<String>,
 ) -> Vec<MediaSchedule> {
-    let mut schedules = Vec::new();
+    let mut schedules = Vec::with_capacity(outcomes.len());
     for (_, mut request_types, outcome) in outcomes {
         match outcome {
             Ok(mut schedule) => {

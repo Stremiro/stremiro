@@ -206,10 +206,14 @@ export function withStreamingCacheClear<T>(request: Promise<T>): Promise<T> {
   return request.finally(clearProviderDataCaches);
 }
 
-export function clearProviderDataCaches() {
+export function clearBestStreamCache() {
   // Dropping in-flight ownership stops late responses from repopulating.
   bestStreamValues.clear();
   bestStreamInFlight.clear();
+}
+
+export function clearProviderDataCaches() {
+  clearBestStreamCache();
   clearPendingPlayerLaunch();
 }
 
@@ -232,6 +236,25 @@ export function buildStreamCacheKey(
     season ?? null,
     episode ?? null,
     absoluteEpisode ?? null,
+  ]);
+}
+
+export interface StreamRankingOptions {
+  rankingMediaId?: string;
+  rankingMediaType?: string;
+  rankingSeason?: number;
+  rankingEpisode?: number;
+  rankingTitle?: string;
+}
+
+export function buildStreamRankingCacheKey(options?: StreamRankingOptions): string {
+  return JSON.stringify([
+    options?.rankingMediaType ?? null,
+    options?.rankingMediaId ?? null,
+    options?.rankingSeason ?? null,
+    options?.rankingEpisode ?? null,
+    // ASCII fold only: Rust title tokens keep non-ASCII case distinct.
+    options?.rankingTitle ? foldAsciiCase(options.rankingTitle.trim()) : null,
   ]);
 }
 

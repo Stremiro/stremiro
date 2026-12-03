@@ -198,9 +198,7 @@ function LanguageSelector({
               SETTINGS_OUTLINE_BUTTON_CLASS,
             )}
           >
-            <span title={valueLabel} className='truncate'>
-              {valueLabel}
-            </span>
+            <span className='truncate'>{valueLabel}</span>
             <span className='ml-auto flex shrink-0 items-center gap-2'>
               {status === 'ready' && selected?.code && selected.code !== 'off' ? (
                 <span className='font-mono text-[11px] uppercase text-zinc-500'>
@@ -594,7 +592,6 @@ export function PlaybackSettings() {
                       resetClassName={cn(STEP_BUTTON_CLASS, 'ml-0.5')}
                       outputClassName='w-14 shrink-0 text-center text-[14px] font-medium tabular-nums text-zinc-100'
                       resetContent={<RotateCcw aria-hidden='true' className='size-3.5' />}
-                      resetTitle='Reset audio sync'
                     />
                   </span>
                 </SettingsRow>

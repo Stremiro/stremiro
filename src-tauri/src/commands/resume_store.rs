@@ -94,7 +94,7 @@ impl DismissalSource {
 
 impl ResumeStore {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
-        Self::reject_unsupported_schema_file(path)?;
+        Self::open_read_only(path)?;
 
         let connection = Connection::open(path)
             .map_err(|error| format!("Failed to open playback resume database: {}", error))?;
@@ -127,6 +127,10 @@ impl ResumeStore {
         clear_legacy_stream_urls(&connection)?;
 
         Ok(Self { connection })
+    }
+
+    pub(crate) fn shrink_memory(&self) {
+        let _ = self.connection.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// Opens the store, repairing index damage or quarantining header/page corruption.
@@ -237,18 +241,6 @@ impl ResumeStore {
         let mut shm = path.as_os_str().to_owned();
         shm.push("-shm");
         let _ = std::fs::remove_file(&shm);
-        Ok(())
-    }
-
-    /// Read-only probe of an existing file's schema version, run before any write —
-    /// `open`'s PRAGMA setup mutates the file header, so an unknown-future database
-    /// must be rejected without mutation. Missing path = fresh database; skip the probe.
-    fn reject_unsupported_schema_file(path: &Path) -> Result<(), String> {
-        if path.exists() {
-            let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(|error| format!("Failed to open playback resume database: {}", error))?;
-            Self::schema_version(&probe)?;
-        }
         Ok(())
     }
 
@@ -395,20 +387,22 @@ impl ResumeStore {
     ) -> Result<Vec<(String, WatchProgress)>, String> {
         let terminal_status_ids = serde_json::to_string(terminal_status_ids)
             .map_err(|error| format!("Failed to encode terminal watch statuses: {error}"))?;
+        // Evaluate each dismissal once, even when a title has many episode rows.
         query_progress_rows(
             &self.connection,
             &format!(
                 "WHERE NOT EXISTS (
-                    SELECT 1 FROM continue_watching_dismissals AS d
-                    WHERE d.media_type = watch_progress.media_type
-                      AND d.media_id = watch_progress.media_id
-                      AND ({EFFECTIVE_DISMISSAL})
-                    UNION ALL
-                    SELECT 1 FROM watch_status_dismissals AS d
-                    WHERE d.media_type = watch_progress.media_type
-                      AND d.media_id = watch_progress.media_id
-                      AND d.media_id IN (SELECT value FROM json_each(?1))
-                      AND ({EFFECTIVE_DISMISSAL})
+                    WITH hidden AS MATERIALIZED (
+                        SELECT d.media_type, d.media_id FROM continue_watching_dismissals AS d
+                        WHERE ({EFFECTIVE_DISMISSAL})
+                        UNION ALL
+                        SELECT d.media_type, d.media_id FROM watch_status_dismissals AS d
+                        WHERE d.media_id IN (SELECT value FROM json_each(?1))
+                          AND ({EFFECTIVE_DISMISSAL})
+                    )
+                    SELECT 1 FROM hidden
+                    WHERE hidden.media_type = watch_progress.media_type
+                      AND hidden.media_id = watch_progress.media_id
                  )
                  ORDER BY last_watched DESC, history_key DESC"
             ),
@@ -530,29 +524,32 @@ impl ResumeStore {
         &mut self,
         media_ids: &[&str],
     ) -> Result<Vec<ResumeTitleIdentity>, String> {
+        if media_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = serde_json::to_string(media_ids)
+            .map_err(|error| format!("Failed to encode playback resume media ids: {error}"))?;
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT media_id, media_type FROM watch_progress
-                 WHERE media_id = ?1
-                   AND typeof(media_type) = 'text'
-                   AND typeof(last_watched) = 'integer'
-                 ORDER BY last_watched DESC, history_key DESC LIMIT 1",
+                "SELECT wanted.value, (
+                     SELECT media_type FROM watch_progress
+                     WHERE media_id = wanted.value
+                       AND typeof(media_type) = 'text'
+                       AND typeof(last_watched) = 'integer'
+                     ORDER BY last_watched DESC, history_key DESC LIMIT 1
+                 ) FROM json_each(?1) AS wanted ORDER BY wanted.key",
             )
             .map_err(|error| format!("Failed to prepare playback resume title read: {error}"))?;
+        let read_error = |error| format!("Failed to read playback resume title: {error}");
+        let mut rows = statement.query([ids]).map_err(read_error)?;
         let mut titles = Vec::with_capacity(media_ids.len());
-        for media_id in media_ids {
-            let title = statement
-                .query_row(params![media_id], |row| {
-                    Ok(ResumeTitleIdentity {
-                        id: row.get(0)?,
-                        type_: row.get(1)?,
-                    })
-                })
-                .optional()
-                .map_err(|error| format!("Failed to read playback resume title: {error}"))?;
-            if let Some(title) = title {
-                titles.push(title);
+        while let Some(row) = rows.next().map_err(read_error)? {
+            if let Some(type_) = row.get(1).map_err(read_error)? {
+                titles.push(ResumeTitleIdentity {
+                    id: row.get(0).map_err(read_error)?,
+                    type_,
+                });
             }
         }
         Ok(titles)
@@ -735,17 +732,37 @@ impl ResumeStore {
         )
     }
 
-    /// Returns the rows the recency guard admitted with an unset pruning flag.
+    pub(crate) fn load_entries_for_scope(
+        &mut self,
+        media_type: &str,
+        media_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Result<Vec<(String, WatchProgress)>, String> {
+        match (season, episode) {
+            (Some(season), Some(episode)) => {
+                self.load_entries_for_episode(media_type, media_id, season, episode)
+            }
+            _ => self.load_entries_for_title(media_type, media_id),
+        }
+    }
+
+    /// Returns the rows the recency guard admitted.
     /// Imports and restores reject growth rather than evicting durable history.
     pub(crate) fn merge_entries(
         &mut self,
         entries: Vec<(String, WatchProgress)>,
         is_backup_import: bool,
         dismissals: Vec<ContinueWatchingDismissal>,
-    ) -> Result<(Vec<(String, WatchProgress)>, bool), HistoryMergeError> {
+    ) -> Result<Vec<(String, WatchProgress)>, HistoryMergeError> {
         if entries.is_empty() {
-            return Ok((Vec::new(), false));
+            return Ok(Vec::new());
         }
+        let action = if is_backup_import {
+            "This backup"
+        } else {
+            "Restoring this history"
+        };
 
         let transaction = self.connection.transaction().map_err(|error| {
             format!(
@@ -767,11 +784,6 @@ impl ResumeStore {
                 )
                 .map_err(|error| format!("Failed to read playback resume keys: {error}"))?;
             if new_keys > 0 && existing.saturating_add(new_keys) > MAX_RESUME_TOTAL_ENTRIES {
-                let action = if is_backup_import {
-                    "This backup"
-                } else {
-                    "Restoring this history"
-                };
                 return Err(HistoryMergeError::CapacityExceeded(format!(
                     "{action} would exceed the {MAX_RESUME_TOTAL_ENTRIES}-entry watch history limit."
                 )));
@@ -837,11 +849,6 @@ impl ResumeStore {
         // An overflow rolls back the whole merge, including the tentative prune.
         for (media_type, media_id) in &pruned_titles {
             if prune_title_history_tx(&transaction, media_type, media_id)? {
-                let action = if is_backup_import {
-                    "This backup"
-                } else {
-                    "Restoring this history"
-                };
                 return Err(HistoryMergeError::CapacityExceeded(format!(
                     "{action} would exceed the {MAX_RESUME_ROWS_PER_TITLE}-entry in-progress history limit for a title."
                 )));
@@ -878,7 +885,7 @@ impl ResumeStore {
             .commit()
             .map_err(|error| format!("Failed to commit playback resume merge: {}", error))?;
 
-        Ok((imported, false))
+        Ok(imported)
     }
 
     pub(crate) fn get_entry(&mut self, key: &str) -> Result<Option<WatchProgress>, String> {

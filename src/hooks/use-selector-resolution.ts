@@ -9,7 +9,7 @@ import {
   launchResolvedStream,
 } from '@/lib/player-navigation';
 import { resolvePlayerStream } from '@/lib/resolve-player-stream';
-import type { StreamSelectorTarget } from '@/lib/stream-selector-target';
+import type { StreamSelectorTarget } from '@/lib/stream-selector-utils';
 import { RESOLUTION_LABELS } from '@/lib/stream-selector-utils';
 import { formatSeasonEpisode } from '@/lib/utils';
 

@@ -30,13 +30,11 @@ export function PageSectionHeader({
   action,
   description,
   icon: Icon,
-  iconClassName,
   title,
 }: {
   action?: ReactNode;
   description?: string;
   icon?: LucideIcon;
-  iconClassName?: string;
   title: string;
 }) {
   return (
@@ -45,10 +43,7 @@ export function PageSectionHeader({
         {Icon ? (
           <span
             aria-hidden='true'
-            className={cn(
-              'flex shrink-0 items-center justify-center',
-              iconClassName ? cn('size-9', iconClassName) : 'mt-[3px] size-5',
-            )}
+            className='mt-[3px] flex size-5 shrink-0 items-center justify-center'
           >
             <Icon className='size-[18px] text-(--accent-nav)' strokeWidth={1.85} />
           </span>

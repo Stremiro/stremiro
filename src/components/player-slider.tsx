@@ -1,6 +1,6 @@
 import * as SliderPrimitive from '@radix-ui/react-slider';
-import React, { useEffect, useRef, useState } from 'react';
-import { chapterCutMask } from '@/lib/player-chapter-cuts';
+import React, { useEffect, useEffectEvent, useRef, useState } from 'react';
+import { chapterCutMask } from '@/lib/player-dom';
 import { clamp, cn } from '@/lib/utils';
 
 // Loud-end warmth eases in from mid-track instead of a hard band at 80%.
@@ -95,6 +95,10 @@ export function PlayerSlider({
     setAimPct(null);
     if (variant !== 'pill') onAimChange?.(null);
   };
+  const clearAimOnHide = useEffectEvent(clearAim);
+  useEffect(() => {
+    if (!active) clearAimOnHide();
+  }, [active]);
   useEffect(
     () => () => {
       if (aimRafRef.current !== null) window.cancelAnimationFrame(aimRafRef.current);

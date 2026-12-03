@@ -17,34 +17,21 @@
     // Arbitrary errors and preview arguments intentionally retain fallback string coercion.
     "typescript/no-base-to-string": "off",
     "react/exhaustive-deps": "error",
-    // React Compiler lint variants — the compiler runs in the Vite build and
-    // bails out on these deliberate patterns; the lint rules would only warn.
+    // The compiler may skip deliberate manual memoization and virtualizer patterns.
     "react/incompatible-library": "off",
     "react/preserve-manual-memoization": "off",
-    // Dep lists deliberately carry reset keys (activeStreamUrl, resetKey,
-    // nonces) and the effects they re-run intentionally set state on media
-    // change (e.g. resetStreamScopedState) — 22 deliberate sites.
+    // Media changes explicitly reset effect-owned state.
     "react/set-state-in-effect": "off",
     // Automatic JSX runtime (react-jsx) — importing React in scope is not required.
     "react/react-in-jsx-scope": "off",
-    // React Compiler variants of the hooks dep rules — dep lists deliberately
-    // carry reset keys (activeStreamUrl, resetKey, nonces) that re-run effects
-    // on media change.
+    // Dependency lists include media reset keys.
     "react/exhaustive-effect-dependencies": "off",
     "react/memo-dependencies": "off",
-    // `type_` is the generated binding name for Rust's `r#type` DTO field.
     "no-underscore-dangle": ["warn", { "allow": ["type_"] }],
-    // The global stylesheet is a deliberate side-effect import in main.tsx.
     "import/no-unassigned-import": ["warn", { "allow": ["**/*.css"] }],
-    // Zero violations today — guards against split import blocks drifting back in.
     "import/no-duplicates": "warn",
-    // Zero violations today — ts-ignore/ts-expect-error must not sneak in.
     "typescript/ban-ts-comment": "warn",
-    // Deliberate ARIA roles on custom controls: role=group is the correct APG
-    // pattern for segmented button groups, role=list/listitem wraps
-    // virtualized rows, and portaled slider/dialog/progressbar surfaces can't
-    // use the native elements. Genuine swaps (status→output, complementary→
-    // aside) were applied where the content model allows them.
+    // Custom controls and portaled widgets need explicit ARIA roles.
     "jsx-a11y/prefer-tag-over-role": "off"
   },
   "ignorePatterns": ["dist/**", "src-tauri/**", "node_modules/**"]

@@ -63,13 +63,47 @@ export interface Track {
   displayLabel: string;
   lang?: string;
   title?: string;
+  codec?: string;
+  channelCount?: number;
   selected?: boolean;
   defaultTrack?: boolean;
   forced?: boolean;
   hearingImpaired?: boolean;
+  commentary?: boolean;
+  original?: boolean;
   /** True for `sub-add`-loaded tracks; `externalFilename` carries the URL. */
   external?: boolean;
   externalFilename?: string;
+}
+
+export function formatAudioChannels(channelCount?: number): string | null {
+  if (!channelCount || channelCount <= 0) return null;
+  if (channelCount === 1) return 'Mono';
+  if (channelCount === 2) return '2.0';
+  if (channelCount === 6) return '5.1';
+  if (channelCount === 8) return '7.1';
+  return `${channelCount}ch`;
+}
+
+/** Primary title for structured track rows without duplicating flag badges rendered as chips. */
+export function getTrackPrimaryLabel(track: Track): string {
+  const lang = track.lang?.trim().toUpperCase();
+  const title = track.title?.trim();
+  let base: string;
+  if (title && lang && !title.toLowerCase().includes(lang.toLowerCase())) {
+    base = `${lang} · ${title}`;
+  } else if (title) {
+    base = title;
+  } else if (lang) {
+    base = lang;
+  } else {
+    base = `Track ${track.id}`;
+  }
+  const disambiguationSuffix = ` #${track.id}`;
+  if (track.displayLabel.endsWith(disambiguationSuffix) && !base.endsWith(disambiguationSuffix)) {
+    return `${base}${disambiguationSuffix}`;
+  }
+  return base;
 }
 
 export function toTrackLanguageCandidate(track: Track): TrackLanguageCandidate {

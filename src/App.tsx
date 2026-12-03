@@ -443,11 +443,25 @@ function App() {
     const handleDragStart = (event: DragEvent) => {
       if (!isEditable(event.target)) event.preventDefault();
     };
+    const syncWindowActivity = () => {
+      document.documentElement.toggleAttribute(
+        'data-window-inactive',
+        document.hidden || !document.hasFocus(),
+      );
+    };
+    syncWindowActivity();
     document.addEventListener('contextmenu', handleContextMenu);
     document.addEventListener('dragstart', handleDragStart);
+    document.addEventListener('visibilitychange', syncWindowActivity);
+    window.addEventListener('blur', syncWindowActivity);
+    window.addEventListener('focus', syncWindowActivity);
     return () => {
       document.removeEventListener('contextmenu', handleContextMenu);
       document.removeEventListener('dragstart', handleDragStart);
+      document.removeEventListener('visibilitychange', syncWindowActivity);
+      window.removeEventListener('blur', syncWindowActivity);
+      window.removeEventListener('focus', syncWindowActivity);
+      document.documentElement.removeAttribute('data-window-inactive');
     };
   }, []);
 

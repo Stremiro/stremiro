@@ -1,4 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
+import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 
@@ -74,7 +75,7 @@ export function getInitialAppUpdateState(): AppUpdateState {
   };
 }
 
-function readAppUpdateState(queryClient: QueryClient): AppUpdateState {
+export function readAppUpdateState(queryClient: QueryClient): AppUpdateState {
   return (
     queryClient.getQueryData<AppUpdateState>(APP_UPDATE_STATE_QUERY_KEY) ??
     getInitialAppUpdateState()
@@ -149,12 +150,8 @@ export async function saveLastNotifiedAppUpdateVersion(
   await invoke('save_last_notified_app_update_version', { version });
 }
 
-export async function getCurrentAppVersion(): Promise<string | null> {
-  try {
-    return await invoke<string>('get_current_app_version');
-  } catch {
-    return null;
-  }
+export function getCurrentAppVersion(): Promise<string | null> {
+  return getVersion().catch(() => null);
 }
 
 export async function getAppReleaseNotes(version: string): Promise<AppUpdateHandle | null> {

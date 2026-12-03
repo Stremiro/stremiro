@@ -8,8 +8,7 @@ import { StartupAsciiReveal } from '@/components/startup-ascii-reveal';
 import { api, type BootstrapSnapshot } from '@/lib/api';
 import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { registerMemoryTrimListener } from '@/lib/memory-trim';
-import { enqueuePlayerLifecycle } from '@/lib/player-lifecycle';
-import { mpvDestroy } from '@/lib/player-mpv';
+import { enqueuePlayerLifecycle, mpvDestroy } from '@/lib/player-mpv';
 import { queryClient } from '@/lib/query-client';
 import {
   APP_UI_PREFERENCES_QUERY_KEY,

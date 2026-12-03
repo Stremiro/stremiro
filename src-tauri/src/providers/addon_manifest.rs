@@ -181,7 +181,8 @@ struct RawExtra {
 }
 
 fn normalize_opaque(value: String, max_chars: usize) -> Option<String> {
-    if value.trim().chars().nth(max_chars).is_some() {
+    let trimmed = value.trim();
+    if trimmed.len() > max_chars && trimmed.chars().nth(max_chars).is_some() {
         return None;
     }
     bound_optional(Some(value), max_chars)
@@ -366,6 +367,8 @@ fn parse_addon_manifest_checked(
     if require_configured && behavior_hint("configurationRequired") {
         return Err(ADDON_CONFIGURATION_REQUIRED_MESSAGE.to_string());
     }
+    let name = trim_to_max(raw.name.as_deref().unwrap_or(""), MAX_NAME_CHARS)
+        .ok_or_else(|| "Invalid addon manifest format.".to_string())?;
     let configurable = behavior_hint("configurable");
 
     let types = normalize_opaque_list(raw.types, MAX_TYPE_CHARS, MAX_TYPES);
@@ -385,9 +388,6 @@ fn parse_addon_manifest_checked(
             break;
         }
     }
-
-    let name = trim_to_max(raw.name.as_deref().unwrap_or(""), MAX_NAME_CHARS)
-        .ok_or_else(|| "Invalid addon manifest format.".to_string())?;
 
     Ok(AddonManifest {
         name,
@@ -442,7 +442,8 @@ pub(crate) fn snapshot_resource_kinds(snapshot: &AddonManifest) -> Vec<AddonReso
     .collect()
 }
 
-pub(crate) fn snapshot_supports_request(
+#[cfg(test)]
+fn snapshot_supports_request(
     snapshot: &AddonManifest,
     resource: &str,
     media_type: &str,
@@ -459,7 +460,9 @@ pub(crate) fn snapshot_request_type<'a>(
 ) -> Option<&'a str> {
     let resource_name = resource.trim();
     let media_type = media_type.trim();
-    if media_type.is_empty() || media_type.chars().nth(MAX_TYPE_CHARS).is_some() {
+    if media_type.is_empty()
+        || (media_type.len() > MAX_TYPE_CHARS && media_type.chars().nth(MAX_TYPE_CHARS).is_some())
+    {
         return None;
     }
     let media_id = media_id.trim();

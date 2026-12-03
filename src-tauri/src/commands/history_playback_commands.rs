@@ -293,16 +293,14 @@ fn get_latest_history_playback_item(
     item: WatchProgress,
 ) -> Result<WatchProgress, String> {
     let context = get_episode_context(&item);
-    let items = resume_rows(match (context.absolute_season, context.absolute_episode) {
-        (Some(season), Some(episode)) => playback_state.load_resume_entries_for_episode(
-            app,
+    let items = resume_rows(playback_state.with_resume_store(app, |store| {
+        store.load_entries_for_scope(
             &item.type_,
             &item.id,
-            season,
-            episode,
-        )?,
-        _ => playback_state.load_resume_entries_for_title(app, &item.type_, &item.id)?,
-    });
+            context.absolute_season,
+            context.absolute_episode,
+        )
+    })?);
     // Health only ranks series donors; movies and singleton titles have none.
     let source_health = (items.len() > 1 && is_series_like_watch_progress(&item)).then(|| {
         playback_state.source_health_priorities_for_ids(

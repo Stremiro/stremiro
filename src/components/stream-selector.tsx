@@ -11,6 +11,7 @@ import {
   Link2,
   Package,
   Play,
+  TriangleAlert,
   Waypoints,
   type LucideIcon,
 } from 'lucide-react';
@@ -28,12 +29,10 @@ import { toast } from 'sonner';
 import {
   StreamAddonHealthStrip,
   StreamFilterToolbar,
-  StreamListEmptyState,
-  StreamListErrorState,
   StreamListFilteredEmptyState,
   StreamListLoadingState,
-  StreamListNoAddonsState,
-  StreamListOfflineState,
+  StreamListMessage,
+  StreamRetryButton,
   type PackListRow,
   StreamP2pNotice,
   StreamPackEpisodeList,
@@ -43,6 +42,7 @@ import {
   rovingListTarget,
 } from '@/components/stream-selector-panel';
 import { InlineMenu } from '@/components/inline-menu';
+import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { IndeterminateBar } from '@/components/ui/skeleton';
 import { focusedRowRange } from '@/components/window-virtualized-stack';
@@ -63,13 +63,12 @@ import { buildEpisodeStreamTarget, episodeMatchesCoordinates } from '@/lib/episo
 import { episodeProgressKey } from '@/lib/history-playback';
 import { copyText } from '@/lib/notify';
 import { navigateApp } from '@/lib/navigation';
-import type { StreamSelectorTarget } from '@/lib/stream-selector-target';
 import {
   buildStreamReasonChips,
   buildStreamTechBadges,
-  DEFAULT_FILTERS,
   MATCH_BADGES,
   type StreamReasonChip,
+  type StreamSelectorTarget,
 } from '@/lib/stream-selector-utils';
 import { cn, createObjectIdentity, mediaTypeLabel, nonBlank } from '@/lib/utils';
 
@@ -198,10 +197,9 @@ const StreamItem = memo(function StreamItem({
         onRowFocus(stream.streamKey);
       }}
       className={cn(
-        'group relative px-3 py-2.5 rounded-lg',
-        'bg-white/[0.02] border border-white/[0.055]',
-        'hover:bg-white/[0.048] hover:border-white/[0.12] hover:shadow-[inset_0_1px_0_rgb(255_255_255/0.05)]',
-        'transition-[background-color,border-color,box-shadow,opacity] duration-150 ease-out motion-reduce:transition-none cursor-pointer w-full overflow-hidden',
+        'group row-accent-hover px-3 py-2.5 rounded-lg',
+        'bg-white/[0.02] border border-white/[0.055] hover:border-white/[0.1]',
+        'transition-[background-color,border-color,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none cursor-pointer w-full overflow-hidden',
         !isPlayable && 'opacity-55 saturate-[0.65]',
         isActive &&
           'border-[rgb(var(--accent-act-rgb)/0.3)] bg-[rgb(var(--accent-act-rgb)/0.05)] hover:border-[rgb(var(--accent-act-rgb)/0.42)]',
@@ -413,7 +411,6 @@ const StreamItem = memo(function StreamItem({
         <button
           type='button'
           aria-label={copyLabel}
-          title={copyLabel}
           aria-disabled={disabled || undefined}
           tabIndex={menu.presence.mounted ? -1 : tabIndex}
           onClick={(event) => {
@@ -1012,19 +1009,33 @@ export function StreamSelector({
           {isLoading ? (
             <StreamListLoadingState sourceCount={streamSourceCount} healthStrip={healthStrip} />
           ) : fatalAddonError ? (
-            <StreamListErrorState
-              isRetrying={isRetrying}
-              message={getErrorMessage(fatalAddonError)}
-              onRetry={refetchStreams}
+            <StreamListMessage
               healthStrip={healthStrip}
+              role='alert'
+              icon={<TriangleAlert className='w-10 h-10 text-amber-400/60' strokeWidth={1.5} />}
+              title="Couldn't load streams."
+              body={getErrorMessage(fatalAddonError)}
+              action={<StreamRetryButton isRetrying={isRetrying} onRetry={refetchStreams} />}
             />
           ) : !isOnline ? (
-            <StreamListOfflineState />
+            <StreamListMessage title="You're offline." body='Reconnect to load stream sources.' />
           ) : streams.length === 0 && (!hasEnabledAddons || streamSourceCount === 0) ? (
-            <StreamListNoAddonsState
-              addonsEnabled={hasEnabledAddons}
-              mediaLabel={mediaTypeLabel(type)}
-              onManageAddons={handleManageAddons}
+            <StreamListMessage
+              title={
+                hasEnabledAddons
+                  ? `No addon provides ${mediaTypeLabel(type)} streams.`
+                  : 'No enabled stream sources.'
+              }
+              body={
+                hasEnabledAddons
+                  ? 'None of your enabled addons serve streams for this media type. Add a stream-capable addon for it in Settings → Addons.'
+                  : 'Enable at least one addon in Settings → Addons, then try again.'
+              }
+              action={
+                <Button variant='outline' size='sm' onClick={handleManageAddons}>
+                  Manage addons
+                </Button>
+              }
             />
           ) : streams.length > 0 ? (
             <div
@@ -1088,19 +1099,25 @@ export function StreamSelector({
                     searchQuery={searchQuery}
                     onClearFilters={() => {
                       searchFocusPendingRef.current = true;
-                      setSearchQuery('');
-                      setFilters({ ...DEFAULT_FILTERS });
+                      resetFilters();
                     }}
                   />
                 )}
               </div>
             </div>
           ) : (
-            <StreamListEmptyState
-              isRetrying={isRetrying}
-              onRetry={refetchStreams}
-              onManageAddons={handleManageAddons}
+            <StreamListMessage
               healthStrip={healthStrip}
+              title='No streams found.'
+              body='Your stream sources returned nothing for this title. Try again shortly or add another stream addon.'
+              action={
+                <div className='flex flex-wrap items-center justify-center gap-2'>
+                  <StreamRetryButton isRetrying={isRetrying} onRetry={refetchStreams} />
+                  <Button variant='outline' size='sm' onClick={handleManageAddons}>
+                    Manage addons
+                  </Button>
+                </div>
+              }
             />
           )}
         </div>

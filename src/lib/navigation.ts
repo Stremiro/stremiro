@@ -197,7 +197,7 @@ export function navigateToDetailsMorph(
   event.preventDefault();
   if (event.detail > 1) return true;
   prefetch();
-  if (!source || !canMorphToDetails()) return navigateApp(to, options);
+  if (!source?.isConnected || !canMorphToDetails()) return navigateApp(to, options);
   // Clear any prior hero transition name so Chromium never aborts on duplicate names.
   clearActiveDetailsTransition();
   source.style.viewTransitionName = DETAILS_HERO_TRANSITION;

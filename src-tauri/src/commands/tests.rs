@@ -49,7 +49,6 @@ fn history_write_cache_distinguishes_misses_from_required_writes() {
     let key = "movie:tt123".to_string();
     let progress = test_progress();
     assert_eq!(service.cached_history_write_decision(&key, &progress), None);
-    assert!(service.should_skip_history_write(&key, &progress, Some(&progress)));
     service.mark_history_persisted(
         [(key.clone(), progress.clone())],
         false,
@@ -65,7 +64,6 @@ fn history_write_cache_distinguishes_misses_from_required_writes() {
         service.cached_history_write_decision(&key, &incoming),
         Some(false)
     );
-    assert!(!service.should_skip_history_write(&key, &incoming, Some(&incoming)));
 }
 
 #[test]
@@ -779,6 +777,28 @@ fn prepared_stream_key_keeps_persisted_identity_with_headers() {
 }
 
 #[test]
+fn prepared_stream_key_keeps_persisted_identity_for_bare_and_tracking_only_urls() {
+    for (url, prepared_key) in [
+        (
+            "https://example.com/file.mkv",
+            "s:6c9333df9488a2e58bc4d0f713e2efb726a3728120f9e58cb500ec5f6e098ab5",
+        ),
+        (
+            "https://example.com/file.mkv?utm_source=fixture",
+            "s:e701466188e1aa5b31d18da0e4d123b9cfc088961dc41d902fb0d34f5b443f13",
+        ),
+    ] {
+        let stream = url_stream(None, None, url);
+        assert_eq!(
+            streaming_helpers::stream_dedup_key(&stream).as_deref(),
+            Some("uh:7e341e4b0eed037f:0"),
+        );
+        let prepared = prepare_addon_streams(vec![stream], "Fixture", "addon-fixture");
+        assert_eq!(prepared[0].stream_key, prepared_key);
+    }
+}
+
+#[test]
 fn prepare_addon_streams_uses_generic_cached_label() {
     let mut stream = url_stream(
         Some("Cached Release"),
@@ -883,6 +903,14 @@ fn prepare_addon_streams_populates_stream_presentation() {
     let presentation = &prepared[0].presentation;
     assert_eq!(presentation.source_name, "[XY] SourceName");
     assert_eq!(presentation.stream_title, "Show S01E05 1080p 1.2 GB 5 TPB");
+
+    let bracketed = url_stream(
+        Some("SourceName"),
+        Some("Minions [4K] \u{1F4BE}1.2GB"),
+        "https://example.com/video.mkv",
+    );
+    let prepared = prepare_addon_streams(vec![bracketed], "TestSource", "addon-testsource");
+    assert_eq!(prepared[0].presentation.stream_title, "Minions [4K] 1.2GB");
 }
 
 #[test]
@@ -2051,6 +2079,10 @@ addon_url_tests! {
             Ok(Some("https://example-addon.test/path?foo=bar"))
         ),
         (
+            "https://example-addon.test/path//manifest.json?foo=bar",
+            Ok(Some("https://example-addon.test/path?foo=bar"))
+        ),
+        (
             "https://example-addon.test/path/manifest.json?config=abc/",
             Ok(Some("https://example-addon.test/path?config=abc/"))
         ),
@@ -2459,6 +2491,19 @@ fn choose_exact_watch_progress_entry_ignores_newer_same_episode_startup_stub() {
 
     assert_eq!(chosen.episode, Some(4));
     assert_eq!(chosen.position, 1_020.0);
+}
+
+#[test]
+fn continue_watching_rail_ties_use_first_history_row_for_each_title() {
+    let completed = series_episode_progress(600, 1, 1, 1_200.0, 1_200.0);
+    let other_title = WatchProgress {
+        id: "tt1234567".to_string(),
+        ..series_episode_progress(500, 1, 1, 600.0, 1_200.0)
+    };
+    let resumable = series_episode_progress(500, 1, 2, 600.0, 1_200.0);
+    let rail = build_continue_watching_entries(&[completed, other_title, resumable]);
+    let ids: Vec<_> = rail.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["tt7654321", "tt1234567"]);
 }
 
 #[test]

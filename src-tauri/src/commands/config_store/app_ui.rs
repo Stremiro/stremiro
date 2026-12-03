@@ -80,34 +80,25 @@ pub enum SubtitleEdge {
     Outline,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUiPreferences {
     pub player_volume: u32,
     pub player_speed: f64,
-    #[serde(default)]
     pub audio_delay: f64,
-    #[serde(default)]
     pub night_mode: bool,
     pub spoiler_protection: bool,
-    #[serde(default)]
     pub calendar_hide_watched: bool,
     /// Subtitle tuning persisted across the per-episode player remount (a release group's offset is constant).
     pub subtitle_delay: f64,
     pub subtitle_pos: f64,
     pub subtitle_scale: f64,
-    #[serde(default)]
     pub subtitle_font: SubtitleFont,
-    #[serde(default)]
     pub subtitle_color: SubtitleColor,
-    #[serde(default)]
     pub subtitle_edge: SubtitleEdge,
-    #[serde(default)]
     pub subtitle_bold: bool,
-    #[serde(default)]
     pub subtitle_italic: bool,
     /// Loads a preferred-language addon subtitle when no embedded track matches.
-    #[serde(default = "enabled_by_default")]
     pub auto_load_addon_subtitles: bool,
     /// Opt-in EOF auto-advance (Up Next countdown). Off by default — auto-advance is a surprise the user must choose.
     pub auto_play_next: bool,
@@ -117,7 +108,6 @@ pub struct AppUiPreferences {
     pub trailer_previews: bool,
     /// Opt-in auto-skip of SkipDB intro/recap segments. Off by default — jumping content uninvited is a surprise.
     pub auto_skip_intro: bool,
-    #[serde(default = "enabled_by_default")]
     pub automatic_update_checks: bool,
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
@@ -127,7 +117,6 @@ pub struct AppUiPreferences {
     /// Per-action overrides only (`[]` = unbound); absent actions use defaults.
     pub player_keybindings: BTreeMap<String, Vec<String>>,
     /// Newest first; see `normalize_recent_searches`.
-    #[serde(default)]
     pub recent_searches: Vec<String>,
 }
 
@@ -143,19 +132,23 @@ pub struct AppUiPreferencesView {
     #[serde(flatten)]
     pub preferences: AppUiPreferences,
     pub effective_player_keybindings: BTreeMap<String, Vec<String>>,
-    pub default_player_keybindings: BTreeMap<String, Vec<String>>,
+    pub default_player_keybindings: &'static BTreeMap<String, Vec<String>>,
 }
 
-pub(crate) fn default_player_keybindings() -> BTreeMap<String, Vec<String>> {
-    PLAYER_KEYBINDING_ACTIONS
-        .into_iter()
-        .map(|(action, keys)| {
-            (
-                action.to_string(),
-                keys.iter().map(|key| key.to_string()).collect(),
-            )
-        })
-        .collect()
+pub(crate) fn default_player_keybindings() -> &'static BTreeMap<String, Vec<String>> {
+    static DEFAULTS: std::sync::LazyLock<BTreeMap<String, Vec<String>>> =
+        std::sync::LazyLock::new(|| {
+            PLAYER_KEYBINDING_ACTIONS
+                .into_iter()
+                .map(|(action, keys)| {
+                    (
+                        action.to_string(),
+                        keys.iter().map(|key| key.to_string()).collect(),
+                    )
+                })
+                .collect()
+        });
+    &DEFAULTS
 }
 
 impl AppUiPreferencesView {
@@ -208,7 +201,7 @@ pub struct AppUiPreferencesPatch {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct StoredAppUiPreferences {
+struct StoredAppUiPreferences {
     #[serde(default, deserialize_with = "lenient_option")]
     player_volume: Option<u32>,
     #[serde(default, deserialize_with = "lenient_option")]
@@ -265,10 +258,6 @@ pub(super) struct StoredAppUiPreferences {
     player_keybindings: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, deserialize_with = "lenient_option")]
     recent_searches: Option<Vec<String>>,
-}
-
-fn enabled_by_default() -> bool {
-    true
 }
 
 fn normalize_player_volume(value: Option<u32>) -> u32 {
@@ -343,10 +332,7 @@ pub(super) fn normalize_last_location(location: Option<String>) -> Option<String
     })
 }
 
-pub(crate) fn startup_route(
-    preferences: impl std::borrow::Borrow<AppUiPreferences>,
-) -> Option<String> {
-    let preferences = preferences.borrow();
+pub(crate) fn startup_route(preferences: &AppUiPreferences) -> Option<String> {
     match preferences.startup_page {
         StartupPage::Home => None,
         StartupPage::Library => Some("/library".to_string()),
@@ -375,13 +361,7 @@ fn normalize_recent_searches(searches: impl IntoIterator<Item = String>) -> Vec<
     let mut seen = HashSet::new();
     searches
         .into_iter()
-        .filter(|query| {
-            super::strip_ascii_prefix_ignore_case(
-                super::super::js_trim(query),
-                super::super::app_links::APP_LINK_SCHEME,
-            )
-            .is_none()
-        })
+        .filter(|query| !super::super::app_links::is_app_link(query))
         .filter_map(|query| {
             let collapsed: String = query
                 .split_whitespace()
@@ -477,19 +457,17 @@ pub(crate) fn apply_app_ui_preferences_patch(
     })
 }
 
-pub(super) fn normalize_stored_app_ui_preferences(
-    preferences: StoredAppUiPreferences,
-) -> AppUiPreferences {
-    AppUiPreferences {
-        player_volume: normalize_player_volume(preferences.player_volume),
-        player_speed: normalize_player_speed(preferences.player_speed),
-        audio_delay: normalize_audio_delay(preferences.audio_delay),
+fn normalize_stored_app_ui_preferences(preferences: StoredAppUiPreferences) -> AppUiPreferences {
+    sanitize_app_ui_preferences(AppUiPreferences {
+        player_volume: preferences.player_volume.unwrap_or(PLAYER_VOLUME_DEFAULT),
+        player_speed: preferences.player_speed.unwrap_or(PLAYER_SPEED_DEFAULT),
+        audio_delay: preferences.audio_delay.unwrap_or(SUBTITLE_DELAY_DEFAULT),
         night_mode: preferences.night_mode.unwrap_or(false),
         spoiler_protection: preferences.spoiler_protection.unwrap_or(false),
         calendar_hide_watched: preferences.calendar_hide_watched.unwrap_or(false),
-        subtitle_delay: normalize_subtitle_delay(preferences.subtitle_delay),
-        subtitle_pos: normalize_subtitle_pos(preferences.subtitle_pos),
-        subtitle_scale: normalize_subtitle_scale(preferences.subtitle_scale),
+        subtitle_delay: preferences.subtitle_delay.unwrap_or(SUBTITLE_DELAY_DEFAULT),
+        subtitle_pos: preferences.subtitle_pos.unwrap_or(SUBTITLE_POS_DEFAULT),
+        subtitle_scale: preferences.subtitle_scale.unwrap_or(SUBTITLE_SCALE_DEFAULT),
         subtitle_font: preferences.subtitle_font.unwrap_or_default(),
         subtitle_color: preferences.subtitle_color.unwrap_or_default(),
         subtitle_edge: preferences.subtitle_edge.unwrap_or_default(),
@@ -497,12 +475,12 @@ pub(super) fn normalize_stored_app_ui_preferences(
         subtitle_italic: preferences.subtitle_italic.unwrap_or(false),
         auto_load_addon_subtitles: preferences.auto_load_addon_subtitles.unwrap_or(true),
         auto_play_next: preferences.auto_play_next.unwrap_or(false),
-        next_episode_countdown_secs: normalize_next_episode_countdown_secs(
-            preferences.next_episode_countdown_secs,
-        ),
-        controls_hide_delay_ms: normalize_controls_hide_delay_ms(
-            preferences.controls_hide_delay_ms,
-        ),
+        next_episode_countdown_secs: preferences
+            .next_episode_countdown_secs
+            .unwrap_or(NEXT_EPISODE_COUNTDOWN_SECS_DEFAULT),
+        controls_hide_delay_ms: preferences
+            .controls_hide_delay_ms
+            .unwrap_or(CONTROLS_HIDE_DELAY_MS_DEFAULT),
         // Missing key = pre-toggle store — keep previews on, matching its behavior.
         trailer_previews: preferences.trailer_previews.unwrap_or(true),
         // Opt-in: missing keys on old stores keep auto-skip off.
@@ -512,12 +490,10 @@ pub(super) fn normalize_stored_app_ui_preferences(
         minimize_to_tray: preferences.minimize_to_tray.unwrap_or(false),
         start_minimized: preferences.start_minimized.unwrap_or(false),
         startup_page: preferences.startup_page.unwrap_or_default(),
-        last_location: normalize_last_location(preferences.last_location),
-        player_keybindings: normalize_player_keybindings(
-            preferences.player_keybindings.unwrap_or_default(),
-        ),
-        recent_searches: normalize_recent_searches(preferences.recent_searches.unwrap_or_default()),
-    }
+        last_location: preferences.last_location,
+        player_keybindings: preferences.player_keybindings.unwrap_or_default(),
+        recent_searches: preferences.recent_searches.unwrap_or_default(),
+    })
 }
 
 pub(crate) fn parse_app_ui_preferences(value: Value) -> Option<AppUiPreferences> {

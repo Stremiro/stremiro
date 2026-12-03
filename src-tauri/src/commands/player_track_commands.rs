@@ -18,16 +18,16 @@ pub(crate) enum PlayerTrackType {
     Video = 2,
 }
 
-impl PlayerTrackType {
-    /// Array slot for per-type label dedup — a match, not `as usize`, so a new
-    /// variant fails to compile here instead of indexing out of bounds.
-    fn index(self) -> usize {
-        match self {
-            PlayerTrackType::Audio => 0,
-            PlayerTrackType::Sub => 1,
-            PlayerTrackType::Video => 2,
-        }
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle_bytes = needle.as_bytes();
+        return needle_bytes.is_empty()
+            || haystack
+                .as_bytes()
+                .windows(needle_bytes.len())
+                .any(|window| window.eq_ignore_ascii_case(needle_bytes));
     }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
 /// One `track-list` row, already normalized: `selected` comes from
@@ -42,10 +42,18 @@ pub(crate) struct PlayerTrack {
     lang: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_count: Option<i64>,
     selected: bool,
     default_track: bool,
     forced: bool,
     hearing_impaired: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    commentary: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    original: bool,
     external: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     external_filename: Option<String>,
@@ -90,14 +98,51 @@ fn property_non_blank(value: Option<serde_json::Value>) -> Option<String> {
     super::normalize_non_empty(&value)
 }
 
+fn normalize_track_codec(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "eac3" => "EAC3",
+        "ac3" => "AC3",
+        "truehd" => "TrueHD",
+        "dts" => "DTS",
+        "aac" => "AAC",
+        "opus" => "Opus",
+        "flac" => "FLAC",
+        "vorbis" => "Vorbis",
+        "mp3" => "MP3",
+        "mp2" => "MP2",
+        "alac" => "ALAC",
+        "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_bluray" => "PCM",
+        "subrip" | "srt" => "SRT",
+        "ass" | "ssa" => "ASS",
+        "hdmv_pgs_subtitle" | "pgssub" => "PGS",
+        "webvtt" | "vtt" => "VTT",
+        "dvd_subtitle" | "vobsub" => "VobSub",
+        "mov_text" => "TX3G",
+        "srv3" => "SRV3",
+        "dvb_subtitle" => "DVB",
+        "hdmv_text_subtitle" => "Text",
+        "eia_608" | "eia_708" => "CC",
+        _ => return Some(trimmed.to_ascii_uppercase()),
+    };
+    Some(normalized.to_string())
+}
+
 /// Merge duplicate `type:id` rows: later strings win and flags OR together.
 fn merge_track_variants(existing: &mut PlayerTrack, next: PlayerTrack) {
     existing.title = next.title.or_else(|| existing.title.take());
     existing.lang = next.lang.or_else(|| existing.lang.take());
+    existing.codec = next.codec.or_else(|| existing.codec.take());
+    existing.channel_count = next.channel_count.or(existing.channel_count);
     existing.selected |= next.selected;
     existing.default_track |= next.default_track;
     existing.forced |= next.forced;
     existing.hearing_impaired |= next.hearing_impaired;
+    existing.commentary |= next.commentary;
+    existing.original |= next.original;
     existing.external |= next.external;
     existing.external_filename = next
         .external_filename
@@ -152,9 +197,13 @@ fn read_track_list(
     let mut index_by_key: HashMap<(u8, i64), usize> = HashMap::with_capacity(capacity);
 
     for index in 0..bounded_count {
-        let prefix = format!("track-list/{index}");
         let read = |name: &str, format: &str| {
-            mpv_property(app, window_label, format!("{prefix}/{name}"), format)
+            mpv_property(
+                app,
+                window_label,
+                format!("track-list/{index}/{name}"),
+                format,
+            )
         };
         let Some(id) = property_i64(read("id", "int64")) else {
             continue;
@@ -178,10 +227,14 @@ fn read_track_list(
             display_label: String::new(),
             lang: None,
             title: None,
+            codec: None,
+            channel_count: None,
             selected: false,
             default_track: false,
             forced: false,
             hearing_impaired: false,
+            commentary: false,
+            original: false,
             external,
             external_filename: None,
         };
@@ -193,9 +246,17 @@ fn read_track_list(
             } == Some(id);
             track.lang = property_non_blank(read("lang", "string"));
             track.title = property_non_blank(read("title", "string"));
+            track.codec = property_non_blank(read("codec", "string"))
+                .and_then(|value| normalize_track_codec(&value));
+            if track_type == PlayerTrackType::Audio {
+                track.channel_count =
+                    property_i64(read("demux-channel-count", "int64")).filter(|count| *count > 0);
+            }
             track.default_track = property_flag(read("default", "flag"));
             track.forced = property_flag(read("forced", "flag"));
             track.hearing_impaired = property_flag(read("hearing-impaired", "flag"));
+            track.commentary = property_flag(read("commentary", "flag"));
+            track.original = property_flag(read("original", "flag"));
             if external {
                 track.external_filename = property_non_blank(read("external-filename", "string"))
                     .map(super::player_mpv_commands::subtitle_original_url);
@@ -212,17 +273,16 @@ fn read_track_list(
     }
 
     tracks.sort_unstable_by_key(|track| (track.r#type as u8, track.id));
-    let mut label_counts = [HashMap::new(), HashMap::new(), HashMap::new()];
     for track in &mut tracks {
         // Both come from `property_non_blank`, so they are never empty.
         let lang = track.lang.as_deref().map(str::to_uppercase);
         let title = track.title.as_deref();
-        let mut label = match (title, lang.as_deref()) {
-            (Some(title), Some(lang)) if !title.to_lowercase().contains(&lang.to_lowercase()) => {
+        let mut label = match (title, lang) {
+            (Some(title), Some(lang)) if !contains_case_insensitive(title, &lang) => {
                 format!("{lang} · {title}")
             }
             (Some(title), _) => title.to_string(),
-            (None, Some(lang)) => lang.to_string(),
+            (None, Some(lang)) => lang,
             (None, None) => format!("Track {}", track.id),
         };
         if track.forced {
@@ -231,16 +291,32 @@ fn read_track_list(
         if track.hearing_impaired {
             label.push_str(" · SDH");
         }
-        *label_counts[track.r#type.index()]
-            .entry(label.clone())
-            .or_insert(0) += 1;
+        if track.commentary && !contains_case_insensitive(&label, "commentary") {
+            label.push_str(" · Commentary");
+        }
         track.display_label = label;
     }
-    for track in &mut tracks {
-        if label_counts[track.r#type.index()][&track.display_label] > 1 {
+    if tracks.len() > 1 {
+        let mut label_counts: HashMap<(u8, &str), usize> = HashMap::with_capacity(tracks.len());
+        for track in &tracks {
+            *label_counts
+                .entry((track.r#type as u8, track.display_label.as_str()))
+                .or_insert(0) += 1;
+        }
+        let duplicates: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, track)| {
+                (label_counts[&(track.r#type as u8, track.display_label.as_str())] > 1)
+                    .then_some(idx)
+            })
+            .collect();
+        drop(label_counts);
+        for idx in duplicates {
             use std::fmt::Write as _;
 
-            let _ = write!(track.display_label, " #{}", track.id);
+            let id = tracks[idx].id;
+            let _ = write!(tracks[idx].display_label, " #{id}");
         }
     }
     Ok(tracks)
@@ -252,9 +328,8 @@ pub async fn read_player_track_list(
     window: Window,
     observed_ids: Option<ObservedTrackIds>,
 ) -> Result<Vec<PlayerTrack>, String> {
-    let window_label = window.label().to_string();
     super::player_mpv_commands::run_mpv_op("track-list read", move || {
-        read_track_list(&app, &window_label, observed_ids)
+        read_track_list(&app, window.label(), observed_ids)
     })
     .await
 }

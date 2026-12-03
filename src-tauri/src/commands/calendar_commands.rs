@@ -6,7 +6,9 @@ use super::media_schedule::{
 };
 use super::playback_state::PlaybackStateService;
 use super::resume_store::ResumeTitleIdentity;
-use super::store_helpers::{load_library_item_identities, load_watch_statuses_map};
+use super::store_helpers::{
+    load_library_index, load_library_item_identities, load_watch_statuses_map,
+};
 use super::stream_commands::StreamRequestRegistry;
 use super::watch_history_commands::{
     annotate_watch_progress_list, build_title_watch_history_rows, build_watched_episode_ceiling,
@@ -20,7 +22,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{command, ipc::Channel, AppHandle, Manager, State};
+use tauri::ipc::{Channel, JavaScriptChannelId};
+use tauri::{command, AppHandle, Manager, State, Webview};
 
 // List members usually overlap the library; one full list of headroom keeps
 // list-only titles cached without sizing for every list at its cap.
@@ -62,7 +65,7 @@ impl CalendarScheduleCache {
         app: &AppHandle,
         client: &AddonResourceClient,
         requests: Vec<MediaScheduleRequest>,
-        mut on_cached: impl FnMut(&[Arc<MediaSchedule>]) + Send,
+        mut on_cached: Option<impl FnMut(&[Arc<MediaSchedule>]) + Send>,
     ) -> Result<Vec<Arc<MediaSchedule>>, String> {
         let generation = self.generation.load(Ordering::SeqCst);
         // Registry generation identifies the source URLs, order and capabilities.
@@ -85,13 +88,13 @@ impl CalendarScheduleCache {
             keys.push(key);
         }
         if !missing.is_empty() {
-            let cached: Vec<_> = keys
-                .iter()
-                .filter_map(|key| schedules.get(key).cloned())
-                .collect();
             let mut last_publish = None;
-            if !cached.is_empty() {
-                on_cached(&cached);
+            if let Some(publish) = on_cached.as_mut().filter(|_| !schedules.is_empty()) {
+                let cached: Vec<_> = keys
+                    .iter()
+                    .filter_map(|key| schedules.get(key).cloned())
+                    .collect();
+                publish(&cached);
                 last_publish = Some(Instant::now());
             }
             let mut publish = |fetched: Vec<MediaSchedule>| {
@@ -104,6 +107,9 @@ impl CalendarScheduleCache {
                     });
                     schedules.insert(key, schedule);
                 }
+                let Some(on_cached) = on_cached.as_mut() else {
+                    return;
+                };
                 if schedules.len() == keys.len()
                     || last_publish.is_some_and(|last| last.elapsed() < Duration::from_millis(250))
                 {
@@ -468,25 +474,24 @@ fn calendar_schedule(
 
 #[command]
 pub async fn get_calendar_events(
-    app: AppHandle,
+    webview: Webview,
     playback_state: State<'_, PlaybackStateService>,
     client: State<'_, AddonResourceClient>,
     cache: State<'_, CalendarScheduleCache>,
     range: CalendarRange,
-    on_cached: Channel<CalendarSchedule>,
+    on_cached: Option<JavaScriptChannelId>,
     request_id: Option<String>,
 ) -> Result<CalendarSchedule, String> {
-    let work = load_calendar_events(&app, &playback_state, &client, &cache, range, on_cached);
-    let Some(request_id) = request_id else {
-        return work.await;
-    };
-    let registry = app.state::<StreamRequestRegistry>();
-    let (_guard, mut cancellation) = registry.register(request_id)?;
-    tokio::select! {
-        biased;
-        _ = cancellation.wait_for(|cancelled| *cancelled) => Err("Calendar request cancelled.".into()),
-        result = work => result,
-    }
+    let app = webview.app_handle();
+    let on_cached = on_cached.map(|id| id.channel_on(webview.clone()));
+    let work = load_calendar_events(app, &playback_state, &client, &cache, range, on_cached);
+    app.state::<StreamRequestRegistry>()
+        .run_cancellable(
+            request_id,
+            || "Calendar request cancelled.".to_string(),
+            work,
+        )
+        .await
 }
 
 async fn load_calendar_events(
@@ -495,13 +500,14 @@ async fn load_calendar_events(
     client: &AddonResourceClient,
     cache: &CalendarScheduleCache,
     range: CalendarRange,
-    on_cached: Channel<CalendarSchedule>,
+    on_cached: Option<Channel<CalendarSchedule>>,
 ) -> Result<CalendarSchedule, String> {
     let upcoming = range.validate()?;
     let (requests, history_rows) = playback_state
         .run_store_op(app, move |service, app| {
+            let library_store = super::open_store(app, super::LIBRARY_STORE_FILE)?;
             let library =
-                load_library_item_identities(&super::open_store(app, super::LIBRARY_STORE_FILE)?)?;
+                load_library_item_identities(&library_store, load_library_index(&library_store)?)?;
             let statuses =
                 load_watch_statuses_map(&super::open_store(app, super::WATCH_STATUS_STORE_FILE)?)?;
             let list_items = super::list_commands::read_list_item_identities(&super::open_store(
@@ -512,13 +518,15 @@ async fn load_calendar_events(
                 .iter()
                 .filter_map(|(id, status)| (status == "watching").then_some(id.as_str()))
                 .collect();
-            let history = service.load_latest_resume_title_identities(app, &watching_ids)?;
             let tracked = library.into_iter().chain(list_items);
-            let requests = calendar_requests(tracked, history, &statuses);
-            // Loaded before fetching so streamed snapshots carry the same spoiler flags as the result.
-            let ids: Vec<_> = requests.iter().map(|request| request.id.as_str()).collect();
-            let history_rows = service.load_resume_entries_for_media_ids(app, &ids)?;
-            Ok((requests, history_rows))
+            service.with_resume_store(app, |store| {
+                let history = store.load_latest_title_identities(&watching_ids)?;
+                let requests = calendar_requests(tracked, history, &statuses);
+                // Loaded before fetching so streamed snapshots carry the same spoiler flags as the result.
+                let ids: Vec<_> = requests.iter().map(|request| request.id.as_str()).collect();
+                let history_rows = store.load_entries_for_media_ids(&ids)?;
+                Ok((requests, history_rows))
+            })
         })
         .await?;
     let progress = if history_rows.is_empty() {
@@ -538,27 +546,27 @@ async fn load_calendar_events(
         .map_err(|error| format!("Could not process calendar watch history: {error}"))?
     };
     let tracked_count = requests.len();
-    let schedules = cache
-        .fetch(app, client, requests, |cached| {
-            let _ = on_cached.send(calendar_schedule(
-                tracked_count,
-                tracked_count.saturating_sub(cached.len()),
-                calendar_events(cached.iter().map(Arc::as_ref), &range, &upcoming, &progress),
+    let build_snapshot = |schedules: &[Arc<MediaSchedule>]| {
+        calendar_schedule(
+            tracked_count,
+            tracked_count.saturating_sub(schedules.len()),
+            calendar_events(
+                schedules.iter().map(Arc::as_ref),
+                &range,
                 &upcoming,
-            ));
-        })
-        .await?;
-    Ok(calendar_schedule(
-        tracked_count,
-        tracked_count.saturating_sub(schedules.len()),
-        calendar_events(
-            schedules.iter().map(Arc::as_ref),
-            &range,
+                &progress,
+            ),
             &upcoming,
-            &progress,
-        ),
-        &upcoming,
-    ))
+        )
+    };
+    let publish = on_cached.as_ref().map(|channel| {
+        let build_snapshot = &build_snapshot;
+        move |schedules: &[Arc<MediaSchedule>]| {
+            let _ = channel.send(build_snapshot(schedules));
+        }
+    });
+    let schedules = cache.fetch(app, client, requests, publish).await?;
+    Ok(build_snapshot(&schedules))
 }
 
 #[cfg(test)]
@@ -670,7 +678,11 @@ mod tests {
             json!({"id": "bad", "title": "Bad snapshot", "type": "series", "poster": 42}),
         );
         fixture.store.save().unwrap();
-        let library = load_library_item_identities(&fixture.store).unwrap();
+        let library = load_library_item_identities(
+            &fixture.store,
+            load_library_index(&fixture.store).unwrap(),
+        )
+        .unwrap();
         assert!(library.is_empty());
         let identities =
             super::super::list_commands::read_list_item_identities(&fixture.store).unwrap();

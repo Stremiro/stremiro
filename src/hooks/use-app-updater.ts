@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect } from 'react';
+import { useEffect } from 'react';
 
 import {
   APP_RELEASE_NOTES_QUERY_KEY,
@@ -11,6 +11,7 @@ import {
   getInitialAppUpdateState,
   isTauriDesktopRuntime,
   isUpdateReady,
+  readAppUpdateState,
   runAppUpdateCheck,
   runAppUpdateInstall,
   saveLastNotifiedAppUpdateVersion,
@@ -46,13 +47,7 @@ export function useMarkAppUpdateSeen(update: AppUpdateHandle | null) {
 
 export function useAppUpdater({ includeCurrentVersion = false } = {}) {
   const queryClient = useQueryClient();
-  const getUpdateState = useCallback(
-    () =>
-      queryClient.getQueryData<ReturnType<typeof getInitialAppUpdateState>>(
-        APP_UPDATE_STATE_QUERY_KEY,
-      ) ?? getInitialAppUpdateState(),
-    [queryClient],
-  );
+  const getUpdateState = () => readAppUpdateState(queryClient);
 
   const { data: updateState } = useQuery({
     queryKey: APP_UPDATE_STATE_QUERY_KEY,

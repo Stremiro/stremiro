@@ -15,6 +15,7 @@ import type {
   EpisodesWatchedResult,
   MediaDetails,
   MediaItem,
+  ResumeRailEntry,
   SearchCatalogPage,
   StreamSelectorData,
   TitleCredits,
@@ -107,7 +108,7 @@ const { pendingDetailsPrefetch, prefetchDetailsOnOpen, prefetchDetailsRouteData 
   await import('../src/lib/details-prefetch');
 const { applyResolvedStreamToSession, playerStreamRankingOptions } =
   await import('../src/lib/resolve-player-stream');
-const { buildStreamRankingCacheKey } = await import('../src/lib/stream-ranking-cache-key');
+const { buildStreamRankingCacheKey } = await import('../src/lib/api-cache');
 
 const { StreamSelector } = await import('../src/components/stream-selector');
 const { StreamFilterToolbar, StreamListFilteredEmptyState } =
@@ -122,9 +123,12 @@ const { useWindowRelease } = await import('../src/hooks/use-window-release');
 const { usePlayerKeymap, useRecentSearches } = await import('../src/hooks/use-app-ui-preferences');
 const {
   reconcileCollectionQueries,
+  removeCachedProfileLibraryItems,
   useBulkAddToList,
-  useMarkSeasonWatched,
+  useRemoveFromContinueWatching,
+  useSetEpisodesWatched,
   useMediaCollectionActions,
+  useResumeRail,
 } = await import('../src/hooks/use-media-library');
 const { useDetailsWatchStatus } = await import('../src/hooks/use-details-watch-status');
 const { flushPendingAppWrites } = await import('../src/lib/pending-app-writes');
@@ -493,7 +497,6 @@ test('A selected stream reaches the player once even when its reuse TTL is exhau
       result.url,
       result.mpvHttpHeaderFields,
       result.streamKey,
-      undefined,
     );
     expect(fetch).not.toHaveBeenCalled();
     renderWithEffects(() => renderToStaticMarkup(<PlayerMount />), cleanups);
@@ -755,7 +758,32 @@ test('Browse hotkeys map Alt sections/history and yield to owned contexts', asyn
 });
 
 const caseInsensitiveCatalogOptions = (query: string, genre: string) =>
-  searchCatalogQueryOptions({ query, genre, type: 'all', feed: 'popular' }, 2026);
+  searchCatalogQueryOptions({ query, genres: [genre], type: 'all', feed: 'popular' }, 2026);
+
+test('Genre deep links are bounded and equivalent selections share a catalog request', async () => {
+  const client = createClient();
+  const fetch = spyOn(api, 'querySearchCatalogPage').mockResolvedValue({
+    items: [],
+    exhausted: true,
+    partial: false,
+    continuation: { seenKeys: [] },
+  });
+  await Promise.all(
+    [
+      'genre=&genre=Action&genre=action&genre=Comedy&genre=Sci-Fi&genre=Drama',
+      'genre=sci-fi&genre=COMEDY&genre=ACTION',
+    ].map((params) =>
+      client.prefetchInfiniteQuery(
+        searchCatalogQueryOptions(
+          searchPageState.readSearchFacets(new URLSearchParams(params)),
+          2026,
+        ),
+      ),
+    ),
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0]?.[0].genres).toEqual(['Action', 'Comedy', 'Sci-Fi']);
+});
 
 test('Case-only text shares the catalog cache and stale first pages refresh in place', async () => {
   const client = createClient();
@@ -811,6 +839,7 @@ test('Catalog IPC stays live until the last observer leaves', async () => {
 
 test.each([
   ['genre', 'dune', false, 'dune'],
+  ['uncheck', 'dune', false, 'dune'],
   ['feed', 'dune', false, 'dune'],
   ['clear', 'dune', false, 'dune'],
   ['reset', 'dune', false, 'dune'],
@@ -839,13 +868,16 @@ test.each([
     const state = await controller.promise;
     switch (action) {
       case 'genre':
-        state.handleGenreChange('Crime');
+        state.toggleGenre('Crime');
+        break;
+      case 'uncheck':
+        state.toggleGenre('action');
         break;
       case 'feed':
         state.handleFeedChange('new');
         break;
       case 'clear':
-        state.clearGenre();
+        state.clearGenres();
         break;
       case 'reset':
         state.resetFilters();
@@ -857,7 +889,8 @@ test.each([
     expect(commit).toHaveBeenCalledTimes(1);
     const next = commit.mock.calls[0]?.[0] as URLSearchParams;
     expect(next.get('q')).toBe(expectedQuery);
-    if (action === 'genre') expect(next.get('genre')).toBe('Crime');
+    if (action === 'genre') expect(next.getAll('genre')).toEqual(['Action', 'Crime']);
+    if (action === 'uncheck') expect(next.has('genre')).toBe(false);
     if (action === 'feed') expect(next.get('feed')).toBe('new');
     if (action === 'clear' || action === 'reset') expect(next.has('genre')).toBe(false);
     if (action === 'reset') expect(next.has('type') || next.has('feed')).toBe(false);
@@ -1484,8 +1517,10 @@ const mpvLifecycleModes = [
   'startup-idle',
   'failed-load',
   'late-listener',
+  'init-cleanup-failure',
   'slow-probe',
   'cancel-before-init',
+  'stream-swap',
 ] as const;
 test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
   const positionTimers = mock(setTimeout);
@@ -1501,9 +1536,14 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     Object.assign(new EventTarget(), { hidden: false }),
   );
   const client = createClient();
-  client.setQueryData(APP_UI_PREFERENCES_QUERY_KEY, DEFAULT_APP_UI_PREFERENCES);
+  client.setQueryData(APP_UI_PREFERENCES_QUERY_KEY, {
+    ...DEFAULT_APP_UI_PREFERENCES,
+    audioDelay: mode === 'startup-idle' ? 0.25 : 0,
+    nightMode: mode === 'failed-load',
+  });
   const startup = mode === 'startup-idle' || mode === 'failed-load';
   const lateListener = Promise.withResolvers<() => void>();
+  const lateInit = Promise.withResolvers<boolean>();
   const unlisten = mock(() => {});
   let emit: Parameters<typeof playerMpv.listenMpvEvents>[0] | undefined;
   const listen = spyOn(playerMpv, 'listenMpvEvents').mockImplementation(async (callback) => {
@@ -1515,17 +1555,29 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
   const loadAck = Promise.withResolvers<void>();
   const recover = mock(async () => false);
   const command = spyOn(playerMpv, 'mpvCommand').mockImplementation(async ({ kind }) => {
-    if (kind === 'load' && startup) {
+    if (kind !== 'load') return;
+    if (mode === 'stream-swap') {
+      emit?.({ event: 'property-change', name: 'duration', data: 999 });
+      emit?.({ event: 'playback-restart' });
+      await loadAck.promise;
+    }
+    emit?.({ event: 'start-file', playlist_entry_id: 1 });
+    if (startup) {
       expect(recover).not.toHaveBeenCalled();
-      emit?.({ event: 'start-file', playlist_entry_id: 1 });
       emit?.({ event: 'property-change', name: 'idle-active', data: false });
       if (mode === 'failed-load')
         emit?.({ event: 'property-change', name: 'idle-active', data: true });
       await loadAck.promise;
     }
   });
-  const init = spyOn(playerMpv, 'mpvInit').mockResolvedValue('ready');
+  const init = spyOn(playerMpv, 'mpvInit').mockImplementation(async () =>
+    mode === 'late-listener' ? lateInit.promise : mode === 'stream-swap',
+  );
   const destroy = spyOn(playerMpv, 'mpvDestroy').mockResolvedValue();
+  if (mode === 'init-cleanup-failure') {
+    init.mockRejectedValueOnce(new Error('init failed'));
+    destroy.mockRejectedValueOnce(new Error('destroy timed out'));
+  }
   const properties = spyOn(playerMpv, 'setMpvProperties').mockResolvedValue([]);
   const audio = spyOn(playerMpv, 'setMpvAudioSettings').mockResolvedValue();
   const subtitles = spyOn(playerMpv, 'setMpvSubtitleAppearance').mockResolvedValue();
@@ -1657,6 +1709,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     await Bun.sleep(0);
     if (mode === 'late-listener') {
       expect(listen).toHaveBeenCalledTimes(1);
+      expect(init).toHaveBeenCalledTimes(1);
       for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
       lateListener.resolve(unlisten);
       await Bun.sleep(0);
@@ -1664,9 +1717,50 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       property('duration', 240);
       expect(durationRef.current).toBe(0);
       expect(command).not.toHaveBeenCalled();
+      expect(destroy).not.toHaveBeenCalled();
+      lateInit.resolve(false);
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      expect(destroy).toHaveBeenCalledTimes(1);
+      return;
+    }
+    if (mode === 'init-cleanup-failure') {
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      expect(command).not.toHaveBeenCalled();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+      expect(destroy).toHaveBeenCalledTimes(1);
+      cleanupEffects(cleanups.splice(0).toReversed());
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      expect(destroy).toHaveBeenCalledTimes(2);
       return;
     }
     expect(mpvInitializedRef.current).toBe(true);
+    if (mode === 'startup-idle') {
+      expect(audio.mock.calls).toEqual([[{ audioDelay: 0.25 }]]);
+    } else if (mode === 'failed-load') {
+      expect(audio.mock.calls).toEqual([[{ nightMode: true }]]);
+    } else {
+      expect(audio).not.toHaveBeenCalled();
+    }
+    if (mode === 'stream-swap') {
+      expect(subtitles).toHaveBeenCalledTimes(1);
+      expect(durationRef.current).toBe(0);
+      loadAck.resolve();
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      property('duration', 120);
+      expect(durationRef.current).toBe(120);
+      // Stream swap cleans up only the active-stream effect while mounted; unmount destroys the native core.
+      const streamCleanup = cleanups.splice(-2, 1)[0];
+      streamCleanup?.();
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      expect(command).not.toHaveBeenCalledWith({ kind: 'stop' });
+      expect(destroy).not.toHaveBeenCalled();
+      const unmountCleanup = cleanups.pop();
+      unmountCleanup?.();
+      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+      expect(destroy).toHaveBeenCalledTimes(1);
+      return;
+    }
+    expect(subtitles).not.toHaveBeenCalled();
     if (mode === 'slow-probe') {
       const pending = Promise.withResolvers<typeof snapshot>();
       probe.mockReturnValueOnce(pending.promise);
@@ -1778,9 +1872,10 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     capturedEffects = null;
     loadAck.resolve();
     lateListener.resolve(unlisten);
+    lateInit.resolve(false);
     for (const cleanup of cleanups.toReversed()) if (typeof cleanup === 'function') cleanup();
     if (forceShowTimeoutRef.current !== null) clearTimeout(forceShowTimeoutRef.current);
-    await Bun.sleep(170);
+    await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
     restoreSpies(
       listen,
       command,
@@ -1878,8 +1973,8 @@ test.each([null, 'watched'] as const)(
         },
       },
     ]);
-    const controller = captureWithClient(client, () => useMarkSeasonWatched({ item }));
-    await controller.mutateAsync({ episodes: item.episodes!, watched: true });
+    const controller = captureWithClient(client, () => useSetEpisodesWatched(item));
+    await controller.mutateAsync({ episodes: item.episodes!, watched: true, seasonAction: true });
     expect(mark).toHaveBeenCalledWith(item, item.episodes, true);
     expect(client.getQueryData(railKey)).toEqual([]);
     for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
@@ -2133,6 +2228,32 @@ test.each(['empty', 'resume', 'offline'] as const)(
   },
 );
 
+test.each([false, true])(
+  'Resume rail requests progress only while cold (cached=%s)',
+  async (cached) => {
+    const client = createClient();
+    const day = '2026-07-01';
+    const dayMs = Date.UTC(2026, 6, 1);
+    const queryKey = resumeRailQueryKey(day);
+    if (cached) client.setQueryData(queryKey, []);
+    captureWithClient(client, () => useResumeRail(day, dayMs));
+    const query = client.getQueryCache().find<ResumeRailEntry[]>({ queryKey });
+    if (!query) throw new Error('Resume rail query missing');
+    const fetchRail = spyOn(api, 'getResumeRail').mockResolvedValue([]);
+    try {
+      const observer = new QueryObserver(
+        client,
+        query.options as QueryObserverOptions<ResumeRailEntry[]>,
+      );
+      await observer.refetch();
+      expect(fetchRail).toHaveBeenCalledTimes(1);
+      expect(fetchRail.mock.calls[0][2] === undefined).toBe(cached);
+    } finally {
+      fetchRail.mockRestore();
+    }
+  },
+);
+
 test('Continue Watching hides only the actively playing row', () => {
   const row = {
     id: 'tt1',
@@ -2161,6 +2282,57 @@ test('Continue Watching hides only the actively playing row', () => {
       { id: 'tt1', type: 'movie' },
     ),
   ).toBe(true);
+});
+
+test('Continue Watching keeps a title hidden when Undo and its refresh fail', async () => {
+  const client = createClient();
+  const railKey = resumeRailQueryKey('2026-07-01');
+  const row = {
+    id: 'dismissed-title',
+    type_: 'movie',
+    title: 'Dismissed title',
+    position: 10,
+    duration: 100,
+    last_watched: 1,
+  };
+  client.setQueryData(railKey, [{ row }]);
+  const refresh = mock(() => Promise.resolve<ResumeRailEntry[]>([]));
+  const observer = new QueryObserver(client, {
+    queryKey: railKey,
+    queryFn: refresh,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  const write = spyOn(api, 'setContinueWatchingDismissed')
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error('Undo write failed'));
+  const notice = spyOn(toast, 'success').mockReturnValue('dismissed-notice');
+  const error = spyOn(toast, 'error').mockReturnValue('undo-error');
+  try {
+    const removal = captureWithClient(client, () =>
+      useRemoveFromContinueWatching({ itemId: row.id, mediaType: row.type_ }),
+    );
+    await removal.mutateAsync();
+    expect(client.getQueryData(railKey)).toEqual([]);
+    const action = notice.mock.calls[0]?.[1]?.action;
+    if (!action || typeof action !== 'object' || !('onClick' in action)) {
+      throw new Error('Missing Continue Watching Undo');
+    }
+    refresh.mockRejectedValueOnce(new Error('Rail refresh failed'));
+    action.onClick({});
+    await Bun.sleep(0);
+
+    expect(write).toHaveBeenLastCalledWith(row.id, row.type_, false);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledWith('Could not restore Continue Watching');
+    expect(observer.getCurrentResult().isError).toBe(true);
+    expect(client.getQueryData(railKey)).toEqual([]);
+  } finally {
+    unsubscribe();
+    client.clear();
+    restoreSpies(write, notice, error);
+  }
 });
 
 // Details renders through its route so nested player-session context resolves like the app's.
@@ -2278,6 +2450,50 @@ test.each(['pending', 'error', 'enabled', 'disabled'] as const)(
 );
 
 test.each([
+  ['movie', 'movie'],
+  ['series', 'anime'],
+] as const)('Anime-classified %s details open the %s stream namespace', (type, expected) => {
+  const restoreWindow = stubLocation(`/details/${type}/tt2293640`);
+  const initialState = react.useState;
+  let target: unknown;
+  const state = spyOn(react, 'useState').mockImplementation((initial: unknown) => {
+    const result = initialState(initial);
+    return initial === null
+      ? [
+          result[0],
+          (next: unknown) => {
+            target = next;
+          },
+        ]
+      : result;
+  });
+  try {
+    const episode = { id: 'tt2293640:1:1', season: 1, episode: 1 };
+    const [controller] = captureRenderEffects(() =>
+      captureWithClient(testClient(), () =>
+        detailsSelector.useDetailsStreamSelector({
+          item: { id: 'tt2293640', title: 'Minions', type, isAnime: true, episodes: [episode] },
+          isPlaceholderData: false,
+          baseRouteType: type,
+          baseRouteId: 'tt2293640',
+          locationState: undefined,
+          detailsEntryKey: 'anime-namespace',
+          spoilerProtection: false,
+          titleProgress: undefined,
+        }),
+      ),
+    );
+    if (type === 'movie') controller.handleWatchMovie();
+    else controller.openEpisodeStreamSelector(episode);
+    expect(target).toMatchObject({ type: expected });
+  } finally {
+    capturedEffects = null;
+    state.mockRestore();
+    restoreWindow();
+  }
+});
+
+test.each([
   { reopen: false, search: false },
   { reopen: true, search: false },
   { reopen: false, search: true },
@@ -2388,7 +2604,7 @@ test.each([
 test('Incomplete Search results remain retryable', () => {
   const client = createClient();
   const options = searchCatalogQueryOptions(
-    { query: 'dune', type: 'movie', feed: 'popular' },
+    { query: 'dune', type: 'movie', feed: 'popular', genres: [] },
     2026,
   );
   client.setQueryData(options.queryKey, {
@@ -2404,6 +2620,7 @@ test('Incomplete Search results remain retryable', () => {
   });
   const markup = renderPage(Search, '/search?q=dune&type=movie', client);
   expect(markup).toContain('Retry missing results');
+  expect(markup).not.toMatch(/\stitle=/);
   expect(markup).toContain('Some sources didn');
   const retry = Array.from(markup.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)).find(([button]) =>
     button.includes('Retry missing results'),
@@ -2435,37 +2652,50 @@ test('Calendar keeps upcoming placeholders only for the same watched filter', ()
   expect(placeholder(query.queryKey)).toEqual(previous);
 });
 
-test('Leaving a calendar range cancels its native request', async () => {
-  const client = createClient();
-  markupWithClient(client, <Calendar />, '/calendar?month=2026-07');
-  const query = client
-    .getQueryCache()
-    .find<CalendarSchedule>({ queryKey: ['calendar-events'], exact: false });
-  if (!query) throw new Error('Calendar query missing');
-  const response = Promise.withResolvers<CalendarSchedule>();
-  const invoke = mock((command: string, _args: { requestId: string }) =>
-    command === 'get_calendar_events' ? response.promise : Promise.resolve(),
-  );
-  const restore = stubGlobal('window', {
-    __TAURI_INTERNALS__: { invoke, transformCallback: () => 1 },
-  });
-  const observer = new QueryObserver(
-    client,
-    query.options as QueryObserverOptions<CalendarSchedule>,
-  );
-  const stop = observer.subscribe(() => {});
-  try {
-    const requestId = invoke.mock.calls.find(([command]) => command === 'get_calendar_events')?.[1]
-      .requestId;
-    expect(requestId).toEqual(expect.any(String));
-    stop();
-    expect(invoke).toHaveBeenLastCalledWith('cancel_stream_request', { requestId }, undefined);
-  } finally {
-    stop();
-    response.resolve({ trackedCount: 0, missingCount: 0, days: [], upcoming: [] });
-    restore();
-  }
-});
+test.each([false, true])(
+  'Calendar cancellation preserves optional progress (cached=%s)',
+  async (cached) => {
+    const client = createClient();
+    markupWithClient(client, <Calendar />, '/calendar?month=2026-07');
+    const query = client
+      .getQueryCache()
+      .find<CalendarSchedule>({ queryKey: ['calendar-events'], exact: false });
+    if (!query) throw new Error('Calendar query missing');
+    if (cached) {
+      client.setQueryData(
+        query.queryKey,
+        { trackedCount: 0, missingCount: 0, days: [], upcoming: [] },
+        {
+          updatedAt: 0,
+        },
+      );
+    }
+    const response = Promise.withResolvers<CalendarSchedule>();
+    const invoke = mock((command: string, _args: { requestId: string; onCached?: unknown }) =>
+      command === 'get_calendar_events' ? response.promise : Promise.resolve(),
+    );
+    const restore = stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1 },
+    });
+    const observer = new QueryObserver(
+      client,
+      query.options as QueryObserverOptions<CalendarSchedule>,
+    );
+    const stop = observer.subscribe(() => {});
+    try {
+      const args = invoke.mock.calls.find(([command]) => command === 'get_calendar_events')?.[1];
+      const requestId = args?.requestId;
+      expect(requestId).toEqual(expect.any(String));
+      expect(args?.onCached === undefined).toBe(cached);
+      stop();
+      expect(invoke).toHaveBeenLastCalledWith('cancel_stream_request', { requestId }, undefined);
+    } finally {
+      stop();
+      response.resolve({ trackedCount: 0, missingCount: 0, days: [], upcoming: [] });
+      restore();
+    }
+  },
+);
 
 test('IPC progress skips channels in preview and ignores late desktop snapshots', async () => {
   const progress = mock((_snapshot: number) => {});
@@ -2516,7 +2746,10 @@ test('Calendar keeps valid releases visible when a cached date is invalid', () =
   client.setQueryData<CalendarSchedule>(query.queryKey, {
     trackedCount: 2,
     missingCount: 0,
-    days: [{ date: valid.releaseDate, events: [valid] }],
+    days: [
+      { date: valid.releaseDate, events: [valid] },
+      { date: '2026-07-32', events: [{ ...valid, seriesTitle: 'Invalid month release' }] },
+    ],
     upcoming: [
       valid,
       {
@@ -2529,8 +2762,9 @@ test('Calendar keeps valid releases visible when a cached date is invalid', () =
     ],
   });
   const markup = markupWithClient(client, <Calendar />, route);
-  expect(markup).toContain('Valid release');
+  expect(markup).toContain('aria-label="Valid release — Movie — Sunday, July 12, 2026"');
   expect(markup).not.toContain('Invalid release');
+  expect(markup).not.toContain('Invalid month release');
 });
 
 const ADD_TITLES_PROPS = {
@@ -2539,6 +2773,21 @@ const ADD_TITLES_PROPS = {
   returnFocusRef: { current: null },
 };
 const AddTitlesFixture = () => <AddTitlesDialog {...ADD_TITLES_PROPS} />;
+
+test('Optimistic library removal leaves unrelated filtered snapshots fresh at their original time', () => {
+  const client = createClient();
+  const affectedKey = profileLibraryQueryKey({ query: 'saved' });
+  const otherKey = profileLibraryQueryKey({ query: 'other' });
+  const items = [{ id: 'saved', title: 'Saved', type: 'movie' }];
+  client.setQueryData(affectedKey, { items, allIds: ['saved'] });
+  client.setQueryData(otherKey, { items: [], allIds: ['other'] }, { updatedAt: 123 });
+
+  expect(removeCachedProfileLibraryItems(client, new Set(['saved']))).toEqual([
+    { queryKey: affectedKey, snapshot: items, allIds: ['saved'] },
+  ]);
+  expect(client.getQueryData(affectedKey)).toEqual({ items: [], allIds: [] });
+  expect(client.getQueryState(otherKey)?.dataUpdatedAt).toBe(123);
+});
 
 test.each([false, true])(
   'Add Titles keeps cached rows available after a refresh failure (cached=%s)',
@@ -2683,7 +2932,7 @@ test.each(['library', 'discover'])(
 );
 
 test.each([false, true])(
-  'Details hero renders writer, country and awards facts only when metadata provides them (populated=%s)',
+  'Details hero renders country and awards facts only when metadata provides them (populated=%s)',
   (populated) => {
     const client = testClient(false);
     const id = 'details-credits-test';
@@ -2694,11 +2943,8 @@ test.each([false, true])(
       isAnime: true,
       displayYear: '1999',
       runtime: '2h 16m',
-      cast: ['Actor One', 'Actor Two', 'Actor Three', 'Actor Four', 'Actor Five'],
-      directors: ['Lana Wachowski', 'Lilly Wachowski'],
       ...(populated
         ? {
-            writers: ['Writer One', 'Writer Two'],
             country: 'United States',
             awards: 'Won 4 Oscars. 42 wins & 52 nominations total',
           }
@@ -2721,22 +2967,17 @@ test.each([false, true])(
       renderDialogPortal = false;
     }
 
-    expect(markup).toContain('Starring');
-    expect(markup).toContain('Directors');
-    expect(markup).toContain('aria-label="Full cast"');
-    expect(markup).toContain('>+1</button>');
-    expect(markup).toContain('href="/search?q=Lilly%20Wachowski"');
+    expect(markup).not.toContain('Starring');
+    expect(markup).not.toContain('Directors');
+    expect(markup).not.toContain('Writers');
+    expect(markup).not.toContain('aria-label="Full cast"');
     expect(markup).not.toContain('Next: Episode');
     if (populated) {
-      expect(markup).toContain('Writers');
-      expect(markup).toContain('href="/search?q=Writer%20One"');
       expect(markup).toContain('United States');
       expect(markup).toContain('Won 4 Oscars');
       expect(markup).toContain('>Awards: </span>');
     } else {
-      expect(markup).not.toContain('Writers');
       expect(markup).not.toContain('United States');
-      expect(markup).not.toContain('Writer One');
       expect(markup).not.toContain('Won 4 Oscars');
       expect(markup).not.toContain('>Awards: </span>');
     }
@@ -3212,68 +3453,73 @@ test('An active native read recovers on reconnect after exhausting its offline r
   }
 });
 
-test('Discovery changes detach stale prefetches without breaking current single-flight', async () => {
-  const client = createClient();
-  const mediaId = 'prefetch-generation-fixture';
-  const detailsKey = detailsCardQueryKey('movie', mediaId);
-  const progressKey = titleWatchProgressQueryKey(mediaId);
-  const bundles = [
-    Promise.withResolvers<DetailsPrefetchBundle>(),
-    Promise.withResolvers<DetailsPrefetchBundle>(),
-  ];
-  let bundleCall = 0;
-  const fetchBundle = spyOn(api, 'getDetailsPrefetchBundle').mockImplementation(
-    () => bundles[bundleCall++]!.promise,
-  );
-  const bundleFor = (title: string, ceiling: number): DetailsPrefetchBundle => ({
-    details: { id: mediaId, type: 'movie', title },
-    progress: {
-      episodeProgress: {},
-      watchedEpisodeCeiling: ceiling ? { '1': ceiling } : {},
-    },
-  });
-  const prefetch = () =>
-    prefetchDetailsRouteData(client, { mediaId, mediaType: 'movie', warmChunk: false });
-  const settled: Promise<unknown>[] = [];
-  try {
-    prefetch();
-    const firstPending = pendingDetailsPrefetch('movie', mediaId);
-    expect(firstPending).toBeDefined();
-    settled.push(firstPending!);
-    prefetch();
-    expect(fetchBundle).toHaveBeenCalledTimes(1);
-    expect(pendingDetailsPrefetch('movie', mediaId)).toBe(firstPending);
+test.each(['registry', 'manifest'] as const)(
+  'Discovery changes detach stale prefetches without breaking current single-flight (%s)',
+  async (source) => {
+    const client = createClient();
+    const mediaId = 'prefetch-generation-fixture';
+    const detailsKey = detailsCardQueryKey('movie', mediaId);
+    const progressKey = titleWatchProgressQueryKey(mediaId);
+    const bundles = [
+      Promise.withResolvers<DetailsPrefetchBundle>(),
+      Promise.withResolvers<DetailsPrefetchBundle>(),
+    ];
+    let bundleCall = 0;
+    const fetchBundle = spyOn(api, 'getDetailsPrefetchBundle').mockImplementation(
+      () => bundles[bundleCall++]!.promise,
+    );
+    const bundleFor = (title: string, ceiling: number): DetailsPrefetchBundle => ({
+      details: { id: mediaId, type: 'movie', title },
+      progress: {
+        episodeProgress: {},
+        watchedEpisodeCeiling: ceiling ? { '1': ceiling } : {},
+      },
+    });
+    const prefetch = () =>
+      prefetchDetailsRouteData(client, { mediaId, mediaType: 'movie', warmChunk: false });
+    const settled: Promise<unknown>[] = [];
+    try {
+      prefetch();
+      const firstPending = pendingDetailsPrefetch('movie', mediaId);
+      expect(firstPending).toBeDefined();
+      settled.push(firstPending!);
+      prefetch();
+      expect(fetchBundle).toHaveBeenCalledTimes(1);
+      expect(pendingDetailsPrefetch('movie', mediaId)).toBe(firstPending);
 
-    await invalidateDiscoveryQueries(client);
-    expect(pendingDetailsPrefetch('movie', mediaId)).toBeUndefined();
+      await (source === 'manifest'
+        ? invalidateAddonCapabilityQueries(client, true)
+        : invalidateDiscoveryQueries(client));
+      expect(pendingDetailsPrefetch('movie', mediaId)).toBeUndefined();
 
-    prefetch();
-    const secondPending = pendingDetailsPrefetch('movie', mediaId);
-    expect(secondPending).toBeDefined();
-    settled.push(secondPending!);
-    expect(secondPending).not.toBe(firstPending);
-    prefetch();
-    expect(fetchBundle).toHaveBeenCalledTimes(2);
-    expect(pendingDetailsPrefetch('movie', mediaId)).toBe(secondPending);
+      prefetch();
+      const secondPending = pendingDetailsPrefetch('movie', mediaId);
+      expect(secondPending).toBeDefined();
+      settled.push(secondPending!);
+      expect(secondPending).not.toBe(firstPending);
+      prefetch();
+      expect(fetchBundle).toHaveBeenCalledTimes(2);
+      expect(pendingDetailsPrefetch('movie', mediaId)).toBe(secondPending);
 
-    bundles[0]!.resolve(bundleFor('Old provider', 2));
-    expect(await firstPending).toBeUndefined();
-    expect(client.getQueryData(detailsKey)).toBeUndefined();
-    expect(client.getQueryData(progressKey)).toBeUndefined();
-    expect(pendingDetailsPrefetch('movie', mediaId)).toBe(secondPending);
+      bundles[0]!.resolve(bundleFor('Old provider', 2));
+      expect(await firstPending).toBeUndefined();
+      expect(client.getQueryData(detailsKey)).toBeUndefined();
+      expect(client.getQueryData(progressKey)).toBeUndefined();
+      expect(pendingDetailsPrefetch('movie', mediaId)).toBe(secondPending);
 
-    const fresh = bundleFor('New provider', 4);
-    bundles[1]!.resolve(fresh);
-    expect(await secondPending).toEqual(fresh);
-    expect(client.getQueryData(detailsKey)).toEqual(fresh.details);
-    expect(client.getQueryData(progressKey)).toEqual(fresh.progress);
-    expect(pendingDetailsPrefetch('movie', mediaId)).toBeUndefined();
-  } finally {
-    for (const deferred of bundles) deferred.resolve(bundleFor('Cleanup', 0));
-    await Promise.allSettled(settled);
-    fetchBundle.mockRestore();
-  }
-});
+      const fresh = bundleFor('New provider', 4);
+      bundles[1]!.resolve(fresh);
+      expect(await secondPending).toEqual(fresh);
+      expect(client.getQueryData(detailsKey)).toEqual(fresh.details);
+      expect(client.getQueryData(progressKey)).toEqual(fresh.progress);
+      expect(pendingDetailsPrefetch('movie', mediaId)).toBeUndefined();
+    } finally {
+      for (const deferred of bundles) deferred.resolve(bundleFor('Cleanup', 0));
+      await Promise.allSettled(settled);
+      fetchBundle.mockRestore();
+    }
+  },
+);
 
 const SECTION_ITEM = {
   id: 'tt0944947',
@@ -3436,6 +3682,7 @@ test('Title action menus handle normal, disabled and keep-open actions', async (
   const rows = menu.props.children;
   const markup = renderToStaticMarkup(menu);
   expect(markup).toContain('href="/details/series/title"');
+  expect(rows[0]!.props.className).toContain('min-h-8');
   rows[0]!.props.onClick(event);
   expect(onSelect).toHaveBeenCalledWith(event);
   expect(onAction).toHaveBeenCalledTimes(1);
@@ -3660,7 +3907,7 @@ test('Collection shortcuts only act within the focused collection', () => {
   const state = mockInitialState(false, true);
   const trigger = {} as HTMLButtonElement;
   function Collection() {
-    useCollectionSelection(['title'], ['title'], true, false).triggerRef.current = trigger;
+    useCollectionSelection(['title'], ['title'], false).triggerRef.current = trigger;
     return null;
   }
   const cleanups: (() => void)[] = [];
@@ -3714,7 +3961,8 @@ test('Save picker distinguishes saved lists and names each membership action', (
   expect(markup).toContain('aria-label="Add to Watch later"');
   expect(markup).toContain('Added · 12 titles');
   expect(markup).toContain('>3 titles<');
-  expect(markup).toContain('title="Weekend cinema"');
+  expect(markup).toContain('>Weekend cinema<');
+  expect(markup).not.toMatch(/\stitle=/);
 });
 
 const bulkListItem = (id: string): MediaItem => ({ id, type: 'movie', title: id });

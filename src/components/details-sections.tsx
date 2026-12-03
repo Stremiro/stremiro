@@ -1,7 +1,7 @@
 import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from 'react';
 import { CalendarClock, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Link } from 'react-router';
 import { toast } from 'sonner';
-import { CreditLink } from '@/components/details-credits';
 import { RemoteImage } from '@/components/remote-image';
 import {
   DRAG_SCROLL_CLASS,
@@ -22,6 +22,17 @@ import { cn, scrollBehavior } from '@/lib/utils';
 // Link validation re-reads the cached credits, so it must use the query's media type.
 export const creditsMediaType = ({ type, isAnime }: Pick<MediaDetails, 'type' | 'isAnime'>) =>
   type !== 'movie' && isAnime ? 'anime' : type;
+
+function CreditLink({ name }: { name: string }) {
+  return (
+    <Link
+      to={`/search?q=${encodeURIComponent(name)}`}
+      className='rounded-sm font-medium text-white/90 decoration-white/30 underline-offset-4 transition-colors hover:text-white hover:underline focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/40'
+    >
+      {name}
+    </Link>
+  );
+}
 
 function ExternalLink({
   item,
@@ -153,10 +164,7 @@ function People({ people, characters }: Pick<TitleCredits, 'people'> & { charact
               />
             </div>
             <div className='min-w-0 space-y-0.5 px-0.5 text-[13px] leading-5'>
-              <p
-                title={person.name}
-                className='line-clamp-2 break-words font-medium text-white/85 transition-colors duration-150 group-hover/person:text-white motion-reduce:transition-none'
-              >
+              <p className='line-clamp-2 break-words font-medium text-white/85 transition-colors duration-150 group-hover/person:text-white motion-reduce:transition-none'>
                 {characters ? person.name : <CreditLink name={person.name} />}
               </p>
               {person.character && (

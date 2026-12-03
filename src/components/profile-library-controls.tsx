@@ -17,7 +17,7 @@ import {
 
 import { type RefObject, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { CompactFloatingBar } from '@/components/compact-floating-bar';
-import { CreateListDialog, warmListEditorDialog } from '@/components/list/list-editor-dialog';
+import { CreateListDialog } from '@/components/list/list-editor-dialog';
 import { ListIconTile } from '@/components/list/list-icons';
 import { RetryBanner } from '@/components/retry-banner';
 import { WatchStatusIcon } from '@/components/watch-status-icon';
@@ -306,7 +306,7 @@ export function LibraryToolbar({
         <button
           type='button'
           onClick={returnToFilters}
-          title='Back to library filters'
+          aria-label={search ? `Back to library filters: ${search}` : 'Back to library filters'}
           className={cn(
             'flex h-full min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-left text-[13px] text-zinc-300 transition-colors duration-150 hover:bg-white/[0.05] hover:text-white motion-reduce:transition-none',
             LIBRARY_FOCUS_RING_CLASS,
@@ -317,10 +317,7 @@ export function LibraryToolbar({
           <ArrowUp aria-hidden='true' className='h-3 w-3 shrink-0 text-zinc-500' />
         </button>
         {filterSummary && (
-          <span
-            title={filterSummary}
-            className='accent-lattice-soft hidden max-w-[40%] truncate rounded-md border px-2 py-1 text-[11px] sm:inline'
-          >
+          <span className='accent-lattice-soft hidden max-w-[40%] truncate rounded-md border px-2 py-1 text-[11px] sm:inline'>
             {filterSummary}
           </span>
         )}
@@ -330,7 +327,6 @@ export function LibraryToolbar({
             size='icon'
             variant='ghost'
             aria-label='Reset library filters'
-            title='Reset library filters'
             onClick={() => {
               returnToFilters();
               onReset();
@@ -386,7 +382,6 @@ function FilterMenuItem({
 export function useCollectionSelection(
   ids: string[],
   visibleIds: string[],
-  active: boolean,
   busy: boolean,
   dialogOpen = false,
   fallbackFocusRef?: RefObject<HTMLElement | null>,
@@ -400,28 +395,22 @@ export function useCollectionSelection(
     setSelectedIds(new Set());
     anchorRef.current = null;
   }, []);
-  const selectAll = useCallback(
-    (selected: string[]) => {
-      if (!busy && !selectAllDisabled)
-        setSelectedIds((current) => new Set([...current, ...selected]));
-    },
-    [busy, selectAllDisabled],
-  );
-  const invert = useCallback(
-    (targets: string[]) => {
-      if (busy || selectAllDisabled) return;
-      anchorRef.current = null;
-      setSelectedIds((current) => {
-        const next = new Set(current);
-        for (const id of new Set(targets)) {
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-        }
-        return next;
-      });
-    },
-    [busy, selectAllDisabled],
-  );
+  const selectAll = useCallback(() => {
+    if (!busy && !selectAllDisabled)
+      setSelectedIds((current) => new Set([...current, ...visibleIds]));
+  }, [busy, selectAllDisabled, visibleIds]);
+  const invert = useCallback(() => {
+    if (busy || selectAllDisabled) return;
+    anchorRef.current = null;
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const id of new Set(visibleIds)) {
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }, [busy, selectAllDisabled, visibleIds]);
   const exit = useCallback(() => {
     setSelectionMode(false);
     clear();
@@ -434,11 +423,6 @@ export function useCollectionSelection(
   }, [clear, fallbackFocusRef]);
   useEffect(() => {
     if (!selectionMode || busy) return;
-    if (!active) {
-      setSelectionMode(false);
-      clear();
-      return;
-    }
     if (ids.length === 0) {
       exit();
       return;
@@ -448,7 +432,7 @@ export function useCollectionSelection(
       const next = new Set([...current].filter((id) => available.has(id)));
       return next.size === current.size ? current : next;
     });
-  }, [ids, active, busy, selectionMode, clear, exit]);
+  }, [ids, busy, selectionMode, exit]);
   useEffect(() => {
     if (!selectionMode || busy || dialogOpen) return;
     const handleKey = (event: KeyboardEvent) => {
@@ -468,12 +452,12 @@ export function useCollectionSelection(
       )
         return;
       event.preventDefault();
-      if (selectsAll) selectAll(visibleIds);
+      if (selectsAll) selectAll();
       else exit();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [selectionMode, busy, dialogOpen, exit, visibleIds, selectAll]);
+  }, [selectionMode, busy, dialogOpen, exit, selectAll]);
   const toggle = useCallback(
     (id: string, shiftKey = false) => {
       if (busy) return;
@@ -496,6 +480,8 @@ export function useCollectionSelection(
   return {
     selectionMode,
     selectedIds,
+    allVisibleSelected:
+      selectionMode && visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id)),
     triggerRef,
     exit,
     toggle,
@@ -689,13 +675,12 @@ export function LibraryBulkActionBar({
   const statusHeadingId = useId();
   const listsHeadingId = useId();
   const {
-    data: allLists = [],
+    data: customLists = [],
     isPending: listsLoading,
     isError: listsError,
     isFetching: listsFetching,
     refetch: refetchLists,
   } = useListSummaries(undefined, { enabled: listsOpen });
-  const customLists = allLists;
   const selectedCount = selectedIds.length;
   const actionsDisabled = selectedCount === 0 || isBusy;
 
@@ -824,7 +809,6 @@ export function LibraryBulkActionBar({
                 type='button'
                 disabled={actionsDisabled}
                 className={BULK_MENU_ITEM_CLASS}
-                title={list.name}
                 onClick={() => {
                   setListsOpen(false);
                   void onBulkAddToList(list.id, list.name, selectedIds);
@@ -844,8 +828,6 @@ export function LibraryBulkActionBar({
             type='button'
             disabled={actionsDisabled}
             className={cn(BULK_MENU_ITEM_CLASS, 'mt-1 border-t border-white/[0.06]')}
-            onPointerEnter={warmListEditorDialog}
-            onFocus={warmListEditorDialog}
             onClick={() => {
               setListsOpen(false);
               setCreateListItemIds(selectedIds);

@@ -40,7 +40,6 @@ export function ScrollToTop() {
         inert={!visible || undefined}
         aria-hidden={!visible || undefined}
         aria-label='Back to top'
-        title='Back to top'
         onClick={() => {
           document.getElementById('app-main')?.focus({ preventScroll: true });
           window.scrollTo({ top: 0, behavior: scrollBehavior() });

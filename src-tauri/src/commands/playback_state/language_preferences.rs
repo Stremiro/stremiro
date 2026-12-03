@@ -6,7 +6,7 @@ use crate::commands::playback_preferences_commands::sanitize_language_pref;
 use crate::commands::{DurableStore, PlaybackLanguagePreferences};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use tauri::AppHandle;
 
 pub(super) const PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY: &str =
@@ -215,72 +215,155 @@ impl PlaybackStateService {
         }
         let store = self.open_state_store(app)?;
         let _state_file_guard = self.lock_state_file_write();
-        let mut preferences_index =
-            load_advisory_index(&store, PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY);
-        let now = crate::commands::now_unix_millis();
-        // Accepted keys merge into the sorted index once at the end instead
-        // of one shifting insert per row (imports can carry 10k entries).
-        let mut accepted = HashSet::new();
+        restore_title_language_preferences(&store, entries)
+    }
+}
 
-        let mut entries: Vec<_> = entries
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let (media_type, media_id) = key.split_once(':')?;
-                let scope_key = playback_title_scope_key(Some(media_type), Some(media_id))?;
-                Some((key != scope_key, key, scope_key, value))
-            })
-            .collect();
-        entries.sort_unstable_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+fn restore_title_language_preferences(
+    store: &DurableStore,
+    entries: HashMap<String, Value>,
+) -> Result<usize, String> {
+    let mut preferences_index = load_advisory_index(store, PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY);
+    let free_slots =
+        PLAYBACK_LANGUAGE_PREFERENCES_MAX_ENTRIES.saturating_sub(preferences_index.len());
+    let now = crate::commands::now_unix_millis();
+    let mut accepted = HashMap::new();
 
-        for (_, _, scope_key, value) in entries {
-            let Ok(snapshot) = serde_json::from_value::<PlaybackLanguagePreferencesSnapshot>(value)
-            else {
-                continue;
-            };
-            let preferred_audio_language =
-                sanitize_language_pref(snapshot.preferred_audio_language.as_deref(), false);
-            let preferred_subtitle_language =
-                sanitize_language_pref(snapshot.preferred_subtitle_language.as_deref(), true);
-            if preferred_audio_language.is_none() && preferred_subtitle_language.is_none() {
-                continue;
-            }
-            if accepted.contains(&scope_key)
-                || load_playback_language_preferences_snapshot(&store, &scope_key).is_some_and(
-                    |local| {
-                        sanitize_language_pref(local.preferred_audio_language.as_deref(), false)
-                            .is_some()
-                            || sanitize_language_pref(
-                                local.preferred_subtitle_language.as_deref(),
-                                true,
-                            )
-                            .is_some()
-                    },
-                )
-            {
-                continue;
-            }
-            store.set(
-                playback_language_preferences_item_key(&scope_key),
-                json!(PlaybackLanguagePreferencesSnapshot {
+    let mut entries: Vec<_> = entries
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let (media_type, media_id) = key.split_once(':')?;
+            let scope_key = playback_title_scope_key(Some(media_type), Some(media_id))?;
+            Some((key != scope_key, key, scope_key, value))
+        })
+        .collect();
+    entries.sort_unstable_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+
+    for (_, _, scope_key, value) in entries {
+        let indexed = preferences_index.binary_search(&scope_key).is_ok();
+        if (!indexed && free_slots == 0) || accepted.contains_key(&scope_key) {
+            continue;
+        }
+        let Ok(snapshot) = serde_json::from_value::<PlaybackLanguagePreferencesSnapshot>(value)
+        else {
+            continue;
+        };
+        let preferred_audio_language =
+            sanitize_language_pref(snapshot.preferred_audio_language.as_deref(), false);
+        let preferred_subtitle_language =
+            sanitize_language_pref(snapshot.preferred_subtitle_language.as_deref(), true);
+        if preferred_audio_language.is_none() && preferred_subtitle_language.is_none() {
+            continue;
+        }
+        if load_playback_language_preferences_snapshot(store, &scope_key).is_some_and(|local| {
+            sanitize_language_pref(local.preferred_audio_language.as_deref(), false).is_some()
+                || sanitize_language_pref(local.preferred_subtitle_language.as_deref(), true)
+                    .is_some()
+        }) {
+            continue;
+        }
+        accepted.insert(
+            scope_key,
+            (
+                indexed,
+                PlaybackLanguagePreferencesSnapshot {
                     preferred_audio_language,
                     preferred_subtitle_language,
                     updated_at: snapshot.updated_at.min(now),
-                }),
-            );
-            accepted.insert(scope_key);
-        }
-
-        let imported = accepted.len();
-        if imported == 0 {
-            return Ok(0);
-        }
-        merge_sorted_unique(&mut preferences_index, accepted.into_iter().collect());
-        prune_language_preferences_index(&store, &mut preferences_index);
-        store.set(
-            PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY,
-            json!(preferences_index),
+                },
+            ),
         );
-        store.save()?;
-        Ok(imported)
+    }
+
+    if accepted.is_empty() {
+        return Ok(0);
+    }
+    // Repairs of existing keys use no slots. New keys compete only with other imports.
+    let limit = free_slots + accepted.values().filter(|(indexed, _)| *indexed).count();
+    let mut accepted: Vec<_> = accepted.into_iter().collect();
+    if limit < accepted.len() {
+        accepted.select_nth_unstable_by(
+            limit,
+            |(left_key, (left_indexed, left)), (right_key, (right_indexed, right))| {
+                (right_indexed, right.updated_at, right_key).cmp(&(
+                    left_indexed,
+                    left.updated_at,
+                    left_key,
+                ))
+            },
+        );
+        accepted.truncate(limit);
+    }
+    let imported = accepted.len();
+    let keys = accepted.into_iter().map(|(key, (_, snapshot))| {
+        store.set(
+            playback_language_preferences_item_key(&key),
+            json!(snapshot),
+        );
+        key
+    });
+    merge_sorted_unique(&mut preferences_index, keys.collect());
+    store.set(
+        PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY,
+        json!(preferences_index),
+    );
+    store.save()?;
+    Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_language_preferences_fills_capacity_without_evicting_local_choices() {
+        let fixture = crate::test_helpers::test_store();
+        let store = &fixture.store;
+        let preference =
+            |updated_at| json!({ "preferredAudioLanguage": "en", "updatedAt": updated_at });
+        let local: Vec<_> = (0..PLAYBACK_LANGUAGE_PREFERENCES_MAX_ENTRIES - 1)
+            .map(|number| format!("series:local-{number}"))
+            .collect();
+        for key in &local {
+            store.set(playback_language_preferences_item_key(key), preference(1));
+        }
+        store.set(PLAYBACK_LANGUAGE_PREFERENCES_INDEX_KEY, json!(local));
+
+        let imported = restore_title_language_preferences(
+            store,
+            HashMap::from([
+                ("series:older-backup".into(), preference(2)),
+                ("series:newer-backup".into(), preference(3)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(imported, 1);
+        assert!(local
+            .iter()
+            .all(|key| load_playback_language_preferences_snapshot(store, key).is_some()));
+        assert!(
+            load_playback_language_preferences_snapshot(store, "series:older-backup").is_none()
+        );
+        assert!(
+            load_playback_language_preferences_snapshot(store, "series:newer-backup").is_some()
+        );
+
+        store.set(
+            playback_language_preferences_item_key(&local[0]),
+            Value::Null,
+        );
+        assert_eq!(
+            restore_title_language_preferences(
+                store,
+                HashMap::from([
+                    (local[0].clone(), preference(2)),
+                    ("series:too-many".into(), preference(4)),
+                ])
+            )
+            .unwrap(),
+            1
+        );
+        assert!(load_playback_language_preferences_snapshot(store, &local[0]).is_some());
+        assert!(load_playback_language_preferences_snapshot(store, "series:too-many").is_none());
     }
 }

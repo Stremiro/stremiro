@@ -1,4 +1,4 @@
-import type { ShortcutRow } from '@/lib/shortcuts';
+import type { ShortcutRow } from '@/lib/player-keybindings';
 import { cn } from '@/lib/utils';
 
 const SHORTCUT_KEY_CLASS =

@@ -7,7 +7,7 @@ import {
   reconcileCollectionQueries,
   removeCachedContinueWatchingTitle,
   removeCachedProfileLibraryItems,
-  restoreCachedContinueWatchingTitle,
+  restoreCachedWatchHistory,
   setCachedLibraryMembership,
   setCachedWatchStatus,
   useIsItemInLibrary,
@@ -89,7 +89,7 @@ export function useDetailsWatchStatus(
     onError: (error, _status, context) => {
       if (context?.itemId !== undefined) {
         setCachedWatchStatus(queryClient, context.itemId, context.previousStatus ?? null);
-        restoreCachedContinueWatchingTitle(queryClient, context.continueWatching);
+        restoreCachedWatchHistory(queryClient, context.continueWatching);
         if (context.addedToLibrary) {
           setCachedLibraryMembership(queryClient, context.itemId, false);
         }

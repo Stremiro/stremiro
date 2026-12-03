@@ -292,6 +292,11 @@ export function getEpisodeTitle(title?: string | null, episode?: number): string
   return `Episode ${episode ?? ''}`.trimEnd();
 }
 
+/** Season heading — single owner for `Specials` vs `Season N`. */
+export function formatSeasonLabel(season: number): string {
+  return season === 0 ? 'Specials' : `Season ${season}`;
+}
+
 /** Compact `S1:E2` label — single owner for resume/player chrome. */
 export function formatSeasonEpisode(season?: number | null, episode?: number | null): string {
   if (typeof season !== 'number' || typeof episode !== 'number') return '';

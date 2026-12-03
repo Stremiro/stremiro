@@ -1,6 +1,6 @@
 use super::playback_state::PlaybackStateService;
 use super::store_helpers::{
-    library_item_key, load_index, load_library_index, load_library_map, load_watch_status_index,
+    library_item_key, load_index, load_library_ids, load_library_index, load_watch_status_index,
     merge_library_item, normalize_bulk_ids, normalize_library_item, normalize_watch_status,
     read_library_snapshot, read_watch_status_snapshot, remove_index_ids, retain_status_added_ids,
     LIBRARY_LAYOUT, WATCH_STATUS_LAYOUT,
@@ -69,7 +69,7 @@ pub(super) fn resolve_library_items(
     Ok(items)
 }
 
-fn read_library_selection(
+pub(super) fn read_library_selection(
     store: &DurableStore,
     index: Vec<String>,
     selected: &HashSet<&str>,
@@ -82,7 +82,7 @@ fn read_library_selection(
         let item = store.with_value(library_item_key(&stored_id), |value| {
             let value = value?;
             selected
-                .contains(value.get("id").or_else(|| value.get(0))?.as_str()?.trim())
+                .contains(super::store_helpers::raw_media_item_id(value)?.trim())
                 .then(|| MediaItem::deserialize(value).ok())
                 .flatten()
         });
@@ -189,10 +189,7 @@ pub async fn bulk_remove_from_library(app: AppHandle, ids: Vec<String>) -> Resul
 
 #[command]
 pub async fn get_library_ids(app: AppHandle) -> Result<Vec<String>, String> {
-    with_store(app, LIBRARY_STORE_FILE, |store| {
-        Ok(load_library_map(&store)?.into_keys().collect())
-    })
-    .await
+    with_store(app, LIBRARY_STORE_FILE, |store| load_library_ids(&store)).await
 }
 
 #[derive(Default, Deserialize)]
@@ -412,9 +409,12 @@ pub async fn get_watchlist(
                 .map(|(id, _)| id.as_str())
                 .collect();
             let items = read_library_selection(&store, index, &selected);
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
             let planned: Vec<_> = items.keys().map(String::as_str).collect();
             let started = service
-                .load_latest_resume_title_identities(app, &planned)?
+                .with_resume_store(app, |store| store.load_latest_title_identities(&planned))?
                 .into_iter()
                 .map(|title| title.id)
                 .collect();

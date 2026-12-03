@@ -1,5 +1,5 @@
 import { useHistoryPlayback } from '@/hooks/use-history-playback';
-import { useToggleEpisodeWatched } from '@/hooks/use-media-library';
+import { useSetEpisodesWatched } from '@/hooks/use-media-library';
 import type { WatchProgress } from '@/lib/api';
 import {
   formatWatchRemaining,
@@ -40,9 +40,8 @@ export function WatchProgressCard({
   const progress = progressPercent > 0 ? progressPercent : undefined;
 
   const mediaItem = watchProgressMediaItem(item);
-  const { mutate: setEpisodesWatched, isPending: episodeWatchedPending } = useToggleEpisodeWatched({
-    item: mediaItem,
-  });
+  const { mutate: setEpisodesWatched, isPending: episodeWatchedPending } =
+    useSetEpisodesWatched(mediaItem);
   // The S/E tag rides the poster badge (`subtitle`), so the meta line only
   // carries time left.
   const metaLine =

@@ -541,7 +541,8 @@ pub async fn get_data_stats(
 ) -> Result<DataStats, String> {
     playback_state
         .run_store_op(&app, |service, app| {
-            let (history_count, history_title_count) = service.resume_counts(app)?;
+            let (history_count, history_title_count) =
+                service.with_resume_store(app, |store| store.counts())?;
             let has_learned_playback_data = service.has_learned_playback_data(app)?;
 
             // Index headers alone answer the count — `load_*_map` parses every record

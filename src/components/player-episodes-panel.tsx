@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   CornerDownRight,
-  ListVideo,
   Play,
   X,
 } from 'lucide-react';
@@ -19,62 +18,26 @@ import {
   useState,
 } from 'react';
 import { EpisodeThumb } from '@/components/episode-thumb';
-import {
-  CHROME_CLOSE_BUTTON_CLASS,
-  CHROME_ICON_BUTTON_CLASS,
-  CHROME_ICON_CLASS,
-  CHROME_ICON_STROKE,
-} from '@/components/player-chrome-styles';
+import { CHROME_CLOSE_BUTTON_CLASS, CHROME_ICON_STROKE } from '@/components/player-chrome-styles';
 import { RetryBanner } from '@/components/retry-banner';
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuTrigger,
+  RadioDropdownItem,
 } from '@/components/ui/dropdown-menu';
 import { SearchInput } from '@/components/ui/search-input';
 import { focusedRowRange } from '@/components/window-virtualized-stack';
 import { EPISODE_SEARCH_MIN_COUNT, useEpisodeSearch } from '@/hooks/use-item-search';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDelayedUnmount } from '@/hooks/use-delayed-unmount';
-import { usePlayerKeymap, useSpoilerProtection } from '@/hooks/use-app-ui-preferences';
+import { useSpoilerProtection } from '@/hooks/use-app-ui-preferences';
 import { useLocalDay } from '@/hooks/use-local-day';
 import type { Episode, MediaDetails, TitleWatchProgress } from '@/lib/api';
-import { ariaKeyShortcuts, withShortcutHint } from '@/lib/player-keybindings';
 import { episodeMatchesCoordinates, isEpisodeSpoiler } from '@/lib/episode-stream-target';
 import { episodeProgressKey, getWatchProgressPercent } from '@/lib/history-playback';
 import { formatAirDate } from '@/lib/schedule-dates';
-import { cn, getEpisodeTitle, pluralize } from '@/lib/utils';
-
-interface PlayerEpisodesToggleButtonProps {
-  open: boolean;
-  onToggle: () => void;
-}
-
-export function PlayerEpisodesToggleButton({ open, onToggle }: PlayerEpisodesToggleButtonProps) {
-  const keymap = usePlayerKeymap();
-  return (
-    <button
-      type='button'
-      aria-label={open ? 'Close episodes panel' : 'Open episodes panel'}
-      aria-keyshortcuts={ariaKeyShortcuts(keymap, 'episodes')}
-      aria-expanded={open}
-      aria-controls={open ? 'player-episodes-panel' : undefined}
-      className={CHROME_ICON_BUTTON_CLASS}
-      title={withShortcutHint('Episodes', keymap, 'episodes')}
-      onClick={(e) => {
-        e.stopPropagation();
-        onToggle();
-      }}
-    >
-      <ListVideo
-        aria-hidden='true'
-        className={CHROME_ICON_CLASS}
-        strokeWidth={CHROME_ICON_STROKE}
-      />
-    </button>
-  );
-}
+import { cn, formatSeasonLabel, getEpisodeTitle, pluralize } from '@/lib/utils';
 
 interface PlayerEpisodesPanelProps {
   panelRef?: Ref<HTMLElement>;
@@ -103,10 +66,6 @@ const EPISODE_ROW_GAP_PX = 4;
 const SEASON_STEP_CLASS =
   'flex h-full w-7 cursor-pointer items-center justify-center text-zinc-400 outline-hidden transition-colors duration-120 not-aria-disabled:hover:bg-white/[0.04] not-aria-disabled:hover:text-white focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/30 aria-disabled:cursor-default aria-disabled:text-zinc-700 motion-reduce:transition-none';
 const EPISODE_LIST_VIRTUALIZE_THRESHOLD = 40;
-
-function formatSeasonLabel(season: number) {
-  return season === 0 ? 'Specials' : `Season ${season}`;
-}
 
 export function PlayerEpisodesPanel({
   panelRef,
@@ -390,7 +349,6 @@ export function PlayerEpisodesPanel({
                     ? 'text-zinc-300 group-hover/ep:text-white'
                     : 'text-zinc-100 group-hover/ep:text-white',
               )}
-              title={episodeTitle}
             >
               {episodeTitle}
             </h3>
@@ -400,7 +358,6 @@ export function PlayerEpisodesPanel({
                   'mt-0.5 line-clamp-2 text-[11.5px] leading-[15.5px]',
                   isSpoiler ? 'italic text-zinc-500' : 'text-zinc-400/90',
                 )}
-                title={isSpoiler ? undefined : ep.overview}
               >
                 {isSpoiler ? 'Description hidden to prevent spoilers.' : ep.overview}
               </p>
@@ -485,7 +442,6 @@ export function PlayerEpisodesPanel({
             onClick={onClose}
             aria-label='Close episodes panel'
             aria-keyshortcuts='Escape'
-            title='Close (Esc)'
             className={cn(CHROME_CLOSE_BUTTON_CLASS, 'h-7 w-7 rounded-md')}
           >
             <X aria-hidden='true' className='h-4 w-4' strokeWidth={CHROME_ICON_STROKE} />
@@ -533,24 +489,12 @@ export function PlayerEpisodesPanel({
                     {seasons.map(({ number: season, episodeCount: count }) => {
                       const isSelected = selectedSeason === season;
                       return (
-                        <DropdownMenuItem
+                        <RadioDropdownItem
                           key={season}
-                          role='menuitemradio'
-                          aria-checked={isSelected}
+                          checked={isSelected}
                           onSelect={() => onSeasonChange(season)}
-                          className={cn(
-                            'cursor-pointer gap-2 rounded-md py-1.5 pr-3 pl-2 text-[13px]',
-                            isSelected ? 'font-medium text-white' : 'text-zinc-300',
-                          )}
+                          className='gap-2 py-1.5 pr-3 pl-2 text-[13px]'
                         >
-                          <Check
-                            aria-hidden='true'
-                            className={cn(
-                              'h-4 w-4 shrink-0 text-(--accent-nav)',
-                              !isSelected && 'invisible',
-                            )}
-                            strokeWidth={CHROME_ICON_STROKE}
-                          />
                           <span className='flex-1'>{formatSeasonLabel(season)}</span>
                           {season === currentSeason && (
                             <span
@@ -560,7 +504,7 @@ export function PlayerEpisodesPanel({
                             />
                           )}
                           <span className='text-xs tabular-nums text-zinc-500'>{count}</span>
-                        </DropdownMenuItem>
+                        </RadioDropdownItem>
                       );
                     })}
                   </DropdownMenuContent>

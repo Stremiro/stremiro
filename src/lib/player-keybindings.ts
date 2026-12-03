@@ -1,4 +1,7 @@
-import type { ShortcutRow } from '@/lib/shortcuts';
+export interface ShortcutRow {
+  label: string;
+  keys: string[];
+}
 
 // Display order; ids mirror
 // `PLAYER_KEYBINDING_ACTIONS` in `src-tauri/src/commands/config_store/keybindings.rs`.
@@ -93,12 +96,6 @@ export function formatBindingKey(key: string): string {
   if (known) return known;
   if ([...key].length === 1 || /^f\d{1,2}$/.test(key)) return key.toUpperCase();
   return key.charAt(0).toUpperCase() + key.slice(1);
-}
-
-/** Primary key label for a control tooltip, e.g. `Mute (M)`; unbound actions get no hint. */
-export function withShortcutHint(text: string, keymap: PlayerKeymap, action: PlayerActionId) {
-  const primary = keymap.keys[action][0];
-  return primary === undefined ? text : `${text} (${formatBindingKey(primary)})`;
 }
 
 export function ariaKeyShortcuts(keymap: PlayerKeymap, action: PlayerActionId) {

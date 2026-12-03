@@ -68,7 +68,6 @@ function HeroCarouselIndicators({
       <button
         type='button'
         aria-label='Previous feature'
-        title='Previous feature'
         onClick={() => onStep(-1)}
         className={ARROW_BUTTON_CLASS_NAME}
       >
@@ -107,7 +106,6 @@ function HeroCarouselIndicators({
       <button
         type='button'
         aria-label='Next feature'
-        title='Next feature'
         onClick={() => onStep(1)}
         className={ARROW_BUTTON_CLASS_NAME}
       >
@@ -393,13 +391,12 @@ export function Hero({ items }: HeroProps) {
         handleStep(event.key === 'ArrowLeft' ? -1 : 1);
       }}
     >
-      <div className='hero-scroll-dim absolute inset-0 bg-black/60 pointer-events-none z-[5]' />
       <div
         aria-hidden='true'
         className='hero-scroll-dim absolute inset-0 pointer-events-none z-[5]'
         style={{
           background:
-            'radial-gradient(55% 38% at 50% 0%, rgb(var(--accent-art-rgb) / 0.10) 0%, transparent 70%)',
+            'radial-gradient(55% 38% at 50% 0%, rgb(var(--accent-art-rgb) / 0.10) 0%, transparent 70%), rgb(0 0 0 / 0.6)',
         }}
       />
 
@@ -422,25 +419,19 @@ export function Hero({ items }: HeroProps) {
               loading='eager'
               fetchPriority='high'
             />
-            {/* Grade: left readability, full-height lift, top titlebar fade. */}
-            <div className='absolute inset-0 bg-linear-to-r from-black/80 via-black/25 to-transparent' />
-            <div className='absolute inset-0 bg-linear-to-t from-black via-black/35 to-transparent' />
-            <div className='absolute inset-x-0 top-0 h-36 bg-linear-to-b from-black/70 to-transparent' />
-            {/* Bottom dissolve: multi-stop fade plus a faint accent haze. */}
+            {/* Single-layer scrim stack: bottom dissolve + accent haze, synopsis corner, top titlebar fade, left readability, full-height lift. */}
             <div
               aria-hidden='true'
-              className='absolute inset-x-0 bottom-0 h-56 pointer-events-none'
+              className='pointer-events-none absolute inset-0'
               style={{
-                background:
-                  'linear-gradient(to top, black 0%, rgb(0 0 0 / 0.72) 32%, rgb(0 0 0 / 0.26) 62%, transparent 100%)',
-              }}
-            />
-            <div
-              aria-hidden='true'
-              className='absolute inset-x-0 bottom-0 h-48 pointer-events-none'
-              style={{
-                background:
-                  'radial-gradient(62% 95% at 50% 118%, rgb(var(--accent-art-rgb) / 0.05) 0%, transparent 70%)',
+                background: [
+                  'radial-gradient(62% 28% at 50% 106%, rgb(var(--accent-art-rgb) / 0.05) 0%, transparent 70%)',
+                  'radial-gradient(44% 40% at 90% 80%, rgb(0 0 0 / 0.5) 0%, rgb(0 0 0 / 0.22) 50%, transparent 100%)',
+                  'linear-gradient(to top, black 0%, rgb(0 0 0 / 0.72) 12%, rgb(0 0 0 / 0.26) 24%, transparent 38%)',
+                  'linear-gradient(to bottom, rgb(0 0 0 / 0.7) 0%, transparent 144px)',
+                  'linear-gradient(to top, black 0%, rgb(0 0 0 / 0.35) 50%, transparent 100%)',
+                  'linear-gradient(to right, rgb(0 0 0 / 0.8) 0%, rgb(0 0 0 / 0.25) 50%, transparent 100%)',
+                ].join(', '),
               }}
             />
           </>
@@ -510,7 +501,6 @@ export function Hero({ items }: HeroProps) {
                       <Link
                         key={genre}
                         to={searchGenrePath(item.type, genre)}
-                        title={`Browse ${genre}`}
                         className={GENRE_LINK_CLASS}
                       >
                         <GenreIcon genre={genre} />
@@ -520,7 +510,7 @@ export function Hero({ items }: HeroProps) {
                   </div>
                 )}
                 {description && (
-                  <p className='mt-3 max-w-xl text-sm leading-[1.65] text-zinc-100/90 line-clamp-2 [text-shadow:0_1px_10px_rgba(0,0,0,0.75)] lg:hidden'>
+                  <p className='details-description-sheen mt-3 max-w-xl text-pretty text-[15px] leading-7 line-clamp-2 lg:hidden'>
                     {description}
                   </p>
                 )}
@@ -539,8 +529,8 @@ export function Hero({ items }: HeroProps) {
                       !isOnline || primaryPlayback.isResolvingPrimaryAction || undefined
                     }
                     aria-busy={primaryPlayback.isResolvingPrimaryAction || undefined}
-                    title={isOnline ? undefined : 'Reconnect to find streams'}
-                    className='h-11 min-w-[128px] gap-2 rounded-lg bg-white px-5 text-sm font-semibold tracking-tight text-black shadow-[0_1px_2px_rgb(0_0_0/0.35),0_6px_18px_-10px_rgb(255_255_255/0.16),inset_0_1px_0_rgb(255_255_255/0.9),inset_0_-1px_0_rgb(0_0_0/0.08)] transition-[background-color,box-shadow,opacity] duration-200 ease-out not-aria-disabled:hover:bg-zinc-100 not-aria-disabled:hover:shadow-[0_1px_2px_rgb(0_0_0/0.35),0_10px_26px_-10px_rgb(var(--accent-act-rgb)/0.28),inset_0_1px_0_rgb(255_255_255/0.95),inset_0_-1px_0_rgb(0_0_0/0.08)] not-aria-disabled:active:bg-zinc-200 focus-visible:ring-white/60 aria-disabled:cursor-default aria-disabled:opacity-80 motion-reduce:transition-none'
+                    aria-description={isOnline ? undefined : 'Reconnect to find streams'}
+                    className='play-action-primary h-11 min-w-[128px] gap-2 rounded-lg px-5 text-[15px] font-bold transition-[background-color,transform,opacity] duration-150 focus-visible:ring-white/60 aria-disabled:cursor-default aria-disabled:opacity-80 motion-reduce:transition-none'
                   >
                     {primaryPlayback.showResolvingFeedback ? (
                       <Loader2
@@ -555,16 +545,15 @@ export function Hero({ items }: HeroProps) {
                   <button
                     type='button'
                     aria-label={libraryActionLabel}
-                    title={libraryActionLabel}
                     aria-pressed={isInLibrary}
                     aria-busy={
                       (!libraryReady && !libraryError) || toggleLibrary.isPending || undefined
                     }
                     className={cn(
-                      'group/save flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition-[color,transform] duration-150 ease-out not-aria-disabled:active:scale-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100',
+                      'group/save action-accent-hover flex h-11 w-11 shrink-0 items-center justify-center rounded-lg transition-[color,transform] duration-150 ease-out not-aria-disabled:active:scale-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 aria-disabled:cursor-default motion-reduce:transition-none motion-reduce:active:scale-100',
                       isInLibrary
-                        ? 'text-white not-aria-disabled:hover:text-white/85'
-                        : 'text-white/75 not-aria-disabled:hover:text-white',
+                        ? 'text-white not-aria-disabled:hover:text-white'
+                        : 'text-white/80 not-aria-disabled:hover:text-white',
                     )}
                     // Guard, not `disabled` — disabling the focused button would blur it mid-click.
                     aria-disabled={!libraryReady || toggleLibrary.isPending || undefined}
@@ -589,7 +578,7 @@ export function Hero({ items }: HeroProps) {
 
               <div className='hidden w-[36%] max-w-md shrink-0 flex-col items-end text-right lg:flex'>
                 {description && (
-                  <p className='text-sm leading-[1.7] text-white/85 line-clamp-4 [text-shadow:0_1px_2px_rgba(0,0,0,0.9),0_2px_16px_rgba(0,0,0,0.7)]'>
+                  <p className='details-description-sheen text-pretty text-[15px] leading-7 line-clamp-4'>
                     {description}
                   </p>
                 )}

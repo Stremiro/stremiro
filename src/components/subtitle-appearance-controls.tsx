@@ -24,12 +24,11 @@ interface SubtitleAppearancePatch {
 
 // One geometry for the two pickers and the B/I toggles — the row reads as a single strip.
 const CONTROL_CLASS =
-  'flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-lg border border-white/[0.09] bg-white/[0.03] text-zinc-400 shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] transition-colors duration-150 hover:border-white/[0.15] hover:bg-white/[0.07] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:cursor-wait disabled:opacity-35 motion-reduce:transition-none';
-const CONTROL_OPEN_CLASS = 'border-white/[0.16] bg-white/[0.08] text-white hover:bg-white/[0.08]';
-const CONTROL_PRESSED_CLASS =
-  'border-white/[0.18] bg-white/[0.12] text-white hover:bg-white/[0.15] hover:text-white';
+  'flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-[#0c0c0f] text-[13px] text-zinc-300 transition-colors duration-150 hover:border-white/[0.17] hover:bg-[#141418] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:cursor-wait disabled:opacity-35 motion-reduce:transition-none';
+const CONTROL_OPEN_CLASS = 'border-white/[0.2] bg-[#141418] text-white';
+const CONTROL_PRESSED_CLASS = 'border-white/[0.2] bg-white/[0.1] text-white hover:bg-white/[0.12]';
 const LIST_ITEM_CLASS =
-  'flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-left transition-colors duration-150 hover:bg-white/[0.07] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--accent-nav) motion-reduce:transition-none';
+  'flex min-w-0 cursor-pointer items-center gap-1.5 rounded-sm px-2 text-left transition-colors duration-100 hover:bg-white/[0.05] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-(--accent-nav) motion-reduce:transition-none';
 
 function previewStyle(
   font: SubtitleFont,
@@ -82,7 +81,7 @@ function OptionList<Value extends string>({
     <div
       role='group'
       aria-label={label}
-      className='player-menu-swap scrollbar-hide grid max-h-32 grid-cols-2 gap-0.5 overflow-y-auto rounded-lg border border-white/[0.07] bg-black/25 p-1'
+      className='player-menu-swap scrollbar-hide grid max-h-32 grid-cols-2 gap-0.5 overflow-y-auto rounded-md border border-white/[0.07] bg-[#0c0c0f] p-1'
     >
       {options.map((option) => {
         const isSelected = option.value === value;
@@ -96,7 +95,7 @@ function OptionList<Value extends string>({
             className={cn(
               LIST_ITEM_CLASS,
               'h-8 text-[13px]',
-              isSelected ? 'bg-white/[0.1] text-white' : 'text-zinc-300',
+              isSelected ? 'bg-white/[0.07] text-white' : 'text-zinc-300',
             )}
           >
             <Check
@@ -137,7 +136,6 @@ function SubtitleSelect<Value extends string>({
           <button
             type='button'
             aria-label={`${ariaLabel}: ${valueLabel}`}
-            title={valueLabel}
             disabled={disabled}
             className='flex h-10 w-full min-w-0 items-center gap-2 rounded-md border border-white/[0.09] bg-[#0c0c0f] px-3 text-left text-[13.5px] font-medium text-zinc-200 transition-colors hover:border-white/[0.17] hover:bg-[#141418] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--accent-nav) disabled:opacity-40 data-[state=open]:border-white/[0.2] data-[state=open]:bg-[#141418] motion-reduce:transition-none'
           >
@@ -226,7 +224,7 @@ export function SubtitleAppearanceControls({
       onClick={() => toggle(target)}
       className={cn(
         CONTROL_CLASS,
-        'h-8 min-w-0 justify-between border-transparent bg-white/[0.06] pl-3 pr-1.5 text-[13px] text-zinc-100',
+        'min-w-0 justify-between pl-2.5 pr-1.5 text-zinc-100',
         menuOpen && menu === target && CONTROL_OPEN_CLASS,
       )}
     >
@@ -265,11 +263,7 @@ export function SubtitleAppearanceControls({
       onClick={() => onPatch(patch)}
       className={
         compact
-          ? cn(
-              CONTROL_CLASS,
-              'size-8 border-transparent bg-white/[0.06] text-[13px]',
-              pressed && CONTROL_PRESSED_CLASS,
-            )
+          ? cn(CONTROL_CLASS, 'w-8', pressed && CONTROL_PRESSED_CLASS)
           : cn(
               'flex size-10 items-center justify-center text-[14px] text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-(--accent-nav) disabled:opacity-40 motion-reduce:transition-none',
               pressed && 'bg-(--accent-nav)/16 text-white',
@@ -352,7 +346,7 @@ export function SubtitleAppearanceControls({
     <div className='space-y-2'>
       <div
         aria-hidden='true'
-        className='relative flex h-12 items-center justify-center overflow-hidden rounded-lg border border-white/[0.06] bg-[#050608] px-3'
+        className='relative flex h-12 items-center justify-center overflow-hidden rounded-md border border-white/[0.06] bg-[#050608] px-3'
       >
         <span
           className='pointer-events-none absolute inset-0'
@@ -416,7 +410,6 @@ export function SubtitleAppearanceControls({
                 key={option.value}
                 type='button'
                 aria-label={`Subtitle color: ${option.label}`}
-                title={option.label}
                 aria-pressed={isSelected}
                 disabled={disabled}
                 onClick={() => onPatch({ subtitleColor: option.value })}

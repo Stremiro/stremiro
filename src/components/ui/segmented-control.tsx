@@ -74,7 +74,6 @@ export function SegmentedControl<T extends string>({
             role='radio'
             aria-checked={selected}
             aria-label={Icon ? option.label : undefined}
-            title={Icon ? option.label : undefined}
             tabIndex={selected ? 0 : -1}
             onKeyDown={handleRovingGroupKeyDown}
             onClick={() => {

@@ -507,11 +507,6 @@ fn emit_progress(app: &AppHandle, operation_id: &str, progress: AppUpdateProgres
 }
 
 #[command]
-pub fn get_current_app_version(app: AppHandle) -> Result<String, String> {
-    Ok(app.package_info().version.to_string())
-}
-
-#[command]
 pub async fn get_app_release_notes(version: String) -> Result<Option<AppUpdateMetadata>, String> {
     if version.is_empty()
         || version.len() > RELEASE_VERSION_MAX_LENGTH

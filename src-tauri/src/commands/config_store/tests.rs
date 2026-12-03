@@ -1,12 +1,9 @@
 use super::addons::parse_stored_addon_configs;
-use super::app_ui::{
-    normalize_last_location, normalize_stored_app_ui_preferences, sanitize_app_ui_preferences,
-    StartupPage, StoredAppUiPreferences,
-};
+use super::app_ui::{normalize_last_location, sanitize_app_ui_preferences, StartupPage};
 use super::keybindings::{normalize_player_binding_key, resolve_player_keybindings};
 use super::profile::{
-    normalize_stored_profile_preferences, sanitize_local_profile, sanitize_profile_preferences,
-    AccentTargets, LocalProfile, ProfileViewMode, StoredProfilePreferences,
+    sanitize_local_profile, sanitize_profile_preferences, AccentTargets, LocalProfile,
+    ProfileViewMode,
 };
 use super::stream_selector::sanitize_stream_selector_preferences;
 use super::{
@@ -332,7 +329,7 @@ fn addon_config_view_masks_credentials_and_keeps_manifest_rust_side() {
     assert!(value.get("capabilities").is_none());
     let display = value["displayUrl"].as_str().expect("displayUrl present");
     assert!(!display.contains("sekrit") && !display.contains("user:pass"));
-    assert_eq!(display, "https://addon.example/•••/•••?token=•••");
+    assert_eq!(display, "https://addon.example/•••/•••?•••");
 
     let stripped_userinfo =
         normalize_addon_url("https://user:pass@addon.example/short-key/manifest.json")
@@ -341,7 +338,7 @@ fn addon_config_view_masks_credentials_and_keeps_manifest_rust_side() {
     for (url, expected) in [
         (
             "https://addon.example/manifest.json?credential=demo-secret&mode=fast",
-            "https://addon.example/manifest.json?credential=•••&mode=•••",
+            "https://addon.example/manifest.json?•••",
         ),
         (
             "https://addon.example/%7B%22credential%22%3A%22demo-secret%22%7D/manifest.json",
@@ -362,7 +359,7 @@ fn addon_config_view_masks_credentials_and_keeps_manifest_rust_side() {
         ),
         (
             "https://addon.example:8443/short-key/stream/movie/tt123.json?token=demo-secret",
-            "https://addon.example:8443/•••/stream/movie/tt123.json?token=•••",
+            "https://addon.example:8443/•••/•••/•••/•••?•••",
         ),
         (
             "https://addon.example/short-key",
@@ -662,9 +659,8 @@ fn stored_profile_accent_targets_default_per_flag() {
         "viewMode": "grid",
     });
 
-    let parsed = serde_json::from_value::<StoredProfilePreferences>(stored.clone())
-        .map(normalize_stored_profile_preferences)
-        .expect("partial targets payload parses");
+    let parsed =
+        super::parse_profile_preferences(stored.clone()).expect("partial targets payload parses");
     assert_eq!(parsed.profile.username, "Streamer");
     assert_eq!(parsed.profile.accent_color, "#abcdef");
     assert_eq!(
@@ -749,7 +745,7 @@ fn app_ui_automatic_update_checks_default_and_preserve_partial_patches() {
         .unwrap()
         .remove("automaticUpdateChecks");
     assert!(
-        serde_json::from_value::<AppUiPreferences>(legacy)
+        super::parse_app_ui_preferences(legacy)
             .unwrap()
             .automatic_update_checks
     );
@@ -759,12 +755,11 @@ fn app_ui_automatic_update_checks_default_and_preserve_partial_patches() {
 fn stored_app_ui_preferences_drops_only_malformed_fields() {
     // One corrupt field must not reset every sibling preference — the
     // lenient per-field decode drops just the malformed value.
-    let parsed = serde_json::from_value::<StoredAppUiPreferences>(serde_json::json!({
+    let parsed = super::parse_app_ui_preferences(serde_json::json!({
         "playerVolume": 73.4,
         "playerSpeed": 1.5,
         "spoilerProtection": true,
     }))
-    .map(normalize_stored_app_ui_preferences)
     .expect("blob parses with a malformed field");
 
     assert_eq!(parsed.player_volume, super::PLAYER_VOLUME_DEFAULT);
@@ -871,9 +866,7 @@ fn recent_searches_record_newest_first_deduplicated_and_bounded() {
             vec!["Dune".to_string(), "x".to_string()],
         ),
     ] {
-        let parsed = serde_json::from_value::<StoredAppUiPreferences>(stored)
-            .map(normalize_stored_app_ui_preferences)
-            .unwrap();
+        let parsed = super::parse_app_ui_preferences(stored).unwrap();
         assert_eq!(parsed.recent_searches, expected);
     }
 }
@@ -1026,13 +1019,12 @@ fn sanitize_app_ui_preferences_clamps_runtime_values() {
 #[test]
 fn stored_app_ui_preferences_defaults_missing_subtitle_tuning() {
     // Stores written before subtitle tuning shipped carry none of the keys.
-    let parsed = serde_json::from_value::<StoredAppUiPreferences>(serde_json::json!({
+    let parsed = super::parse_app_ui_preferences(serde_json::json!({
         "playerVolume": 80,
         "subtitleFont": "comic",
         "subtitleEdge": 3,
         "autoLoadAddonSubtitles": "yes"
     }))
-    .map(normalize_stored_app_ui_preferences)
     .expect("legacy payload parses");
 
     assert_eq!(parsed.player_volume, 80);
@@ -1340,7 +1332,7 @@ fn player_keybindings_resolution_keeps_empty_overrides_until_reset() {
     let preferences = super::apply_app_ui_preferences_patch(view.preferences, reset);
     let view = super::AppUiPreferencesView::from_preferences(preferences);
     assert_eq!(
-        view.effective_player_keybindings,
+        &view.effective_player_keybindings,
         view.default_player_keybindings
     );
     assert_eq!(view.effective_player_keybindings.len(), 21);
@@ -1361,7 +1353,7 @@ fn player_keybindings_resolution_fields_are_response_only() {
     let preferences = super::apply_app_ui_preferences_patch(preferences, patch);
     let view = super::AppUiPreferencesView::from_preferences(preferences);
     assert_eq!(
-        view.effective_player_keybindings,
+        &view.effective_player_keybindings,
         view.default_player_keybindings
     );
     let response = serde_json::to_value(view).unwrap();
@@ -1452,7 +1444,7 @@ fn startup_route_uses_only_valid_browse_locations() {
             last_location: Some("/settings?section=general".to_string()),
             ..Default::default()
         };
-        assert_eq!(super::startup_route(preferences).as_deref(), route);
+        assert_eq!(super::startup_route(&preferences).as_deref(), route);
     }
     for location in [
         None,
@@ -1463,7 +1455,7 @@ fn startup_route_uses_only_valid_browse_locations() {
         Some("/library/%2e./player/movie/tt123"),
     ] {
         assert_eq!(
-            super::startup_route(AppUiPreferences {
+            super::startup_route(&AppUiPreferences {
                 startup_page: StartupPage::LastVisited,
                 last_location: location.map(str::to_string),
                 ..Default::default()

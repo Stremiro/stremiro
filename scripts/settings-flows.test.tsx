@@ -16,6 +16,7 @@ import { DEFAULT_PROFILE_PREFERENCES } from '../src/hooks/use-local-profile';
 import * as localProfile from '../src/hooks/use-local-profile';
 import * as appUiPreferences from '../src/hooks/use-app-ui-preferences';
 import { api, DEFAULT_APP_UI_PREFERENCES } from '../src/lib/api';
+import { claimOptimisticQueryWrite, runOptimisticQueryMutation } from '../src/lib/optimistic-query';
 import {
   APP_UI_PREFERENCES_QUERY_KEY,
   PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY,
@@ -91,6 +92,61 @@ function statefulRender<T>(render: () => T): () => T {
     return render();
   };
 }
+
+test('A buffered preference edit owns the cache while its predecessor saves', async () => {
+  const queryClient = testClient();
+  const queryKey = ['buffered-preference-test'];
+  const previous = Promise.withResolvers<number>();
+  const mutate = mock(async (value: number) => (value === 1 ? previous.promise : value));
+  const write = (value: number) =>
+    runOptimisticQueryMutation({ mutate, queryClient, queryKey, variables: value });
+
+  const first = write(1);
+  claimOptimisticQueryWrite(queryKey);
+  queryClient.setQueryData(queryKey, 2);
+  previous.resolve(1);
+  expect(await first).toBe(1);
+  expect(queryClient.getQueryData(queryKey)).toBe(2);
+
+  await Promise.all([write(2), write(3)]);
+  expect(mutate.mock.calls).toEqual([[1], [2], [3]]);
+  expect(queryClient.getQueryData(queryKey)).toBe(3);
+});
+
+test('An older preferences save leaves an optimistic shortcut edit alone', async () => {
+  const client = testClient();
+  const earlier = Promise.withResolvers<typeof DEFAULT_APP_UI_PREFERENCES>();
+  const later = Promise.withResolvers<typeof DEFAULT_APP_UI_PREFERENCES>();
+  spyOn(api, 'saveAppUiPreferences')
+    .mockReturnValueOnce(earlier.promise)
+    .mockReturnValueOnce(later.promise);
+  const settings = captureComponent(client, appUiPreferences.useAppUiPreferences);
+  const effectiveBeforeEdit = client.getQueryData<typeof DEFAULT_APP_UI_PREFERENCES>(
+    APP_UI_PREFERENCES_QUERY_KEY,
+  )?.effectivePlayerKeybindings;
+  const saved = (key: string) => ({
+    ...DEFAULT_APP_UI_PREFERENCES,
+    playerKeybindings: { toggleMute: [key] },
+    effectivePlayerKeybindings: {
+      ...effectiveBeforeEdit,
+      toggleMute: [key],
+    },
+  });
+  const first = settings.savePreferences({ playerKeybindings: { toggleMute: ['x'] } });
+  const second = settings.savePreferences({ playerKeybindings: { toggleMute: ['y'] } });
+
+  earlier.resolve(saved('x'));
+  await first;
+  const current = client.getQueryData<typeof DEFAULT_APP_UI_PREFERENCES>(
+    APP_UI_PREFERENCES_QUERY_KEY,
+  );
+  expect(current?.playerKeybindings).toEqual({ toggleMute: ['y'] });
+  expect(current?.effectivePlayerKeybindings).toEqual(effectiveBeforeEdit);
+
+  later.resolve(saved('y'));
+  await second;
+  expect(client.getQueryData(APP_UI_PREFERENCES_QUERY_KEY)).toEqual(saved('y'));
+});
 
 test.each(['unchanged', 'saved', 'pending', 'failed'] as const)(
   'Shortcut reset Undo never overwrites a later edit (%s)',

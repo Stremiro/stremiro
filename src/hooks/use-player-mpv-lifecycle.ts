@@ -14,8 +14,8 @@ import type { SubtitleAdjustmentSettings } from '@/hooks/use-subtitle-adjustment
 import { getErrorMessage, type PlaybackLanguagePreferences } from '@/lib/api';
 import { notifyAction } from '@/lib/notify';
 import type { PlaybackClock } from '@/lib/player-clock';
-import { enqueuePlayerLifecycle } from '@/lib/player-lifecycle';
 import {
+  enqueuePlayerLifecycle,
   listenMpvEvents,
   mpvCommand,
   mpvDestroy,
@@ -28,7 +28,7 @@ import {
 } from '@/lib/player-mpv';
 import { isNearMediaEnd } from '@/lib/player-skip';
 import { usePlayerSession } from '@/lib/player-session';
-import { formatTime, sleep, type TimerHandle } from '@/lib/utils';
+import { formatTime, type TimerHandle } from '@/lib/utils';
 
 const TIME_UPDATE_THROTTLE_MS = 350;
 const HIDDEN_TIME_UPDATE_THROTTLE_MS = 1000;
@@ -43,7 +43,6 @@ const BUFFERED_PUBLISH_DELTA_SECS = 0.5;
 const IDLE_GRACE_MS = 4000;
 // Mid-playback `idle-active` = source dropped under a live playhead; if still dead after this window the failure must reach the user.
 const IDLE_DEAD_VERDICT_MS = 10_000;
-const MPV_TEARDOWN_SETTLE_MS = 150;
 const TRACK_REFRESH_COALESCE_MS = 120;
 const FORCE_SHOW_AFTER_MS = 6500;
 
@@ -199,12 +198,17 @@ export function usePlayerMpvLifecycle({
   const [isBuffering, setIsBuffering] = useState(false);
   const isBufferingRef = useRef(false);
   const [nextEpisodePrefetchDue, setNextEpisodePrefetchDue] = useState(false);
+  const nativeInstanceActiveRef = useRef(false);
   const refreshPositionRef = useRef<(() => void) | null>(null);
   const requestPositionRefresh = useCallback(() => refreshPositionRef.current?.(), []);
   const applyAudioSettings = useEffectEvent(
     (settings?: Parameters<typeof setMpvAudioSettings>[0]) => {
-      if (!settings && audioDelay === 0 && !nightMode) return;
-      return setMpvAudioSettings(settings ?? { audioDelay, nightMode }).catch((error: unknown) => {
+      const patch = settings ?? {
+        audioDelay: audioDelay || undefined,
+        nightMode: nightMode || undefined,
+      };
+      if (patch.audioDelay === undefined && patch.nightMode === undefined) return;
+      return setMpvAudioSettings(patch).catch((error: unknown) => {
         if (!mountedRef.current || isDestroyedRef.current) return;
         notifyAction("Couldn't apply audio settings", {
           detail: getErrorMessage(error),
@@ -214,7 +218,7 @@ export function usePlayerMpvLifecycle({
     },
   );
 
-  // Per-key partial patches: a combined write would re-set `af` on every delay nudge, rebuilding mpv's filter chain.
+  // Delay changes must not rebuild mpv's audio filter chain.
   useEffect(() => {
     if (mpvInitializedRef.current && !isDestroyedRef.current) {
       void applyAudioSettings({ audioDelay });
@@ -227,8 +231,19 @@ export function usePlayerMpvLifecycle({
     }
   }, [nightMode, mpvInitializedRef, isDestroyedRef]);
 
-  const applySubtitleAppearance = useEffectEvent(() =>
-    setMpvSubtitleAppearance({
+  const applySubtitleAppearance = useEffectEvent((freshCore = false) => {
+    // These preferences already match the bundled mpv's config-free defaults.
+    if (
+      freshCore &&
+      subtitleFont === 'default' &&
+      subtitleColor === 'white' &&
+      subtitleEdge === 'outline' &&
+      !subtitleBold &&
+      !subtitleItalic
+    ) {
+      return;
+    }
+    return setMpvSubtitleAppearance({
       font: subtitleFont,
       color: subtitleColor,
       edge: subtitleEdge,
@@ -240,8 +255,8 @@ export function usePlayerMpvLifecycle({
         detail: getErrorMessage(error),
         tone: 'error',
       });
-    }),
-  );
+    });
+  });
 
   useEffect(() => {
     if (mpvInitializedRef.current && !isDestroyedRef.current) {
@@ -270,14 +285,23 @@ export function usePlayerMpvLifecycle({
   }, [clock, bufferedClock, requestPositionRefresh]);
 
   const startPlayer = useEffectEvent(() => {
-    if (!activeStreamUrl) return;
+    if (!activeStreamUrl) {
+      // A direct swap stops in native init. A cleared source must stop while its replacement resolves.
+      if (nativeInstanceActiveRef.current) {
+        void enqueuePlayerLifecycle(() => mpvCommand({ kind: 'stop' })).catch(() => {
+          if (isDev) console.warn('[player] mpv stop best-effort failed');
+        });
+      }
+      return;
+    }
 
     isDestroyedRef.current = false;
     mpvInitializedRef.current = false;
 
     let cancelled = false;
-    let nativeInitStarted = false;
     let unlisten: (() => void) | undefined;
+    let loadDispatched = false;
+    let startFileSeen = false;
     let loadfileSent = false;
     let trackRefreshTimer: TimerHandle | null = null;
     let surfaceRefreshFrame: number | null = null;
@@ -299,6 +323,7 @@ export function usePlayerMpvLifecycle({
     let pausedPollGraceUntil = 0;
     let probeFailuresSince: number | null = null;
     let nearCompletionSaved = false;
+    let lastPrefetchDue = false;
 
     // Cosmetic property writes must never fail init — a reject here would surface "Failed to initialize player" on a live mpv.
     const setMpvPropertiesBestEffort = (properties: Parameters<typeof setMpvProperties>[0]) =>
@@ -310,31 +335,27 @@ export function usePlayerMpvLifecycle({
 
     const isPlayheadNearEnd = () => isNearMediaEnd(clock.ref.current, durationRef.current);
 
+    const clearTimer = (handle: TimerHandle | null): null => {
+      if (handle !== null) clearTimeout(handle);
+      return null;
+    };
+
     const clearTransientTimers = () => {
       pendingEof = false;
       eofGeneration += 1;
-      if (trackRefreshTimer !== null) clearTimeout(trackRefreshTimer);
+      trackRefreshTimer = clearTimer(trackRefreshTimer);
       if (surfaceRefreshFrame !== null) {
         window.cancelAnimationFrame(surfaceRefreshFrame);
         surfaceRefreshFrame = null;
       }
-      if (idleGraceTimer !== null) {
-        clearTimeout(idleGraceTimer);
-        idleGraceTimer = null;
-      }
-      if (idleDeadTimer !== null) {
-        clearTimeout(idleDeadTimer);
-        idleDeadTimer = null;
-      }
-      if (positionPollTimer !== null) {
-        clearTimeout(positionPollTimer);
-        positionPollTimer = null;
-      }
+      idleGraceTimer = clearTimer(idleGraceTimer);
+      idleDeadTimer = clearTimer(idleDeadTimer);
+      positionPollTimer = clearTimer(positionPollTimer);
     };
 
     // mpv bursts file-loaded + reconfig + track notifications on every mount/recovery — coalesce to one refresh per quiet period.
     const scheduleTrackRefresh = () => {
-      if (trackRefreshTimer !== null) clearTimeout(trackRefreshTimer);
+      trackRefreshTimer = clearTimer(trackRefreshTimer);
       trackRefreshTimer = setTimeout(() => {
         trackRefreshTimer = null;
         if (!streamGone()) {
@@ -456,7 +477,10 @@ export function usePlayerMpvLifecycle({
         return;
       }
 
-      setNextEpisodePrefetchDue(prefetchDue);
+      if (prefetchDue !== lastPrefetchDue) {
+        lastPrefetchDue = prefetchDue;
+        setNextEpisodePrefetchDue(prefetchDue);
+      }
       observedPositionRef.current = data;
       clock.ref.current = data;
       // Hidden playback still needs policy ticks without full-rate UI updates.
@@ -562,8 +586,7 @@ export function usePlayerMpvLifecycle({
     };
 
     const schedulePositionPoll = (delay = nextPollDelay()) => {
-      if (positionPollTimer !== null) clearTimeout(positionPollTimer);
-      positionPollTimer = null;
+      positionPollTimer = clearTimer(positionPollTimer);
       if (positionPollInFlight || !shouldPollPosition()) return;
       positionPollTimer = window.setTimeout(() => {
         positionPollTimer = null;
@@ -580,10 +603,7 @@ export function usePlayerMpvLifecycle({
         probeFailuresSince = null;
         return;
       }
-      if (positionPollTimer !== null) {
-        clearTimeout(positionPollTimer);
-        positionPollTimer = null;
-      }
+      positionPollTimer = clearTimer(positionPollTimer);
       positionPollInFlight = true;
       const startedAt = performance.now();
       let retryPolling = true;
@@ -695,22 +715,18 @@ export function usePlayerMpvLifecycle({
         const shouldStartPaused = resumeStartPaused || trayPause.getSnapshot();
         const initialVolume = volumeRef.current;
         const initialMuted = isMutedRef.current;
-        nativeInitStarted = true;
-        await mpvInit({
-          initialVolume,
-          initialMuted,
-          startPaused: shouldStartPaused,
-          ...playbackLanguagePreferencesRef.current,
-        });
-        if (cancelled) return;
-
-        const registeredUnlisten = await listenMpvEvents((event) => {
-          if (streamGone()) return;
+        const registration = listenMpvEvents((event) => {
+          // Ignore initialization and any events still queued from the previous stream.
+          if (streamGone() || !loadDispatched) return;
+          if (event.event === 'start-file') {
+            startFileSeen = true;
+            loadfileSent = true;
+            return;
+          }
+          if (!startFileSeen) return;
 
           if (event.event !== 'property-change') {
-            if (event.event === 'start-file') {
-              loadfileSent = true;
-            } else if (event.event === 'seek') {
+            if (event.event === 'seek') {
               previousNativePosition = null;
               positionGeneration += 1;
               seeking = true;
@@ -801,14 +817,8 @@ export function usePlayerMpvLifecycle({
                 handleIdleActive();
               } else if (data === false) {
                 idleActive = false;
-                if (idleGraceTimer !== null) {
-                  clearTimeout(idleGraceTimer);
-                  idleGraceTimer = null;
-                }
-                if (idleDeadTimer !== null) {
-                  clearTimeout(idleDeadTimer);
-                  idleDeadTimer = null;
-                }
+                idleGraceTimer = clearTimer(idleGraceTimer);
+                idleDeadTimer = clearTimer(idleDeadTimer);
               }
               break;
             case 'core-idle':
@@ -817,17 +827,29 @@ export function usePlayerMpvLifecycle({
               }
               break;
           }
+        }).then((registeredUnlisten) => {
+          if (cancelled) registeredUnlisten();
+          else unlisten = registeredUnlisten;
         });
-        if (cancelled) {
-          registeredUnlisten();
-          return;
-        }
-        unlisten = registeredUnlisten;
+
+        nativeInstanceActiveRef.current = true;
+        // Let both settle before error cleanup so a failed listener cannot race native creation.
+        const [initialized, registered] = await Promise.allSettled([
+          mpvInit({
+            initialVolume,
+            initialMuted,
+            startPaused: shouldStartPaused,
+            ...playbackLanguagePreferencesRef.current,
+          }),
+          registration,
+        ]);
+        if (cancelled) return;
+        if (initialized.status === 'rejected') throw initialized.reason;
+        if (registered.status === 'rejected') throw registered.reason;
 
         mpvInitializedRef.current = true;
 
-        // Live refs after the init awaits — only override mpv stock defaults (0, 100, 1, audioDelay=0, nightMode=false)
-        // or values that changed mid-init, and batch independent writes in one roundtrip before loadfile.
+        // Apply live preferences over the initialized defaults before loadfile.
         const liveProperties: [string, number | boolean][] = [];
         if (subtitleSettingsRef.current.delay !== 0)
           liveProperties.push(['sub-delay', subtitleSettingsRef.current.delay]);
@@ -842,7 +864,7 @@ export function usePlayerMpvLifecycle({
         await Promise.all([
           liveProperties.length > 0 ? setMpvPropertiesBestEffort(liveProperties) : undefined,
           applyAudioSettings(),
-          applySubtitleAppearance(),
+          applySubtitleAppearance(!initialized.value),
         ]);
         if (cancelled) return;
 
@@ -855,6 +877,7 @@ export function usePlayerMpvLifecycle({
           if (cancelled) return;
         }
         getCallbacks().clearUiTimers();
+        loadDispatched = true;
         await mpvCommand({
           kind: 'load',
           url: activeStreamUrl,
@@ -892,9 +915,14 @@ export function usePlayerMpvLifecycle({
         isPlayingRef.current = false;
         setIsPlaying(false);
         setMpvSurfaceReady(false);
-        await mpvDestroy().catch(() => {
-          if (isDev) console.warn('[player] mpv init-failure destroy best-effort failed');
-        });
+        await mpvDestroy().then(
+          () => {
+            nativeInstanceActiveRef.current = false;
+          },
+          () => {
+            if (isDev) console.warn('[player] mpv init-failure destroy best-effort failed');
+          },
+        );
         if (cancelled) return;
         if (mountedRef.current) {
           setError(`Failed to initialize player: ${getErrorMessage(error)}`);
@@ -918,21 +946,22 @@ export function usePlayerMpvLifecycle({
       getCallbacks().clearUiTimers();
       getCallbacks().clearResumeRetryTimer();
       getCallbacks().clearRecoveryTimers();
-      if (nativeInitStarted) {
-        // A remount waits for teardown only when this load reached native initialization.
-        void enqueuePlayerLifecycle(async () => {
-          await mpvDestroy();
-          await sleep(MPV_TEARDOWN_SETTLE_MS);
-        }).catch(() => {
-          if (isDev) console.warn('[player] mpv teardown destroy best-effort failed');
-        });
-      }
       getCallbacks().restorePlayerSurface();
       void saveProgressRef.current?.();
     };
   });
 
   useEffect(() => startPlayer(), [activeStreamLoadKey]);
+
+  useEffect(() => {
+    return () => {
+      if (!nativeInstanceActiveRef.current) return;
+      nativeInstanceActiveRef.current = false;
+      void enqueuePlayerLifecycle(mpvDestroy).catch(() => {
+        if (isDev) console.warn('[player] mpv unmount destroy best-effort failed');
+      });
+    };
+  }, [isDev]);
 
   return { isBuffering, nextEpisodePrefetchDue };
 }

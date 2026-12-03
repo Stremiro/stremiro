@@ -91,7 +91,6 @@ export function ProfileAvatarEditor({ profile }: { profile: LocalProfile }) {
     <button
       ref={triggerRef}
       type='button'
-      title={avatar ? 'Change photo' : 'Add a photo'}
       aria-label={avatar ? 'Change profile photo' : 'Add profile photo'}
       aria-busy={isProcessing}
       aria-disabled={isProcessing || undefined}

@@ -1,5 +1,6 @@
 import type { Query, QueryClient } from '@tanstack/react-query';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { APP_UPDATE_STATE_QUERY_KEY } from '@/lib/app-updater';
 import { pruneExpiredStreamCache } from '@/lib/api-cache';
 import {
@@ -75,9 +76,13 @@ export function trimFrontendMemory(queryClient: QueryClient): number {
 }
 
 export function registerMemoryTrimListener(queryClient: QueryClient): Promise<() => void> {
+  const window = getCurrentWindow();
   return listen('app://memory-trim', () => {
-    // Drop late background trim events if the window is already visible again.
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible') return;
-    trimFrontendMemory(queryClient);
+    void (async () => {
+      // WebView2 can still report a visible document when its native window is hidden.
+      const visible = await window.isVisible().catch(() => true);
+      if (visible && !(await window.isMinimized().catch(() => false))) return;
+      trimFrontendMemory(queryClient);
+    })();
   });
 }

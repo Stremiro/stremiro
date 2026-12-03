@@ -1,4 +1,6 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { emit } from '@tauri-apps/api/event';
+import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { expect, mock, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StartupAsciiReveal } from '../src/components/startup-ascii-reveal';
@@ -11,12 +13,15 @@ import {
   takeResolvedPlayerLaunch,
 } from '../src/lib/api-cache';
 import { APP_UPDATE_STATE_QUERY_KEY } from '../src/lib/app-updater';
-import { trimFrontendMemory } from '../src/lib/memory-trim';
+import { registerMemoryTrimListener, trimFrontendMemory } from '../src/lib/memory-trim';
 import {
   APP_UI_PREFERENCES_QUERY_KEY,
   DETAILS_QUERY_KEY,
   PROFILE_PREFERENCES_QUERY_KEY,
   SEARCH_CATALOG_QUERY_KEY,
+  invalidateAddonCapabilityQueries,
+  resumeRailQueryKey,
+  streamSelectorQueryKey,
 } from '../src/lib/query-invalidation';
 
 function sampleResolvedStream(cacheTtlMs: number): BestResolvedStream {
@@ -32,6 +37,49 @@ function sampleResolvedStream(cacheTtlMs: number): BestResolvedStream {
     cacheTtlMs,
   } as unknown as BestResolvedStream;
 }
+
+test('Manifest routing changes refresh selectors and evict reusable winners without unstaging playback', async () => {
+  const client = new QueryClient();
+  const queryKey = streamSelectorQueryKey('movie', 'tt1', undefined, undefined, undefined, '');
+  const resumeKey = resumeRailQueryKey('2026-12-02');
+  client.setQueryData(queryKey, ['old rows']);
+  client.setQueryData(resumeKey, ['old rail']);
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<string[]>();
+  const queryFn = mock(() => {
+    started.resolve();
+    return response.promise;
+  });
+  const observer = new QueryObserver(client, { queryKey, queryFn, staleTime: Infinity });
+  const unsubscribe = observer.subscribe(() => {});
+  const previous = sampleResolvedStream(60_000);
+  const fresh = sampleResolvedStream(60_000);
+  const load = mock(async () => fresh);
+  const cacheKey = 'manifest-routing-test';
+  await runBestStreamRequest(cacheKey, async () => previous);
+  const staged = stageResolvedPlayerLaunch(previous);
+  try {
+    await invalidateAddonCapabilityQueries(client, false);
+    expect(queryFn).not.toHaveBeenCalled();
+    expect(await runBestStreamRequest(cacheKey, load)).toBe(previous);
+    expect(client.getQueryState(resumeKey)?.isInvalidated).toBe(false);
+
+    const refresh = invalidateAddonCapabilityQueries(client, true);
+    await started.promise;
+    expect(observer.getCurrentResult().data).toEqual(['old rows']);
+    expect(await runBestStreamRequest(cacheKey, load)).toBe(fresh);
+    expect(takeResolvedPlayerLaunch(staged)).toBe(previous);
+    response.resolve(['new rows']);
+    await refresh;
+    expect(observer.getCurrentResult().data).toEqual(['new rows']);
+    expect(client.getQueryState(resumeKey)?.isInvalidated).toBe(true);
+  } finally {
+    response.resolve([]);
+    unsubscribe();
+    client.clear();
+    clearProviderDataCaches();
+  }
+});
 
 test('A stream aborted during IPC startup cannot own or repopulate the cache', async () => {
   const key = 'startup-cancellation';
@@ -57,6 +105,42 @@ test('A stream aborted during IPC startup cannot own or repopulate the cache', a
   } finally {
     old.resolve(sampleResolvedStream(0));
     clearProviderDataCaches();
+  }
+});
+
+test.each([
+  { visible: true, minimized: false, data: 'cached' },
+  { visible: true, minimized: true, data: undefined },
+  { visible: false, minimized: false, data: undefined },
+])('memory trim events follow native window state (%j)', async ({ visible, minimized, data }) => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { crypto } });
+  const client = new QueryClient();
+  const key = ['stale-unobserved'];
+  mockWindows('main');
+  mockIPC(
+    (command) => {
+      if (command === 'plugin:window|is_visible') return visible;
+      if (command === 'plugin:window|is_minimized') return minimized;
+      throw new Error(`Unexpected IPC: ${command}`);
+    },
+    { shouldMockEvents: true },
+  );
+  try {
+    const unlisten = await registerMemoryTrimListener(client);
+    try {
+      client.setQueryData(key, 'cached', { updatedAt: Date.now() - 1000 });
+      await emit('app://memory-trim');
+      await Bun.sleep(0);
+      expect(client.getQueryData(key)).toBe(data);
+    } finally {
+      unlisten();
+    }
+  } finally {
+    client.clear();
+    clearMocks();
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor);
+    else Reflect.deleteProperty(globalThis, 'window');
   }
 });
 

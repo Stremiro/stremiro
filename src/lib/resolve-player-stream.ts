@@ -36,7 +36,6 @@ export interface ResolvedStreamSession {
     value: string | undefined,
     mpvHttpHeaderFields?: string,
     streamKey?: string,
-    sourceName?: string,
   ) => void;
 }
 
@@ -49,12 +48,7 @@ export function applyResolvedStreamToSession(
   session.activeStreamFamilyRef.current = nonBlank(resolved.streamFamily);
   // Keep the exclusion identity on the actual winner after failover.
   session.selectedStreamKeyRef.current = nonBlank(resolved.streamKey);
-  session.setActiveStreamUrl(
-    resolved.url,
-    resolved.mpvHttpHeaderFields,
-    resolved.streamKey,
-    resolved.sourceName,
-  );
+  session.setActiveStreamUrl(resolved.url, resolved.mpvHttpHeaderFields, resolved.streamKey);
 }
 
 interface FailedStreamIdentity extends PreferredStreamIdentity {

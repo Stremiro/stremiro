@@ -1,11 +1,12 @@
 use super::{
-    addon_declares_stream, fetch_addon_stream_outcome, fetch_prepared_streams_for_addon,
-    fetch_stream_for_link_from_addons, recovery_addons_needing_fallback, resolve_fetch_deadline,
-    resolve_ranking_deadline, retain_rankable_streams, selector_metadata_deadline,
-    source_health_priority_for_addon, stream_request_type, summarize_addon_outcome,
-    summarize_cooldown_skipped_addon, AddonStreamFetchOutcome, EpisodeEligibility, ResolveFetch,
-    StreamQueryRequest, StreamRankingScope, StreamSelectorData, StreamSelectorSnapshot,
-    StreamSelectorStats, StreamSourceStatus, StreamSourceSummary, ACTIVE_SOURCE_COOLDOWN_PRIORITY,
+    addon_can_serve_streams, addon_declares_stream, fetch_addon_stream_outcome,
+    fetch_prepared_streams_for_addon, fetch_stream_for_link_from_addons,
+    recovery_addons_needing_fallback, resolve_fetch_deadline, resolve_ranking_deadline,
+    retain_rankable_streams, selector_metadata_deadline, source_health_priority_for_addon,
+    summarize_addon_outcome, summarize_cooldown_skipped_addon, AddonStreamFetchOutcome,
+    EpisodeEligibility, ResolveFetch, StreamQueryRequest, StreamRankingScope, StreamSelectorData,
+    StreamSelectorSnapshot, StreamSelectorStats, StreamSourceStatus, StreamSourceSummary,
+    ACTIVE_SOURCE_COOLDOWN_PRIORITY,
 };
 use crate::commands::config_store::AddonConfig;
 use crate::commands::probe_pool::{is_probeable_stream, StreamExclusions};
@@ -21,6 +22,14 @@ use crate::providers::addons::{
 };
 use crate::test_helpers::{test_addon, test_stream};
 use std::collections::{BTreeMap, HashMap};
+
+fn stream_request_type<'a>(
+    addon: &'a AddonConfig,
+    media_type: &'a str,
+    id: &str,
+) -> Option<&'a str> {
+    crate::commands::addon_registry::resource_request_type(addon, "stream", media_type, id)
+}
 
 /// The transport caches prepared rows, exactly as a real fetch stores them.
 fn seed_prepared(
@@ -1480,4 +1489,36 @@ async fn anime_stream_addons_use_declared_anime_type_and_fall_back_to_series() {
         stream_request_type(&dual_prefix, "anime", "mal:123:2"),
         None
     );
+}
+
+#[test]
+fn selector_preflight_keeps_unclassified_and_stream_capable_addons() {
+    let mut addon = test_addon("addon", "Addon");
+    assert!(addon_can_serve_streams(&addon));
+    addon.capabilities = Some(crate::test_helpers::cinemeta_manifest());
+    assert!(!addon_can_serve_streams(&addon));
+
+    let resources = &mut addon.capabilities.as_mut().unwrap().resources;
+    resources.push(AddonResourceCapability {
+        name: "stream".into(),
+        types: Vec::new(),
+        id_prefixes: vec!["custom:".into()],
+    });
+    assert!(!addon_can_serve_streams(&addon));
+    addon
+        .capabilities
+        .as_mut()
+        .unwrap()
+        .resources
+        .last_mut()
+        .unwrap()
+        .types
+        .push("Channel".into());
+    assert!(addon_can_serve_streams(&addon));
+    assert!(addon_declares_stream(
+        &addon,
+        "channel",
+        &["custom:one".into()]
+    ));
+    assert!(!addon_declares_stream(&addon, "channel", &["tt123".into()]));
 }

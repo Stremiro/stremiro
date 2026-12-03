@@ -8,138 +8,13 @@ use crate::providers::addons::{
     language_mention_is_audio, stream_episode_match_texts, stream_year_match, AddonStream,
     SelectionPriority, StreamEpisodeMatch, StreamEpisodeMatchKind, StreamFlags,
     StreamMatchBadgeKind, StreamMatchSummary, StreamMatchTier, StreamRecommendationReason,
-    StreamTitleMatch, StreamYearMatch,
+    StreamYearMatch,
 };
 use std::collections::{HashMap, HashSet};
 
 /// "No recorded outcome" health priority; shared by the fetcher cooldown gate and the resume donor scan.
 pub(crate) const DEFAULT_SOURCE_HEALTH_PRIORITY: u8 = 2;
 pub(crate) const DEFAULT_STREAM_FAMILY_PRIORITY: u8 = 2;
-const TITLE_STOP_WORDS: &[&str] = &["a", "an", "and", "of", "on", "the", "to"];
-const TITLE_NEUTRAL_EXTRA_TOKENS: &[&str] = &[
-    "arc",
-    // Language/edition tags that must never count as significant title extras.
-    // `ray`/`blu`/`vision` stay here rather than in `TITLE_BOUNDARY_TOKENS`:
-    // plausible title words that relieve the extra penalty without stopping tokenization.
-    "audio",
-    "batch",
-    "blu",
-    "chapter",
-    "collection",
-    "complete",
-    "cour",
-    "cut",
-    "directors",
-    "dub",
-    "dubbed",
-    "dual",
-    "eng",
-    "english",
-    "extended",
-    "final",
-    "jap",
-    "japanese",
-    "lang",
-    "multi",
-    "pack",
-    "part",
-    "ray",
-    "season",
-    "sub",
-    "subbed",
-    "subtitle",
-    "subtitles",
-    "uncut",
-    "vision",
-    "volume",
-    "vol",
-];
-const TITLE_SPINOFF_TOKENS: &[&str] = &[
-    "anthology",
-    "chibi",
-    "junior",
-    "musical",
-    "ona",
-    "ova",
-    "parody",
-    "picture",
-    "recap",
-    "short",
-    "shorts",
-    "special",
-    "specials",
-    "spinoff",
-];
-/// Release-tag tokens that stop title tokenization. Must cover every single-token
-/// spelling the `StreamFlags` probes use — a missing one becomes a significant-extra
-/// penalty. Pinned by `release_tag_spellings_never_count_as_title_extras`.
-const TITLE_BOUNDARY_TOKENS: &[&str] = &[
-    "10bit",
-    "aac",
-    "ac3",
-    "amzn",
-    "atmos",
-    "av1",
-    "avc",
-    "bdremux",
-    "bdrip",
-    "bluray",
-    "brrip",
-    "cam",
-    "camrip",
-    "dd",
-    "dd5",
-    "ddp",
-    "dl",
-    "dolby",
-    "dovi",
-    "dsnp",
-    "dts",
-    "dtsx",
-    "dv",
-    "dvdrip",
-    "dvdscr",
-    "eac3",
-    "dualaudio",
-    "flac",
-    "h264",
-    "h265",
-    "hd",
-    "hdcam",
-    "hdtc",
-    "hdts",
-    "hdtv",
-    "hdr",
-    "hdr10",
-    "hevc",
-    "hulu",
-    "hybrid",
-    "imax",
-    "mkv",
-    "mp3",
-    "mp4",
-    "multiaudio",
-    "multilang",
-    "multisub",
-    "nf",
-    "opus",
-    "proper",
-    "r5",
-    "repack",
-    "remux",
-    "sdr",
-    "screener",
-    "telecine",
-    "telesync",
-    "truehd",
-    "ts",
-    "uhd",
-    "webrip",
-    "web",
-    "webdl",
-    "x264",
-    "x265",
-];
 
 #[derive(Clone, Copy)]
 pub(crate) struct StreamMatchContext<'a> {
@@ -421,7 +296,11 @@ fn stream_language_preference_priority(
     };
     let is_word_separator = |ch: char| !ch.is_ascii_alphanumeric();
     for segment in haystack.split(['/', '|', '\n', '\r', ';', ',']) {
-        let mut tags = bracketed_language_tags(segment).peekable();
+        let mut tags = segment
+            .as_bytes()
+            .iter()
+            .any(|&b| b == b'[' || b == b'(')
+            .then(|| bracketed_language_tags(segment).peekable());
         let mut previous = None;
         let mut tokens = segment
             .split(is_word_separator)
@@ -434,14 +313,15 @@ fn stream_language_preference_priority(
             } else if is_sub_role_word(token) {
                 has_subtitle_hint = true;
             }
-            let start = token.as_ptr() as usize - segment.as_ptr() as usize;
-            while tags.peek().is_some_and(|(range, _)| range.end <= start) {
-                tags.next();
-            }
-            let bracketed = tags
-                .peek()
-                .filter(|(range, _)| range.contains(&start))
-                .map(|(_, language)| *language);
+            let bracketed = tags.as_mut().and_then(|tags| {
+                let start = token.as_ptr() as usize - segment.as_ptr() as usize;
+                while tags.peek().is_some_and(|(range, _)| range.end <= start) {
+                    tags.next();
+                }
+                tags.peek()
+                    .filter(|(range, _)| range.contains(&start))
+                    .map(|(_, language)| *language)
+            });
             let role = tokens
                 .peek()
                 .copied()
@@ -469,16 +349,18 @@ fn stream_language_preference_priority(
                 bracketed.is_some() || explicit_role || token.len() > 2,
             );
         }
-        for (range, canonical) in flag_language_tags(segment) {
-            let preceding = segment[..range.start]
-                .split(is_word_separator)
-                .rfind(|token| !token.is_empty());
-            let role = segment[range.end..]
-                .split(is_word_separator)
-                .find(|token| !token.is_empty())
-                .filter(|next| is_language_role_word(next))
-                .or(preceding);
-            record_mention(canonical, role, true);
+        if !segment.is_ascii() {
+            for (range, canonical) in flag_language_tags(segment) {
+                let preceding = segment[..range.start]
+                    .split(is_word_separator)
+                    .rfind(|token| !token.is_empty());
+                let role = segment[range.end..]
+                    .split(is_word_separator)
+                    .find(|token| !token.is_empty())
+                    .filter(|next| is_language_role_word(next))
+                    .or(preceding);
+                record_mention(canonical, role, true);
+            }
         }
     }
     // Flags come from the shared `StreamFlags` memo so ranking and the badge score the same vocabulary.
@@ -514,7 +396,7 @@ fn stream_language_preference_priority(
 }
 
 fn is_title_stop_word(token: &str) -> bool {
-    TITLE_STOP_WORDS.contains(&token)
+    matches!(token, "a" | "an" | "and" | "of" | "on" | "the" | "to")
 }
 
 fn is_resolution_token(token: &str) -> bool {
@@ -540,11 +422,81 @@ fn is_episode_token(token: &str) -> bool {
         })
 }
 
+/// Release-tag tokens that stop title tokenization. Must cover every single-token
+/// spelling the `StreamFlags` probes use — a missing one becomes a significant-extra
+/// penalty. Pinned by `release_tag_spellings_never_count_as_title_extras`.
 fn is_title_boundary_token(token: &str) -> bool {
-    TITLE_BOUNDARY_TOKENS.contains(&token)
-        || is_resolution_token(token)
+    matches!(
+        token,
+        "10bit"
+            | "aac"
+            | "ac3"
+            | "amzn"
+            | "atmos"
+            | "av1"
+            | "avc"
+            | "bdremux"
+            | "bdrip"
+            | "bluray"
+            | "brrip"
+            | "cam"
+            | "camrip"
+            | "dd"
+            | "dd5"
+            | "ddp"
+            | "dl"
+            | "dolby"
+            | "dovi"
+            | "dsnp"
+            | "dts"
+            | "dtsx"
+            | "dv"
+            | "dvdrip"
+            | "dvdscr"
+            | "eac3"
+            | "dualaudio"
+            | "ep"
+            | "episode"
+            | "flac"
+            | "h264"
+            | "h265"
+            | "hd"
+            | "hdcam"
+            | "hdtc"
+            | "hdts"
+            | "hdtv"
+            | "hdr"
+            | "hdr10"
+            | "hevc"
+            | "hulu"
+            | "hybrid"
+            | "imax"
+            | "mkv"
+            | "mp3"
+            | "mp4"
+            | "multiaudio"
+            | "multilang"
+            | "multisub"
+            | "nf"
+            | "opus"
+            | "proper"
+            | "r5"
+            | "repack"
+            | "remux"
+            | "sdr"
+            | "screener"
+            | "telecine"
+            | "telesync"
+            | "truehd"
+            | "ts"
+            | "uhd"
+            | "webrip"
+            | "web"
+            | "webdl"
+            | "x264"
+            | "x265"
+    ) || is_resolution_token(token)
         || is_episode_token(token)
-        || matches!(token, "ep" | "episode")
 }
 
 /// Borrow words from the normalized buffer instead of allocating each token.
@@ -576,15 +528,68 @@ fn is_neutral_title_extra(token: &str, media_type: &str, accepted_years: &[u16])
     {
         return false;
     }
+    // Language/edition tags that must never count as significant title extras.
+    // `ray`/`blu`/`vision` stay here rather than in `is_title_boundary_token`:
+    // plausible title words that relieve the extra penalty without stopping tokenization.
     is_title_stop_word(token)
-        || TITLE_NEUTRAL_EXTRA_TOKENS.contains(&token)
+        || matches!(
+            token,
+            "arc"
+                | "audio"
+                | "batch"
+                | "blu"
+                | "chapter"
+                | "collection"
+                | "complete"
+                | "cour"
+                | "cut"
+                | "directors"
+                | "dub"
+                | "dubbed"
+                | "dual"
+                | "eng"
+                | "english"
+                | "extended"
+                | "final"
+                | "jap"
+                | "japanese"
+                | "lang"
+                | "multi"
+                | "pack"
+                | "part"
+                | "ray"
+                | "season"
+                | "sub"
+                | "subbed"
+                | "subtitle"
+                | "subtitles"
+                | "uncut"
+                | "vision"
+                | "volume"
+                | "vol"
+        )
         || token.chars().all(|ch| ch.is_ascii_digit())
         || (!matches!(media_type, "series" | "anime") && matches!(token, "movie" | "film"))
 }
 
 fn is_spin_off_title_extra(token: &str, media_type: &str) -> bool {
-    TITLE_SPINOFF_TOKENS.contains(&token)
-        || (matches!(media_type, "series" | "anime") && matches!(token, "movie" | "film"))
+    matches!(
+        token,
+        "anthology"
+            | "chibi"
+            | "junior"
+            | "musical"
+            | "ona"
+            | "ova"
+            | "parody"
+            | "picture"
+            | "recap"
+            | "short"
+            | "shorts"
+            | "special"
+            | "specials"
+            | "spinoff"
+    ) || (matches!(media_type, "series" | "anime") && matches!(token, "movie" | "film"))
 }
 
 fn stream_episode_relevance_priority(
@@ -656,6 +661,18 @@ fn strip_leading_group_tag(candidate: &str) -> &str {
     rest[end + 1..].trim_start()
 }
 
+fn normalize_token_text_into(value: &str, out: &mut String) {
+    out.clear();
+    out.reserve(value.len());
+    for ch in value.chars() {
+        out.push(if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+    }
+}
+
 fn stream_title_relevance_score(
     stream: &AddonStream,
     media_type: &str,
@@ -666,8 +683,9 @@ fn stream_title_relevance_score(
         return 0;
     };
     let reference_tokens = &reference.tokens;
-    let reference_initialism = &reference.initialism;
+    let reference_initialism = reference.initialism.as_deref();
     let mut best_score = 0;
+    let mut normalized = String::new();
 
     for candidate in [
         stream.name.as_deref(),
@@ -681,35 +699,48 @@ fn stream_title_relevance_score(
     .flatten()
     {
         let candidate = strip_leading_group_tag(candidate);
-        let normalized = normalize_token_text(candidate);
-        let mut candidate_tokens: Vec<&str> = tokenize_title_words(&normalized, true)
-            .filter(|word| !is_title_stop_word(word))
-            .collect();
-        candidate_tokens.sort_unstable();
-        candidate_tokens.dedup();
-        if candidate_tokens.is_empty() {
+        normalize_token_text_into(candidate, &mut normalized);
+        let mut candidate_tokens = [""; 12];
+        let mut token_count = 0usize;
+        for word in tokenize_title_words(&normalized, true).filter(|word| !is_title_stop_word(word))
+        {
+            candidate_tokens[token_count] = word;
+            token_count += 1;
+        }
+        if token_count == 0 {
             continue;
         }
+        let tokens = &mut candidate_tokens[..token_count];
+        tokens.sort_unstable();
+        let mut unique_count = 1usize;
+        for idx in 1..token_count {
+            if tokens[idx] != tokens[unique_count - 1] {
+                tokens[unique_count] = tokens[idx];
+                unique_count += 1;
+            }
+        }
+        let candidate_tokens = &tokens[..unique_count];
 
         let mut overlap_count = 0;
         let mut has_spin_off_marker = false;
         let mut significant_extra_count = 0;
-        for &token in &candidate_tokens {
+        let mut initialism_match = false;
+        for &token in candidate_tokens {
+            if reference_initialism == Some(token) {
+                initialism_match = true;
+            }
             if reference_tokens.contains(token) {
                 overlap_count += 1;
             } else {
                 has_spin_off_marker =
                     has_spin_off_marker || is_spin_off_title_extra(token, media_type);
-                if reference_initialism.as_deref() != Some(token)
+                if reference_initialism != Some(token)
                     && !is_neutral_title_extra(token, media_type, accepted_years)
                 {
                     significant_extra_count += 1;
                 }
             }
         }
-        let initialism_match = reference_initialism
-            .as_deref()
-            .is_some_and(|initialism| candidate_tokens.contains(&initialism));
 
         if overlap_count == 0 && !initialism_match {
             continue;
@@ -794,46 +825,19 @@ fn stream_title_relevance_score(
     best_score
 }
 
-/// Structured episode/title match tiers for the selector badges — same thresholds
-/// as the free-text reasons, carried as data so the UI never parses strings.
-fn stream_match_summary(
-    key: &StreamRecommendationKey,
-    stream: &AddonStream,
-) -> Option<StreamMatchSummary> {
-    let episode = (key.episode_match != StreamEpisodeMatchKind::None).then_some(key.episode_match);
-    let title = if key.title_match >= 4 {
-        Some(StreamTitleMatch::Close)
-    } else if key.title_match >= 2 {
-        Some(StreamTitleMatch::Partial)
-    } else {
-        None
-    };
-
-    let pack_coverage = stream.match_texts().pack_coverage.clone();
-    (episode.is_some() || title.is_some() || pack_coverage.is_some()).then_some(
-        StreamMatchSummary {
-            episode,
-            title,
-            pack_coverage,
-        },
-    )
-}
-
-fn set_stream_match_badges(stream: &mut AddonStream) {
+fn set_stream_match_badges(stream: &mut AddonStream, episode: StreamEpisodeMatchKind, title: i8) {
+    use StreamEpisodeMatchKind as Episode;
     use StreamMatchBadgeKind as Badge;
     use StreamMatchTier as Tier;
 
-    let summary = stream.match_summary.as_ref();
-    let episode = summary.and_then(|summary| summary.episode);
     let (episode_badge, mut tier) = match episode {
-        Some(StreamEpisodeMatchKind::Exact) => (Some(Badge::Episode), Some(Tier::Exact)),
-        Some(StreamEpisodeMatchKind::EpisodeRange) => {
-            (Some(Badge::Range), Some(Tier::EpisodeRange))
-        }
-        Some(StreamEpisodeMatchKind::SeasonPack) => {
-            let multi_season = summary
-                .and_then(|summary| summary.pack_coverage.as_ref())
-                .is_some_and(|coverage| coverage.seasons.len() > 1);
+        Episode::Exact => (Some(Badge::Episode), Some(Tier::Exact)),
+        Episode::EpisodeRange => (Some(Badge::Range), Some(Tier::EpisodeRange)),
+        Episode::SeasonPack => {
+            let multi_season = stream
+                .match_summary
+                .as_ref()
+                .is_some_and(|summary| summary.pack_coverage.seasons.len() > 1);
             (
                 Some(if multi_season {
                     Badge::MultiSeason
@@ -843,21 +847,19 @@ fn set_stream_match_badges(stream: &mut AddonStream) {
                 Some(Tier::SeasonPack),
             )
         }
-        _ => (None, None),
+        Episode::None => (None, None),
     };
     stream.match_badge_kinds.clear();
     stream.match_badge_kinds.extend(episode_badge);
-    match summary.and_then(|summary| summary.title) {
-        Some(StreamTitleMatch::Close) => {
-            stream.match_badge_kinds.push(Badge::Title);
-            tier = tier.or(Some(Tier::Title));
-        }
-        Some(StreamTitleMatch::Partial) => stream.match_badge_kinds.push(Badge::TitlePartial),
-        None => {}
+    if title >= 4 {
+        stream.match_badge_kinds.push(Badge::Title);
+        tier = tier.or(Some(Tier::Title));
+    } else if title >= 2 {
+        stream.match_badge_kinds.push(Badge::TitlePartial);
     }
     stream.match_tier = tier;
-    stream.show_pack_badge = stream.presentation.is_batch
-        && matches!(episode, None | Some(StreamEpisodeMatchKind::Exact));
+    stream.show_pack_badge =
+        stream.presentation.is_batch && matches!(episode, Episode::None | Episode::Exact);
 }
 
 /// The selector row renders at most this many reason chips.
@@ -933,8 +935,12 @@ pub(crate) fn rank_stream_by_recommendation(
     });
     // Match facts are fetch-constant; retain their owned coverage and badge buffers.
     if stream.selection_priority != selection_priority {
-        stream.match_summary = stream_match_summary(&key, stream);
-        set_stream_match_badges(stream);
+        stream.match_summary = stream
+            .match_texts()
+            .pack_coverage
+            .clone()
+            .map(|pack_coverage| StreamMatchSummary { pack_coverage });
+        set_stream_match_badges(stream, key.episode_match, key.title_match);
         stream.selection_priority = selection_priority;
     }
     recommendation_reasons_from_key(&key, &mut stream.recommendation_reasons);

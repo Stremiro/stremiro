@@ -34,7 +34,6 @@ import {
   addonUrlInspectionQueryKey,
   invalidateDiscoveryQueries,
 } from '@/lib/query-invalidation';
-import { useAddonConfigs } from '@/hooks/use-addon-configs';
 import { useDebounce } from '@/hooks/use-debounce';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useSortableSensors } from '@/hooks/use-sortable-sensors';
@@ -55,13 +54,12 @@ const ADDON_URL_INVALID_MESSAGE = 'Enter a valid http(s) or stremiro:// addon UR
 
 interface AddonRowProps {
   addon: AddonConfig;
-  isReplacing?: boolean;
   isWorking: boolean;
   /** Left-edge grip: sortable rows get a drag handle, pinned rows a muted grip. */
   handle: ReactNode;
   onToggle: (id: string) => void;
   /** Only unpinned rows render a remove affordance. */
-  onRemove?: (id: string) => void;
+  onRequestRemove?: (addon: AddonConfig) => void;
   onReplaceUrl?: (id: string) => void;
 }
 
@@ -93,10 +91,15 @@ async function copyAddonShareLink(addonId: string): Promise<boolean> {
   }
 }
 
-function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }: AddonRowProps) {
+function AddonRow({
+  addon,
+  handle,
+  isWorking,
+  onToggle,
+  onRequestRemove,
+  onReplaceUrl,
+}: AddonRowProps) {
   const [addonLogoSrc, onAddonLogoError] = useFailedSrc(addon.logo);
-  const [removeOpen, setRemoveOpen] = useState(false);
-  const removeConfirmedRef = useRef(false);
 
   const configureMutation = useMutation({
     mutationFn: () => api.openAddonConfigurePage(addon.id),
@@ -132,11 +135,9 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
             {addonMonogram(addon.name)}
           </span>
         )}
-        <div className='min-w-0 flex-1' title={addon.displayUrl}>
+        <div className='min-w-0 flex-1'>
           <div className='flex min-w-0 items-baseline gap-2'>
-            <span title={addon.name} className='truncate text-[15px] font-medium text-zinc-100'>
-              {addon.name}
-            </span>
+            <span className='truncate text-[15px] font-medium text-zinc-100'>{addon.name}</span>
             {addon.version ? (
               <span className='shrink-0 font-mono text-[12px] tabular-nums text-zinc-500'>
                 v{addon.version}
@@ -158,9 +159,7 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
                   —
                 </span>
               ) : null}
-              {addon.description ? (
-                <span title={addon.description}>{addon.description}</span>
-              ) : null}
+              {addon.description ? <span>{addon.description}</span> : null}
             </p>
           ) : null}
         </div>
@@ -172,7 +171,6 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
             <button
               type='button'
               data-addon-control='configure'
-              title='Configure'
               aria-label={`Configure ${addon.name}`}
               aria-busy={configureMutation.isPending || undefined}
               aria-disabled={configureMutation.isPending || undefined}
@@ -191,7 +189,6 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
             <button
               type='button'
               data-addon-control='replace'
-              title='Update addon link'
               aria-label={`Update ${addon.name} addon link`}
               disabled={isWorking}
               onClick={() => onReplaceUrl(addon.id)}
@@ -205,7 +202,6 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
           ) : null}
           <CopyButton
             data-addon-control='copy'
-            title='Copy addon link'
             aria-label={`Copy ${addon.name} addon link`}
             onCopy={() => copyAddonShareLink(addon.id)}
             className={cn(
@@ -213,14 +209,13 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
               'text-zinc-400 hover:bg-white/[0.07] hover:text-white',
             )}
           />
-          {!addon.pinned && onRemove ? (
+          {!addon.pinned && onRequestRemove ? (
             <button
               type='button'
               data-addon-control='remove'
-              title='Remove'
               aria-label={`Remove ${addon.name}`}
               onClick={() => {
-                if (!isWorking) setRemoveOpen(true);
+                if (!isWorking) onRequestRemove(addon);
               }}
               aria-disabled={isWorking || undefined}
               className={cn(
@@ -240,28 +235,6 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
           onChange={() => onToggle(addon.id)}
         />
       </div>
-      <ConfirmDialog
-        open={removeOpen}
-        onOpenChange={setRemoveOpen}
-        contentProps={{
-          className: 'border-white/10 bg-zinc-950 sm:max-w-md',
-          onCloseAutoFocus: () => {
-            // Close first so the existing row-removal focus handoff still applies.
-            if (!removeConfirmedRef.current) return;
-            removeConfirmedRef.current = false;
-            onRemove?.(addon.id);
-          },
-        }}
-        title='Remove addon?'
-        description={`Remove ${addon.name} and its configuration? You can add it again using its addon URL.`}
-        confirmProps={{ variant: 'destructive' }}
-        confirmDisabled={isWorking}
-        confirmLabel='Remove'
-        onConfirm={() => {
-          removeConfirmedRef.current = true;
-          setRemoveOpen(false);
-        }}
-      />
     </>
   );
 }
@@ -269,7 +242,10 @@ function AddonRow({ addon, handle, isWorking, onToggle, onRemove, onReplaceUrl }
 const ADDON_ROW_CLASS =
   'group/row grid grid-cols-[20px_minmax(0,1fr)] items-center gap-x-2.5 gap-y-1.5 px-4 py-3 transition-colors hover:bg-white/[0.025] sm:flex sm:gap-3 sm:px-5';
 
-function SortableAddonRow(props: Omit<AddonRowProps, 'handle'>) {
+function SortableAddonRow({
+  isReplacing,
+  ...props
+}: Omit<AddonRowProps, 'handle'> & { isReplacing?: boolean }) {
   const {
     attributes,
     listeners,
@@ -291,7 +267,7 @@ function SortableAddonRow(props: Omit<AddonRowProps, 'handle'>) {
       className={cn(
         ADDON_ROW_CLASS,
         'motion-reduce:transition-none!',
-        props.isReplacing &&
+        isReplacing &&
           'bg-[rgb(var(--accent-nav-rgb)/0.06)] shadow-[inset_2px_0_0_rgb(var(--accent-nav-rgb)/0.75)]',
         isDragging && 'relative z-10 bg-zinc-950 ring-1 ring-white/15 shadow-xl',
       )}
@@ -323,10 +299,7 @@ function PinnedAddonRow(props: Omit<AddonRowProps, 'handle'>) {
       <AddonRow
         {...props}
         handle={
-          <span
-            className='-ml-2 flex h-8 w-8 shrink-0 items-center justify-center cursor-default text-zinc-600'
-            title={`${props.addon.name} is a default addon and cannot be moved`}
-          >
+          <span className='-ml-2 flex h-8 w-8 shrink-0 items-center justify-center cursor-default text-zinc-600'>
             <GripVertical className='h-4 w-4 shrink-0 opacity-30' />
           </span>
         }
@@ -352,6 +325,8 @@ export function AddonSettings() {
   const [installFeedback, setInstallFeedback] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [pendingAddonOrder, setPendingAddonOrder] = useState<string[] | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<AddonConfig | null>(null);
+  const removeConfirmedIdRef = useRef<string | null>(null);
   const newUrlInputRef = useRef<HTMLInputElement | null>(null);
   const addonFormRef = useRef<HTMLFormElement>(null);
   const manifestSubmitRef = useRef(false);
@@ -374,7 +349,7 @@ export function AddonSettings() {
     void navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
   }, [linkedInstallUrl, location.pathname, location.search, navigate]);
 
-  const addonsQuery = useAddonConfigs();
+  const addonsQuery = useQuery(api.addonConfigsQueryOptions());
   const {
     data: savedAddons = [],
     isLoading,
@@ -694,7 +669,6 @@ export function AddonSettings() {
                 <button
                   type='button'
                   aria-label='Clear addon URL'
-                  title='Clear (Esc)'
                   onClick={() => {
                     setNewUrl('');
                     setInstallFeedback('');
@@ -858,7 +832,7 @@ export function AddonSettings() {
                           isReplacing={replacementId === addon.id}
                           isWorking={isWorking}
                           onToggle={handleToggle}
-                          onRemove={handleRemove}
+                          onRequestRemove={setRemoveTarget}
                           onReplaceUrl={handleReplaceUrl}
                         />
                       ))}
@@ -870,6 +844,36 @@ export function AddonSettings() {
           )}
         </div>
       </SettingsCard>
+      <ConfirmDialog
+        open={removeTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null);
+        }}
+        contentProps={{
+          className: 'border-white/10 bg-zinc-950 sm:max-w-md',
+          onCloseAutoFocus: () => {
+            // Close first so the existing row-removal focus handoff still applies.
+            const confirmedId = removeConfirmedIdRef.current;
+            if (!confirmedId) return;
+            removeConfirmedIdRef.current = null;
+            handleRemove(confirmedId);
+          },
+        }}
+        title='Remove addon?'
+        description={
+          removeTarget
+            ? `Remove ${removeTarget.name} and its configuration? You can add it again using its addon URL.`
+            : ''
+        }
+        confirmProps={{ variant: 'destructive' }}
+        confirmDisabled={isWorking}
+        confirmLabel='Remove'
+        onConfirm={() => {
+          if (!removeTarget) return;
+          removeConfirmedIdRef.current = removeTarget.id;
+          setRemoveTarget(null);
+        }}
+      />
     </SettingsGroup>
   );
 }

@@ -19,7 +19,6 @@ use super::{
     MEDIA_TITLE_MAX_CHARS,
 };
 use crate::operational_log::{field, log_warn};
-use crate::providers::addon_manifest::snapshot_request_type;
 use crate::providers::addons::{
     stream_conflicts_with_episode_targets, stream_conflicts_with_work_years, AddonStream,
     AddonTransport, StreamDeliveryKind, StreamResolution,
@@ -324,26 +323,19 @@ fn summarize_cooldown_skipped_addon(addon: &AddonConfig) -> StreamSourceSummary 
     )
 }
 
-fn stream_request_type<'a>(
-    addon: &'a AddonConfig,
-    media_type: &'a str,
-    query_id: &str,
-) -> Option<&'a str> {
-    let fallback = super::media_type::addon_episode_lookup_type(media_type);
-    let Some(snapshot) = addon.capabilities.as_ref() else {
-        return Some(fallback);
-    };
-    snapshot_request_type(snapshot, "stream", media_type, query_id).or_else(|| {
-        (fallback != media_type)
-            .then(|| snapshot_request_type(snapshot, "stream", fallback, query_id))
-            .flatten()
+fn addon_can_serve_streams(addon: &AddonConfig) -> bool {
+    addon.capabilities.as_ref().is_none_or(|manifest| {
+        manifest.resources.iter().any(|resource| {
+            resource.name.eq_ignore_ascii_case("stream") && !resource.types.is_empty()
+        })
     })
 }
 
 fn addon_declares_stream(addon: &AddonConfig, media_type: &str, query_ids: &[String]) -> bool {
-    query_ids
-        .iter()
-        .any(|query_id| stream_request_type(addon, media_type, query_id).is_some())
+    query_ids.iter().any(|query_id| {
+        super::addon_registry::resource_request_type(addon, "stream", media_type, query_id)
+            .is_some()
+    })
 }
 
 fn log_fetcher_error(action: &str, outcome: &str, error: &str) {
@@ -555,7 +547,9 @@ async fn fetch_prepared_streams_for_addon(
     let mut first_attempt = true;
 
     for (index, query_id) in query_ids.iter().enumerate() {
-        let Some(request_type) = stream_request_type(addon, media_type, query_id) else {
+        let Some(request_type) =
+            super::addon_registry::resource_request_type(addon, "stream", media_type, query_id)
+        else {
             continue;
         };
         let primary_attempt = first_attempt;
@@ -596,8 +590,17 @@ async fn fetch_prepared_streams_for_addon(
             );
         };
         match attempt {
-            Ok(Ok(mut prepared)) => {
+            Ok(Ok(cached)) => {
                 any_succeeded = true;
+                // Copy Link can match a later query ID without cloning earlier rows.
+                let mut prepared = match wanted_stream_key {
+                    Some(key) => cached
+                        .iter()
+                        .filter(|stream| stream.stream_key == key)
+                        .cloned()
+                        .collect(),
+                    None => cached.to_vec(),
+                };
                 if let Some(eligibility) = episode_eligibility {
                     if let Some(exclusions) = eligibility.exclusions {
                         exclusions.retain(&mut prepared);
@@ -616,10 +619,6 @@ async fn fetch_prepared_streams_for_addon(
                                 eligibility.targets,
                             )
                     });
-                }
-                // The selector may have shown a row owned by a later query id.
-                if let Some(key) = wanted_stream_key {
-                    prepared.retain(|stream| stream.stream_key == key);
                 }
                 if prepared.is_empty() {
                     continue;
@@ -1149,14 +1148,15 @@ pub(crate) async fn fetch_stream_selector_data(
             .map_err(|_| "Stream resolution timed out.".to_string())??,
         None => snapshot.await?,
     };
-    if enabled_addons.is_empty() {
+    if !enabled_addons.iter().any(addon_can_serve_streams) {
         return Ok(StreamSelectorData {
-            has_enabled_addons: false,
+            has_enabled_addons: !enabled_addons.is_empty(),
             streams: Vec::new(),
             source_summaries: Vec::new(),
             fatal_error_message: None,
         });
     }
+    super::player_mpv_commands::warm_mpv_in_background(app);
 
     let SelectorStoreInputs {
         mut video_id,
@@ -1192,31 +1192,29 @@ pub(crate) async fn fetch_stream_selector_data(
             )
             .await
             {
-                let details = if video_id.is_none()
+                let mut repaired = None;
+                if video_id.is_none()
                     && details.is_anime
                     && ranking.season.is_some_and(|season| season != 1)
                     && crate::providers::addon_resource::needs_cinemeta_artwork(&details)
                 {
-                    let mut repaired = (*details).clone();
+                    let mut owned = (*details).clone();
                     let _ = tokio::time::timeout_at(
                         metadata_deadline,
                         client.repair_episode_artwork(
-                            &mut repaired,
+                            &mut owned,
                             super::media_normalization::normalize_media_details,
                         ),
                     )
                     .await;
-                    std::sync::Arc::new(repaired)
-                } else {
-                    details
-                };
-                accepted_years = PlaybackStateService::accepted_work_years_from_details(
-                    &details,
-                    ranking.season,
-                );
+                    repaired = Some(owned);
+                }
+                let details = repaired.as_ref().unwrap_or(&details);
+                accepted_years =
+                    PlaybackStateService::accepted_work_years_from_details(details, ranking.season);
                 if !is_final_season {
                     is_final_season = PlaybackStateService::episode_is_final_season_from_details(
-                        &details,
+                        details,
                         ranking.season,
                     );
                 }
@@ -1366,7 +1364,7 @@ async fn run_progressive_fetch(
     StreamSignalCache,
 ) {
     // Outcomes own the rows; preview ordering never changes their declaration ordinals.
-    let mut preview_rows: Vec<(StreamRecommendationKey, usize, usize)> = Vec::new();
+    let mut preview_rows: Vec<(StreamRecommendationKey, bool, usize, usize)> = Vec::new();
     let mut preview_seen: HashSet<String> = HashSet::new();
     // Preview buffers exist only for channel callers — resolve/recovery passes no channel.
     let mut preview_summaries: BTreeMap<usize, StreamSourceSummary> = if progress.is_some() {
@@ -1490,7 +1488,7 @@ async fn run_progressive_fetch(
                 let inputs = ctx.recommendation_inputs(&stream_family_priorities);
                 // Only a retry that filled earlier rows' family scores can change their order.
                 if rescore {
-                    for (key, index, row) in &mut preview_rows {
+                    for (key, _, index, row) in &mut preview_rows {
                         let stream = &mut outcomes
                             .get_mut(index)
                             .expect("preview addon outcome")
@@ -1504,23 +1502,22 @@ async fn run_progressive_fetch(
                     if !key.is_empty() && !preview_seen.contains(key) {
                         preview_seen.insert(key.clone());
                         let key = rank_stream_by_recommendation(stream, inputs, &mut signal_cache);
-                        preview_rows.push((key, index, row));
+                        preview_rows.push((
+                            key,
+                            stream.presentation.is_instantly_playable,
+                            index,
+                            row,
+                        ));
                     }
                 }
-                preview_rows.sort_by_key(|(key, index, row)| {
-                    (
-                        !outcomes[index].streams[*row]
-                            .presentation
-                            .is_instantly_playable,
-                        std::cmp::Reverse(*key),
-                    )
-                });
+                preview_rows
+                    .sort_by_key(|(key, playable, ..)| (!playable, std::cmp::Reverse(*key)));
             }
             send_selector_snapshot(
                 channel,
                 preview_rows
                     .iter()
-                    .map(|(_, index, row)| &outcomes[index].streams[*row])
+                    .map(|(_, _, index, row)| &outcomes[index].streams[*row])
                     .collect(),
                 preview_summaries.values().collect(),
             );

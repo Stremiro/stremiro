@@ -313,7 +313,15 @@ export function usePlayerSurfaceLayout({
   }, [isMini, playerContainerRef]);
 
   useEffect(() => {
-    if (isMini || showErrorOverlay) return;
+    // Once mpv margins are actively applied, `applyVideoMargins` below owns updating `lastExpandedVideoRectRef`;
+    // only seed here before the first margin IPC settles so early minimize still has a valid FLIP origin.
+    if (
+      isMini ||
+      showErrorOverlay ||
+      (mpvSurfaceReady && activeStreamUrl && lastAppliedRatioRef.current)
+    ) {
+      return;
+    }
     const containerRect = playerContainerRef.current?.getBoundingClientRect();
     if (!containerRect || containerRect.width <= 0 || containerRect.height <= 0) return;
     const windowed = !isFullscreen && !isPip;
@@ -327,7 +335,15 @@ export function usePlayerSurfaceLayout({
       });
     const rect = rectFromContainerAndRatio(containerRect, ratio);
     if (rect) lastExpandedVideoRectRef.current = rect;
-  }, [isFullscreen, isMini, isPip, playerContainerRef, showErrorOverlay]);
+  }, [
+    activeStreamUrl,
+    isFullscreen,
+    isMini,
+    isPip,
+    mpvSurfaceReady,
+    playerContainerRef,
+    showErrorOverlay,
+  ]);
 
   useEffect(() => {
     void marginRequestRef.current();

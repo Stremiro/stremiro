@@ -49,7 +49,6 @@ function ContextMenuContent({
   return (
     <ContextMenuPrimitive.Portal>
       <ContextMenuPrimitive.Content
-        data-player-interactive
         className={cn(
           'z-80 min-w-[8rem] cursor-auto origin-(--radix-context-menu-content-transform-origin) overflow-hidden rounded-xl border border-white/5 bg-zinc-950/80 backdrop-blur-xl p-1 text-zinc-100 shadow-2xl',
           POPOVER_MOTION_CLASS,

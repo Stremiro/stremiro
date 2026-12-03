@@ -1,11 +1,12 @@
-import { Bookmark, Check, CircleDashed } from 'lucide-react';
+import { Bookmark, CircleDashed } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { CreateListDialog, warmListEditorDialog } from '@/components/list/list-editor-dialog';
+import { CreateListDialog } from '@/components/list/list-editor-dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  RadioDropdownItem,
 } from '@/components/ui/dropdown-menu';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { WatchStatusIcon } from '@/components/watch-status-icon';
@@ -35,20 +36,19 @@ function StatusMenuItems({ item }: { item: MediaItem }) {
   return (
     <>
       {WATCH_STATUSES.map((status) => (
-        <DropdownMenuItem
+        <RadioDropdownItem
           key={status}
-          role='menuitemradio'
-          aria-checked={watchStatus === status}
+          checked={watchStatus === status}
+          checkPosition='trailing'
           disabled={busy}
           onSelect={() => {
             if (watchStatus !== status) watchStatusMutation.mutate(status);
           }}
-          className='cursor-pointer gap-2 rounded-md py-1.5 text-[12px]'
+          className='gap-2 py-1.5 text-[12px]'
         >
           <WatchStatusIcon status={status} className='size-3.5' />
           <span className='flex-1'>{WATCH_STATUS_LABELS[status]}</span>
-          {watchStatus === status && <Check className='size-3 shrink-0 opacity-70' />}
-        </DropdownMenuItem>
+        </RadioDropdownItem>
       ))}
       {watchStatus && (
         <>
@@ -114,7 +114,6 @@ export function CollectionRowActions({ item }: { item: MediaItem }) {
           <button
             type='button'
             aria-label={`Set watch status for ${item.title}`}
-            title='Set status'
             className={ROW_ACTION_CLASS}
           >
             {status ? (
@@ -133,15 +132,8 @@ export function CollectionRowActions({ item }: { item: MediaItem }) {
           <button
             type='button'
             aria-label={`Save ${item.title} to a list`}
-            title='Add to list'
-            onPointerEnter={() => {
-              warmSaveToCollectionPanel();
-              warmListEditorDialog();
-            }}
-            onFocus={() => {
-              warmSaveToCollectionPanel();
-              warmListEditorDialog();
-            }}
+            onPointerEnter={warmSaveToCollectionPanel}
+            onFocus={warmSaveToCollectionPanel}
             className={ROW_ACTION_CLASS}
           >
             <Bookmark aria-hidden='true' className='size-3.5' />

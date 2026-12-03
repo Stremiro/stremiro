@@ -47,11 +47,7 @@ import {
   TITLE_ICON_CLASS,
 } from '@/lib/utils';
 
-interface CalendarEvent extends CalendarScheduleEvent {
-  date: Temporal.PlainDate;
-}
-
-function calendarEventKey(event: CalendarEvent): string {
+function calendarEventKey(event: CalendarScheduleEvent): string {
   return JSON.stringify([
     event.type,
     event.mediaId,
@@ -63,7 +59,7 @@ function calendarEventKey(event: CalendarEvent): string {
 
 const MAX_VISIBLE_DAY_EVENTS = 3;
 // Shared empty fallback — a fresh `[]` would defeat the memoized cells' prop comparison.
-const EMPTY_DAY_EVENTS: CalendarEvent[] = [];
+const EMPTY_DAY_EVENTS: CalendarScheduleEvent[] = [];
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const WEEKDAY_FORMATTER = new Intl.DateTimeFormat('en-US', { weekday: 'long' });
 const MONTH_YEAR_FORMATTER = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric' });
@@ -94,7 +90,7 @@ const selectCalendarPreferences = (preferences: AppUiPreferences) => ({
   hideWatched: preferences.calendarHideWatched,
 });
 
-const visibleEpisodeTitle = (event: CalendarEvent, hideSpoilers: boolean) =>
+const visibleEpisodeTitle = (event: CalendarScheduleEvent, hideSpoilers: boolean) =>
   hideSpoilers && !event.seen ? undefined : event.title;
 
 function WatchedMark() {
@@ -107,9 +103,10 @@ const WATCHED_EVENT_CLASS =
   'opacity-55 hover:opacity-100 focus-visible:opacity-100 transition-opacity motion-reduce:transition-none';
 
 function calendarEventLinkProps(
-  event: CalendarEvent,
+  event: CalendarScheduleEvent,
+  dayLabel: string,
   from: string,
-  onPrefetch: (event: CalendarEvent) => void,
+  onPrefetch: (event: CalendarScheduleEvent) => void,
   hideSpoilers: boolean,
 ) {
   const detail =
@@ -120,7 +117,7 @@ function calendarEventLinkProps(
           visibleEpisodeTitle(event, hideSpoilers),
         ) || 'Episode'
       : 'Movie';
-  const label = `${event.seriesTitle} — ${detail} — ${FULL_DATE_FORMATTER.format(event.date)}${event.watched ? ' — Watched' : ''}`;
+  const label = `${event.seriesTitle} — ${detail} — ${dayLabel}${event.watched ? ' — Watched' : ''}`;
   const to = buildDetailsRoute(event.mediaType, event.mediaId);
   const state =
     event.type === 'episode' ? { from, season: event.season, episode: event.episode } : { from };
@@ -192,9 +189,11 @@ export function Calendar() {
       const acceptSnapshots = queryClient.getQueryData(queryKey) === undefined;
       return api.getCalendarEvents(
         range,
-        (cached) => {
-          if (acceptSnapshots && !signal.aborted) queryClient.setQueryData(queryKey, cached);
-        },
+        acceptSnapshots
+          ? (cached) => {
+              if (!signal.aborted) queryClient.setQueryData(queryKey, cached);
+            }
+          : undefined,
         signal,
       );
     },
@@ -215,16 +214,11 @@ export function Calendar() {
   const hasMissingSchedules = (schedule?.missingCount ?? 0) > 0;
   const upcomingEvents = (schedule?.upcoming ?? []).flatMap((event) => {
     const date = parseScheduleDay(event.releaseDate);
-    return date ? [Object.assign({ date }, event)] : [];
+    return date ? [{ date, event }] : [];
   });
-  const eventsByDay = new Map<string, CalendarEvent[]>();
+  const eventsByDay = new Map<string, CalendarScheduleEvent[]>();
   for (const day of schedule?.days ?? []) {
-    const date = parseScheduleDay(day.date);
-    if (date)
-      eventsByDay.set(
-        day.date,
-        day.events.map((event) => Object.assign({ date }, event)),
-      );
+    eventsByDay.set(day.date, day.events);
   }
 
   const airingTodayCount = eventsByDay.get(range.upcomingStart)?.length ?? 0;
@@ -238,7 +232,7 @@ export function Calendar() {
     focusCalendarToday(calendarRef.current);
   }, [monthKey]);
 
-  const prefetchEventDetails = (event: CalendarEvent) => {
+  const prefetchEventDetails = (event: CalendarScheduleEvent) => {
     prefetchDetailsOnOpen(queryClient, {
       mediaId: event.mediaId,
       mediaType: event.mediaType,
@@ -320,7 +314,6 @@ export function Calendar() {
             size='sm'
             aria-pressed={hideWatched}
             onClick={() => updatePreferences({ calendarHideWatched: !hideWatched })}
-            title={hideWatched ? 'Show watched releases' : 'Hide watched releases'}
             className={cn(
               'h-9 shrink-0 gap-2 rounded-md border px-3 text-[13px] font-medium',
               hideWatched
@@ -346,7 +339,6 @@ export function Calendar() {
               onClick={handlePrevMonth}
               aria-label='Previous month'
               aria-keyshortcuts='ArrowLeft'
-              title='Previous month (←)'
               className='group/month h-8 w-8 shrink-0 rounded-[4px] text-zinc-400 hover:bg-white/[0.07] hover:text-white'
             >
               <ChevronLeft
@@ -366,7 +358,6 @@ export function Calendar() {
               onClick={handleNextMonth}
               aria-label='Next month'
               aria-keyshortcuts='ArrowRight'
-              title='Next month (→)'
               className='group/month h-8 w-8 shrink-0 rounded-[4px] text-zinc-400 hover:bg-white/[0.07] hover:text-white'
             >
               <ChevronRight
@@ -381,7 +372,6 @@ export function Calendar() {
               aria-label='Jump to today'
               aria-keyshortcuts='T'
               onClick={handleToday}
-              title='Jump to today (T)'
               className={cn(
                 'text-[12.5px] font-medium rounded-[4px] h-8 px-2.5',
                 isCurrentMonthView
@@ -444,7 +434,7 @@ export function Calendar() {
                   <button
                     type='button'
                     onClick={handleToday}
-                    title='Jump to today'
+                    aria-label={`Jump to today, ${airingTodayCount} airing today`}
                     className='rounded-md px-2 py-1 text-[12px] font-medium text-(--accent-nav) transition-colors duration-150 hover:bg-(--accent-nav)/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
                   >
                     {airingTodayCount} today
@@ -483,22 +473,21 @@ export function Calendar() {
               </div>
             ) : (
               <div className='grid gap-1 sm:grid-cols-2 lg:grid-cols-4'>
-                {upcomingEvents.map((event, index) => (
+                {upcomingEvents.map(({ date, event }, index) => (
                   <Fragment key={calendarEventKey(event)}>
-                    {(index === 0 || !event.date.equals(upcomingEvents[index - 1]!.date)) && (
+                    {(index === 0 || !date.equals(upcomingEvents[index - 1]!.date)) && (
                       <h3
                         className={cn(
                           'col-span-full px-2 pb-1 pt-2 text-[11px] font-medium',
-                          event.date.equals(now) ? 'text-(--accent-nav)' : 'text-zinc-400',
+                          date.equals(now) ? 'text-(--accent-nav)' : 'text-zinc-400',
                         )}
                       >
-                        <time dateTime={event.date.toString()}>
-                          {formatEventDayLabel(event.date, now)}
-                        </time>
+                        <time dateTime={date.toString()}>{formatEventDayLabel(date, now)}</time>
                       </h3>
                     )}
                     <UpcomingEventCard
                       event={event}
+                      dayLabel={FULL_DATE_FORMATTER.format(date)}
                       from={from}
                       onPrefetch={prefetchEventDetails}
                       hideSpoilers={hideSpoilers}
@@ -622,18 +611,20 @@ export function Calendar() {
 
 function UpcomingEventCard({
   event,
+  dayLabel,
   from,
   onPrefetch,
   hideSpoilers,
 }: {
-  event: CalendarEvent;
+  event: CalendarScheduleEvent;
+  dayLabel: string;
   from: string;
-  onPrefetch: (event: CalendarEvent) => void;
+  onPrefetch: (event: CalendarScheduleEvent) => void;
   hideSpoilers: boolean;
 }) {
   return (
     <Link
-      {...calendarEventLinkProps(event, from, onPrefetch, hideSpoilers)}
+      {...calendarEventLinkProps(event, dayLabel, from, onPrefetch, hideSpoilers)}
       className={cn(
         'group min-w-0 rounded-md p-2 transition-colors duration-150 hover:bg-white/[0.04] focus-visible:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/40',
         event.watched && WATCHED_EVENT_CLASS,
@@ -680,18 +671,20 @@ function CalendarDayCell({
   hideSpoilers,
 }: {
   day: Temporal.PlainDate;
-  dayEvents: CalendarEvent[];
+  dayEvents: CalendarScheduleEvent[];
   isToday: boolean;
   isCurrentMonth: boolean;
   isLastColumn: boolean;
   isLoading: boolean;
   isComplete: boolean;
   from: string;
-  onPrefetch: (event: CalendarEvent) => void;
+  onPrefetch: (event: CalendarScheduleEvent) => void;
   hideSpoilers: boolean;
 }) {
   const dayLabel = FULL_DATE_FORMATTER.format(day);
   const visibleDayEvents = dayEvents.slice(0, MAX_VISIBLE_DAY_EVENTS);
+  const shortDayLabel =
+    visibleDayEvents.length > 0 ? WEEKDAY_DATE_FORMATTER.format(day) : undefined;
   const hiddenCount = dayEvents.length - visibleDayEvents.length;
   const daySummary = isLoading
     ? 'Loading releases'
@@ -760,8 +753,7 @@ function CalendarDayCell({
             <HoverCard key={calendarEventKey(event)} openDelay={150} closeDelay={120}>
               <HoverCardTrigger asChild>
                 <Link
-                  {...calendarEventLinkProps(event, from, onPrefetch, hideSpoilers)}
-                  title={undefined}
+                  {...calendarEventLinkProps(event, dayLabel, from, onPrefetch, hideSpoilers)}
                   className={cn(
                     'min-h-11 w-full min-w-0 text-left hover:bg-white/[0.07] rounded-md border border-white/[0.06] bg-white/[0.03] px-2 py-1.5 transition-colors duration-150 flex items-center gap-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30',
                     isToday && 'bg-white/[0.05]',
@@ -819,7 +811,7 @@ function CalendarDayCell({
                       <p className='text-[11px] text-zinc-400 font-medium mb-1.5'>Movie</p>
                     )}
                     <p className='text-[10px] text-zinc-500'>
-                      {WEEKDAY_DATE_FORMATTER.format(event.date)}
+                      {shortDayLabel}
                       {isToday && (
                         <span className='text-[var(--accent-nav)] font-semibold'> · Today</span>
                       )}
@@ -858,7 +850,7 @@ function CalendarDayCell({
                 {dayEvents.map((event) => (
                   <Link
                     key={calendarEventKey(event)}
-                    {...calendarEventLinkProps(event, from, onPrefetch, hideSpoilers)}
+                    {...calendarEventLinkProps(event, dayLabel, from, onPrefetch, hideSpoilers)}
                     className={cn(
                       'flex min-h-10 items-center gap-2 rounded-md px-2 py-1.5 hover:bg-white/[0.06] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30',
                       event.watched && WATCHED_EVENT_CLASS,

@@ -13,6 +13,7 @@ import {
   type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
   lazy,
   Suspense,
   useDeferredValue,
@@ -409,6 +410,105 @@ function SettingsSectionContent({
   );
 }
 
+type SettingsSearchItem = (typeof SEARCH_ITEMS)[number];
+
+function SettingsSearchResults({
+  searchText,
+  firstMatchRef,
+  onOpen,
+  onClear,
+}: {
+  searchText: string;
+  firstMatchRef: RefObject<SettingsSearchItem | null>;
+  onOpen: (item: SettingsSearchItem) => void;
+  onClear: () => void;
+}) {
+  // Only mounted while searching, so rebinding a shortcut never re-renders the Settings shell.
+  const keymap = usePlayerKeymap();
+  // Rebindable actions are also found by their current keys ("space", "m", "left").
+  const boundKeyText = useMemo(
+    () =>
+      new Map(
+        PLAYER_ACTIONS.map((action) => [
+          `setting-shortcut-${action.id}`,
+          `${keymap.keys[action.id].map(formatBindingKey).join(' ')} ${ariaKeyShortcuts(keymap, action.id) ?? ''}`.toLowerCase(),
+        ]),
+      ),
+    [keymap],
+  );
+  const searchWords = searchText.split(/\s+/);
+  const matches = SEARCH_ITEMS.filter((item) => {
+    const keys = item.target && boundKeyText.get(item.target);
+    const text = keys ? `${item.text} ${keys}` : item.text;
+    return searchWords.every((word) => text.includes(word));
+  }).toSorted(
+    (a, b) => Number(b.labelText.includes(searchText)) - Number(a.labelText.includes(searchText)),
+  );
+
+  useEffect(() => {
+    firstMatchRef.current = matches[0] ?? null;
+    return () => {
+      firstMatchRef.current = null;
+    };
+  }, [firstMatchRef, matches]);
+
+  return (
+    <div className='space-y-3'>
+      <output className='block text-[12px] text-zinc-500'>
+        {pluralize(matches.length, 'setting')} found
+        {matches.length > 0 ? ' · Enter opens the first' : ''}
+      </output>
+      {matches.length > 0 && (
+        <SettingsCard className='divide-y divide-white/[0.07]'>
+          {matches.map((item) => (
+            <button
+              key={`${item.section.id}-${item.target ?? 'section'}`}
+              type='button'
+              onClick={() => onOpen(item)}
+              className='group flex w-full items-center gap-3.5 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
+            >
+              <span className='flex size-9 shrink-0 items-center justify-center'>
+                <item.section.icon
+                  aria-hidden='true'
+                  className='size-[17px] text-(--accent-nav)'
+                  strokeWidth={1.75}
+                />
+              </span>
+              <span className='min-w-0 flex-1'>
+                <span className='block text-[15px] font-medium text-zinc-100'>{item.label}</span>
+                <span className='mt-1 block text-[14px] leading-relaxed text-zinc-400'>
+                  {item.section.label}
+                </span>
+              </span>
+              <ChevronRight
+                aria-hidden='true'
+                className='h-3.5 w-3.5 shrink-0 text-zinc-500 group-hover:text-zinc-300'
+              />
+            </button>
+          ))}
+        </SettingsCard>
+      )}
+      {matches.length === 0 && (
+        <SettingsCard>
+          <SettingsBody className='py-8 text-center'>
+            <p className='text-[15px] font-medium text-zinc-200'>No matching settings</p>
+            <p className='mt-2 text-[14px] leading-relaxed text-zinc-400'>
+              Try a section name or a term like subtitles, accent or backup.
+            </p>
+            <button
+              type='button'
+              className='mt-4 rounded-md px-3 py-1.5 text-[13px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
+              onClick={onClear}
+            >
+              Clear search
+            </button>
+          </SettingsBody>
+        </SettingsCard>
+      )}
+    </div>
+  );
+}
+
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { currentVersion, isUpdateAvailable } = useAppUpdater({ includeCurrentVersion: true });
@@ -420,37 +520,13 @@ export function Settings() {
   const [query, setQuery] = useState('');
   const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const firstSearchMatchRef = useRef<SettingsSearchItem | null>(null);
   const sectionRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const navButtons = useRef(new Map<SectionId, HTMLButtonElement>());
   const indicator = useSlidingIndicator(active, navRef, navButtons);
-  const keymap = usePlayerKeymap();
   const searchText = query.trim().toLowerCase();
   const isSearching = searchText.length > 0;
-  // Rebindable actions are also found by their current keys ("space", "m", "left").
-  const boundKeyText = useMemo(
-    () =>
-      isSearching
-        ? new Map(
-            PLAYER_ACTIONS.map((action) => [
-              `setting-shortcut-${action.id}`,
-              `${keymap.keys[action.id].map(formatBindingKey).join(' ')} ${ariaKeyShortcuts(keymap, action.id) ?? ''}`.toLowerCase(),
-            ]),
-          )
-        : undefined,
-    [isSearching, keymap],
-  );
-  const searchWords = searchText.split(/\s+/);
-  const matches = isSearching
-    ? SEARCH_ITEMS.filter((item) => {
-        const keys = item.target && boundKeyText?.get(item.target);
-        const text = keys ? `${item.text} ${keys}` : item.text;
-        return searchWords.every((word) => text.includes(word));
-      }).toSorted(
-        (a, b) =>
-          Number(b.labelText.includes(searchText)) - Number(a.labelText.includes(searchText)),
-      )
-    : [];
   useDocumentTitle('Settings');
   useEffect(() => {
     const nav = navRef.current;
@@ -541,8 +617,7 @@ export function Settings() {
               }}
               inputRef={searchInputRef}
               onSubmit={() => {
-                const [first] = matches;
-                if (first) openSearchResult(first);
+                if (firstSearchMatchRef.current) openSearchResult(firstSearchMatchRef.current);
               }}
               placeholder='Find a setting…'
               aria-label='Search settings'
@@ -654,64 +729,15 @@ export function Settings() {
           >
             {!isSearching && <h2 className='sr-only'>{shownSection.label}</h2>}
             {isSearching ? (
-              <div className='space-y-3'>
-                <output className='block text-[12px] text-zinc-500'>
-                  {pluralize(matches.length, 'setting')} found
-                  {matches.length > 0 ? ' · Enter opens the first' : ''}
-                </output>
-                {matches.length > 0 && (
-                  <SettingsCard className='divide-y divide-white/[0.07]'>
-                    {matches.map((item) => (
-                      <button
-                        key={`${item.section.id}-${item.target ?? 'section'}`}
-                        type='button'
-                        onClick={() => openSearchResult(item)}
-                        className='group flex w-full items-center gap-3.5 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
-                      >
-                        <span className='flex size-9 shrink-0 items-center justify-center'>
-                          <item.section.icon
-                            aria-hidden='true'
-                            className='size-[17px] text-(--accent-nav)'
-                            strokeWidth={1.75}
-                          />
-                        </span>
-                        <span className='min-w-0 flex-1'>
-                          <span className='block text-[15px] font-medium text-zinc-100'>
-                            {item.label}
-                          </span>
-                          <span className='mt-1 block text-[14px] leading-relaxed text-zinc-400'>
-                            {item.section.label}
-                          </span>
-                        </span>
-                        <ChevronRight
-                          aria-hidden='true'
-                          className='h-3.5 w-3.5 shrink-0 text-zinc-500 group-hover:text-zinc-300'
-                        />
-                      </button>
-                    ))}
-                  </SettingsCard>
-                )}
-                {matches.length === 0 && (
-                  <SettingsCard>
-                    <SettingsBody className='py-8 text-center'>
-                      <p className='text-[15px] font-medium text-zinc-200'>No matching settings</p>
-                      <p className='mt-2 text-[14px] leading-relaxed text-zinc-400'>
-                        Try a section name or a term like subtitles, accent or backup.
-                      </p>
-                      <button
-                        type='button'
-                        className='mt-4 rounded-md px-3 py-1.5 text-[13px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/40 motion-reduce:transition-none'
-                        onClick={() => {
-                          setQuery('');
-                          searchInputRef.current?.focus({ preventScroll: true });
-                        }}
-                      >
-                        Clear search
-                      </button>
-                    </SettingsBody>
-                  </SettingsCard>
-                )}
-              </div>
+              <SettingsSearchResults
+                searchText={searchText}
+                firstMatchRef={firstSearchMatchRef}
+                onOpen={openSearchResult}
+                onClear={() => {
+                  setQuery('');
+                  searchInputRef.current?.focus({ preventScroll: true });
+                }}
+              />
             ) : (
               <Suspense
                 fallback={

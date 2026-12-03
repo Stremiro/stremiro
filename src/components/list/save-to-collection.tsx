@@ -1,5 +1,4 @@
 import { Library, Plus } from 'lucide-react';
-import { warmListEditorDialog } from '@/components/list/list-editor-dialog';
 import { ListIconTile } from '@/components/list/list-icons';
 import { RetryBanner } from '@/components/retry-banner';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -120,7 +119,6 @@ export function SaveToCollectionPanel({
                 <span className='min-w-0 flex-1'>
                   <span
                     dir='auto'
-                    title={list.name}
                     className='block truncate text-[13px] font-medium leading-4 text-zinc-200'
                   >
                     {list.name}
@@ -156,8 +154,6 @@ export function SaveToCollectionPanel({
         <button
           type='button'
           className={ROW_CLASS}
-          onPointerEnter={warmListEditorDialog}
-          onFocus={warmListEditorDialog}
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();

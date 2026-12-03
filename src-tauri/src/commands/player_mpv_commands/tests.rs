@@ -251,6 +251,8 @@ fn mpv_config_applies_initial_playback_settings_and_passes_native_validation() {
     }
     let config = build_player_mpv_config(0.0, false, false, Some("en"), Some("off"), None);
     for (name, value) in [
+        ("force-window", json!("yes")),
+        ("input-builtin-drag-and-drop", json!("no")),
         ("load-scripts", json!("no")),
         ("resume-playback", json!("no")),
         ("save-position-on-quit", json!("no")),
@@ -277,6 +279,7 @@ fn mpv_command_allowlist_admits_only_player_verbs() {
     for command in [
         json!({"kind": "seek", "seconds": 0}),
         json!({"kind": "togglePause"}),
+        json!({"kind": "stop"}),
         json!({"kind": "load", "url": "https://example.com/x"}),
     ] {
         assert!(serde_json::from_value::<PlayerMpvCommand>(command).is_ok());
@@ -775,18 +778,73 @@ fn encoded_addon_headers_are_admitted_only_with_an_active_stream_load() {
         assert!(validate_stream_load(url, &value).is_err());
     }
 
-    let stream = (
-        validate_stream_load(url, &fields).unwrap(),
-        subtitles::request_headers(&fields),
-    );
+    let proxy_url = Url::parse("http://127.0.0.1:45123/s/token/0/stream.mkv").unwrap();
+    let stream = ActiveStream {
+        source: validate_stream_load(url, &fields).unwrap(),
+        proxy_url: proxy_url.clone(),
+        headers: subtitles::request_headers(&fields),
+    };
     let same_origin = Url::parse("HTTPS://CDN.example:443/sub.srt").unwrap();
-    assert_eq!(subtitle_headers(&stream, url, &same_origin), stream.1);
+    assert!(subtitle_headers(&stream, url, &same_origin).is_empty());
+    assert_eq!(
+        subtitle_headers(&stream, proxy_url.as_str(), &same_origin),
+        stream.headers
+    );
     assert!(subtitle_headers(&stream, "https://cdn.example/older.mkv", &same_origin).is_empty());
+    assert!(subtitle_headers(
+        &stream,
+        "http://127.0.0.1:45123/s/other/0/stream.mkv",
+        &same_origin
+    )
+    .is_empty());
     for target in [
         "http://cdn.example/sub.srt",
         "https://subs.example/sub.srt",
         "https://cdn.example:8443/sub.srt",
     ] {
-        assert!(subtitle_headers(&stream, url, &Url::parse(target).unwrap()).is_empty());
+        assert!(
+            subtitle_headers(&stream, proxy_url.as_str(), &Url::parse(target).unwrap()).is_empty()
+        );
     }
+    // Transport-owned headers are stripped even if passed directly over IPC.
+    let parsed = subtitles::request_headers(
+        "Host: evil.example,Proxy-Authorization: secret,Range: bytes=0-1,Authorization: Bearer ok",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed.get("authorization").unwrap(), "Bearer ok");
+}
+
+#[test]
+fn reused_mpv_reset_properties_restore_stock_defaults_and_language_preferences() {
+    let reset = build_reused_mpv_reset_properties(72.5, true, false, Some("ja"), Some("en"));
+    let map: std::collections::HashMap<_, _> = reset.into_iter().collect();
+    assert_eq!(map.get("volume"), Some(&json!("72.5")));
+    assert_eq!(map.get("mute"), Some(&json!("yes")));
+    assert_eq!(map.get("pause"), Some(&json!("no")));
+    assert_eq!(map.get("speed"), Some(&json!(1.0)));
+    assert_eq!(map.get("sub-delay"), Some(&json!(0.0)));
+    assert_eq!(map.get("sub-pos"), Some(&json!(100.0)));
+    assert_eq!(map.get("sub-scale"), Some(&json!(1.0)));
+    assert_eq!(map.get("sub-visibility"), Some(&json!("yes")));
+    assert_eq!(map.get("audio-delay"), Some(&json!(0.0)));
+    assert_eq!(map.get("af"), Some(&json!("")));
+    assert_eq!(map.get("aid"), Some(&json!("auto")));
+    assert_eq!(map.get("sid"), Some(&json!("auto")));
+    assert_eq!(map.get("subs-fallback"), Some(&json!("no")));
+    assert!(map
+        .get("alang")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("ja")));
+    assert!(map
+        .get("slang")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.contains("en")));
+
+    let off = build_reused_mpv_reset_properties(f64::NAN, false, true, None, Some("off"));
+    let off_map: std::collections::HashMap<_, _> = off.into_iter().collect();
+    assert_eq!(off_map.get("volume"), Some(&json!("100")));
+    assert_eq!(off_map.get("sid"), Some(&json!("no")));
+    assert_eq!(off_map.get("alang"), Some(&json!("")));
+    assert_eq!(off_map.get("slang"), Some(&json!("")));
+    assert_eq!(off_map.get("subs-fallback"), Some(&json!("default")));
 }

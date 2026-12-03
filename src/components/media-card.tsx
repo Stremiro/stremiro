@@ -14,6 +14,7 @@ import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   lazy,
+  memo,
   type MouseEvent as ReactMouseEvent,
   type RefObject,
   Suspense,
@@ -32,7 +33,7 @@ import {
 } from '@/lib/navigation';
 import { HoverTrailerPreview } from '@/components/hover-trailer-preview';
 import { InlineMenu, INLINE_MENU_EXIT_MS } from '@/components/inline-menu';
-import { RemoteImage } from '@/components/remote-image';
+import { RemoteImage, useSettledImageLayers } from '@/components/remote-image';
 import { IndeterminateBar } from '@/components/ui/skeleton';
 import { WatchProgressStrip } from '@/components/watch-progress-strip';
 import { SelectionCheck, WatchStatusIcon } from '@/components/watch-status-icon';
@@ -201,8 +202,9 @@ function ResumeProgressBar({
         <span
           aria-hidden='true'
           className={cn(
-            'pointer-events-none absolute bottom-3 right-2.5 z-20 rounded-[5px] bg-black/60 px-1.5 py-1 text-[11px] font-semibold leading-none tabular-nums text-white/90 opacity-0 backdrop-blur-xs transition-opacity duration-300 group-hover/artwork:opacity-100 motion-reduce:transition-none',
-            remaining.hidden && 'group-hover/artwork:opacity-0',
+            'pointer-events-none absolute bottom-3 right-2.5 z-20 rounded-[5px] bg-black/70 px-1.5 py-1 text-[11px] font-semibold leading-none tabular-nums text-white/90 opacity-0 transition-opacity duration-300 group-hover/artwork:opacity-100 group-hover/artwork:backdrop-blur-xs motion-reduce:transition-none',
+            remaining.hidden &&
+              'group-hover/artwork:opacity-0 group-hover/artwork:backdrop-blur-none',
           )}
         >
           {remaining.label}
@@ -230,7 +232,7 @@ function NewEpisodeBadge({ hidden = false }: { hidden?: boolean }) {
   return (
     <span
       className={cn(
-        'pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5 rounded-md border border-white/15 bg-zinc-950/85 px-2 py-1 text-[11px] font-medium leading-none text-zinc-100 shadow-sm backdrop-blur-sm transition-opacity duration-300 motion-reduce:transition-none',
+        'pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1.5 rounded-md border border-white/15 bg-zinc-950/92 px-2 py-1 text-[11px] font-medium leading-none text-zinc-100 shadow-sm transition-opacity duration-300 motion-reduce:transition-none',
         hidden && 'opacity-0',
       )}
     >
@@ -365,7 +367,7 @@ function MediaCardPoster({
         )}
 
         {subtitle && (
-          <div className='absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[5px] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold leading-none tabular-nums text-white backdrop-blur-xs'>
+          <div className='absolute bottom-2 left-2 z-10 flex max-w-[calc(100%-16px)] items-center gap-1.5 rounded-[5px] border border-white/15 bg-black/88 px-2 py-1 text-xs font-semibold leading-none tabular-nums text-white'>
             {onPlay && <Play aria-hidden='true' className='size-3 shrink-0 fill-current' />}
             {subtitle}
           </div>
@@ -393,16 +395,12 @@ function MediaCardPoster({
     >
       <p
         dir='auto'
-        title={item.title}
         className='line-clamp-2 [overflow-wrap:anywhere] text-[14.5px] font-semibold leading-[19.5px] tracking-[-0.015em] text-zinc-100/95 transition-colors duration-100 group-hover/card:text-white group-focus-within/card:text-white motion-reduce:transition-none'
       >
         {item.title}
       </p>
       {metaLine ? (
-        <p
-          title={metaLine}
-          className='truncate text-[12.5px] font-medium leading-4 tabular-nums text-zinc-300/85'
-        >
+        <p className='truncate text-[12.5px] font-medium leading-4 tabular-nums text-zinc-300/85'>
           {metaLine}
         </p>
       ) : (
@@ -775,6 +773,8 @@ function MediaCardOverlay({
       ),
     ),
   ];
+  const { visibleLayers: visibleBackdropLayers, onTopLayerReady: onTopBackdropReady } =
+    useSettledImageLayers(backdropLayers);
 
   // Hand Details the exact backdrop already cached on this hover card so frame 1 paints at full opacity.
   const openDetails = (event: ReactMouseEvent<HTMLAnchorElement>) =>
@@ -826,15 +826,22 @@ function MediaCardOverlay({
             panel === 'lists' ? 'max-h-14 border-b border-white/[0.08]' : 'max-h-[166.5px]',
           )}
         >
-          {backdropLayers.map((src, index) => (
+          {visibleBackdropLayers.map((src, index) => (
             <RemoteImage
               key={src}
               src={src}
-              fallbackSrc={index === 0 && isHttpUrl(item.poster) ? item.poster : undefined}
+              fallbackSrc={
+                src === backdropLayers[0] && isHttpUrl(item.poster) ? item.poster : undefined
+              }
               alt=''
               className='absolute inset-0 h-full w-full object-cover'
               loading='eager'
               fadeIn
+              onFadeReady={
+                visibleBackdropLayers.length > 1 && index === visibleBackdropLayers.length - 1
+                  ? onTopBackdropReady
+                  : undefined
+              }
             />
           ))}
           {trailerVideoId && armedVideoId === trailerVideoId && trailersEnabled && (
@@ -957,7 +964,6 @@ function MediaCardOverlay({
                       {/* Every other target on a resume card plays — the title link is the non-play path to details. */}
                       <a
                         href={detailsPath}
-                        title={item.title}
                         className='rounded-xs decoration-white/30 underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40'
                         onClick={openDetails}
                       >
@@ -1042,7 +1048,7 @@ function MediaCardOverlay({
                     <button
                       type='button'
                       data-media-card-primary
-                      className='accent-lattice flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-[13.5px] font-semibold tracking-[-0.01em] transition-[filter,transform] duration-150 not-aria-disabled:hover:brightness-110 not-aria-disabled:active:scale-[0.98] not-aria-disabled:active:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-act)/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#101013] aria-disabled:cursor-default aria-disabled:opacity-70 motion-reduce:transition-none motion-reduce:active:scale-100'
+                      className='play-action-primary flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2.5 text-[13.5px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#101013] aria-disabled:cursor-default aria-disabled:opacity-70 motion-reduce:transition-none'
                       onPointerEnter={warmPlayerChunk}
                       onFocus={warmPlayerChunk}
                       onClick={handlePrimaryAction}
@@ -1064,7 +1070,6 @@ function MediaCardOverlay({
                           : CARD_INACTIVE_ICON_BUTTON_CLASS_NAME,
                       )}
                       aria-label={libraryActionLabel}
-                      title={libraryActionLabel}
                       aria-busy={
                         toggleLibrary.isPending || (!libraryReady && !libraryError) || undefined
                       }
@@ -1092,7 +1097,6 @@ function MediaCardOverlay({
                           : CARD_INACTIVE_ICON_BUTTON_CLASS_NAME,
                       )}
                       aria-label='Add to List'
-                      title='Add to list'
                       aria-pressed={isInAnyList}
                       onPointerEnter={warmSaveToCollectionPanel}
                       onFocus={warmSaveToCollectionPanel}
@@ -1185,9 +1189,8 @@ function MediaCardOverlay({
   );
 }
 
-// React Compiler memoizes — `item` is referentially stable via TanStack structural sharing, so the
-// pure-props bail-out skips most re-renders. Callers must keep `onPlay`/`onRemoveFromContinue` referentially stable.
-export function MediaCard({
+// Virtualized parents recreate cards as the visible range moves. Skip retained cards with unchanged props.
+export const MediaCard = memo(function MediaCard({
   item,
   currentStatusOverride,
   isInLibraryOverride,
@@ -1537,7 +1540,7 @@ export function MediaCard({
       )}
     </article>
   );
-}
+});
 
 export function MediaCardSkeleton() {
   return (

@@ -1,10 +1,10 @@
-use super::library_commands::LibraryWriteError;
+use super::library_commands::{read_library_selection, resolve_library_items, LibraryWriteError};
 use super::playback_state::PlaybackStateService;
 use super::store_helpers::{
-    library_item_key, load_library_index, load_status_added_ids, load_watch_status_index,
-    load_watch_statuses_map, mark_status_added, normalize_watch_status, persist_index_map,
-    read_watch_status_snapshot, remove_index_ids, retain_status_added_ids, watch_status_item_key,
-    LIBRARY_LAYOUT, WATCH_STATUS_LAYOUT,
+    library_item_key, load_index, load_library_index, load_status_added_ids,
+    load_watch_status_index, load_watch_statuses_map, mark_status_added, normalize_watch_status,
+    persist_index_map, read_watch_status_snapshot, remove_index_ids, retain_status_added_ids,
+    watch_status_item_key, LIBRARY_LAYOUT, WATCH_STATUS_LAYOUT,
 };
 use super::{
     normalize_media_id, normalize_watch_progress_type, run_typed_store_op, DurableStore,
@@ -90,8 +90,13 @@ pub(super) fn write_watch_status(
     let Some(canonical) = normalize_bulk_status(status)? else {
         // Validate the library before the status commits; statuses commit first
         // so a failed library save can't leave a status on a removed title.
-        let library_index = load_library_index(library_store)?;
         let status_added = load_status_added_ids(library_store).contains(&item_id);
+        let library_index = if status_added {
+            load_library_index(library_store)?
+        } else {
+            // Alias donors must merge in the persisted index order.
+            load_index(library_store, LIBRARY_INDEX_KEY)?
+        };
         let ids = HashSet::from([item_id.as_str()]);
         remove_index_ids(store, WATCH_STATUS_LAYOUT, index, &ids);
         store.save()?;
@@ -101,11 +106,7 @@ pub(super) fn write_watch_status(
             return Ok(None);
         }
         library_store.save()?;
-        return match super::library_commands::resolve_library_items(library_store, vec![item_id]) {
-            Ok(mut items) => Ok(items.pop()),
-            Err(LibraryWriteError::InvalidItem(_)) => Ok(None),
-            Err(error) => Err(error.into()),
-        };
+        return Ok(read_library_selection(library_store, library_index, &ids).remove(&item_id));
     };
 
     let mut aliases = Vec::new();
@@ -164,7 +165,9 @@ pub(super) fn set_continue_watching_dismissed_targets(
     targets: &[(String, String)],
     dismissed: bool,
 ) {
-    if let Err(error) = playback_state.set_watch_status_dismissals(app, targets, dismissed) {
+    if let Err(error) = playback_state.with_resume_store(app, |store| {
+        store.set_watch_status_dismissals(targets, dismissed)
+    }) {
         crate::operational_log::log_warn(
             "watch-status",
             "dismiss-continue-watching",
@@ -182,13 +185,6 @@ fn normalize_bulk_status(status: Option<String>) -> Result<Option<String>, Watch
             })
         })
         .transpose()
-}
-
-fn resolve_bulk_status_items(
-    store: &DurableStore,
-    ids: Vec<String>,
-) -> Result<Vec<MediaItem>, WatchStatusError> {
-    Ok(super::library_commands::resolve_library_items(store, ids)?)
 }
 
 /// Bulk clears run inside the Library page, so the titles stay and become the user's own.
@@ -254,7 +250,7 @@ pub async fn bulk_set_watch_status(
             return Ok(0);
         }
         let library_store = super::open_store(&app, LIBRARY_STORE_FILE)?;
-        let items = resolve_bulk_status_items(&library_store, ids)?;
+        let items = resolve_library_items(&library_store, ids)?;
         let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
         let store = super::open_store(&app, WATCH_STATUS_STORE_FILE)?;
         let dismiss = hides_from_continue_watching(status.as_deref());
@@ -290,7 +286,7 @@ mod tests {
         store: &DurableStore,
         ids: Vec<String>,
     ) -> Result<Vec<String>, WatchStatusError> {
-        Ok(resolve_bulk_status_items(store, ids)?
+        Ok(resolve_library_items(store, ids)?
             .into_iter()
             .map(|item| item.id)
             .collect())
@@ -353,8 +349,13 @@ mod tests {
         let (statuses, library) = test_store_pair();
         let mut saved = test_media_item("saved", "movie");
         saved.poster = Some("https://example.com/saved.jpg".into());
-        library.store.set(LIBRARY_INDEX_KEY, json!(["alias"]));
-        library.store.set(library_item_key("alias"), json!(saved));
+        let mut donor = saved.clone();
+        donor.title = "Prior metadata".into();
+        let mut incoming = saved.clone();
+        incoming.poster = None;
+        library.store.set(LIBRARY_INDEX_KEY, json!(["z", "a"]));
+        library.store.set(library_item_key("z"), json!(donor));
+        library.store.set(library_item_key("a"), json!(incoming));
         library.store.save().unwrap();
         let before = std::fs::read(&library.path).unwrap();
         let actual =

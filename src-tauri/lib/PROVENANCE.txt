@@ -1,27 +1,44 @@
-Native runtime pair provenance — status 2026-11-10
+Native runtime pair provenance — status 2026-12-01
 =====================================================
 
 The two DLLs in this directory are the packaged libmpv pair
 (tauri.conf.json ships lib/*.dll as resources). Assert-NativeRuntimePair in
 scripts/build-tauri.ps1 fails packaging if this pair is missing, duplicated,
-locked, or diverges from a dev-time copy at src-tauri/.
-That packaging consistency check does not authenticate either binary.
-Known TLS/origin-isolation defects remain in this native runtime.
-mpv provenance and distribution obligations are still unresolved; the
-v0.9.4-beta release uses these unchanged binaries, not a hardened rebuild.
+locked, diverges from a dev-time copy at src-tauri/, or does not match the
+active SHA-256 digests recorded below. That packaging consistency check does
+not cryptographically authenticate either binary.
+
+Runtime transport note: Stremiro routes playback loads through its Rust
+loopback media proxy (reqwest + rustls + platform verifier) so libmpv does not
+receive addon request headers. The proxy applies fetch_policy redirect and
+same-origin rules across HTTP redirects and rewritten HLS/DASH manifests
+(UTF-8 playlists/MPDs up to 8 MiB on 200 or full-file 206 responses; binary,
+partial-range, and non-200 bodies pass through verbatim). In direct ctypes
+probes against the staged v0.42.0 libmpv-2.dll with tls-verify=yes, native
+libcurl rejected both an untrusted self-signed certificate and a trusted
+wrong-host certificate (control passed with tls-verify=no).
 
 libmpv-2.dll
   Product      : mpv (libmpv client API)
-  Version      : v0.41.0-157-gdb22a4528 (embedded FileVersion/ProductVersion)
+  Version      : v0.42.0 (first-party Windows x86-64 MinGW LGPL build)
   Architecture : x86_64 (Windows)
-  Size         : 95,792,128 bytes
-  SHA-256      : C47E0F103169C834AD686AA998E041FD6C8520937EDCDA75A5D107923F41D470
-  Source       : prebuilt Windows mpv binary; upstream https://mpv.io
-                 (exact distribution build unverified — record download URL
-                 here when the DLL is next updated)
-  License      : unverified for these bytes; mpv supports GPL/LGPL builds,
-                 and linked dependencies affect the applicable version.
-                 Confirm the actual build and distribution obligations.
+  Size         : 125,790,720 bytes
+  SHA-256      : 94FB87247732C59915CD59808BC582E843A71C22214B7B6C1E5563AA8149CEF4
+  Release      : https://github.com/mpv-player/mpv/releases/tag/v0.42.0
+  Build        : https://github.com/mpv-player/mpv/actions/runs/41936479105
+  Build job    : https://github.com/mpv-player/mpv/actions/runs/41936479105/job/126946096816
+  Build image  : ghcr.io/btbn/ffmpeg-builds/win64-lgpl@sha256:d2290020ecfd15e95366c828f236c7e3d8066fd6a92507d93b6b119bc3aed48a
+  Commit       : b0841e8c4d156b8403dc1876c4cbd9011eb583f3
+  ZIP SHA-256  : 8E5F77430EFC53EF175804BA6618527E3AF0448A0DCABF04D3CC72659D1A6FCE
+  Verification : Downloaded ZIP matches the GitHub release and CI artifact
+                 digests; detached GPG signature verifies against maintainer
+                 key DE537FA4CD83E657227D6461D6CA75F6505F42A5 (local trust
+                 undefined). Extracted DLL matches the SHA-256 recorded above.
+  License      : Archive includes LICENSE.LGPL (LGPL-2.1), while its FFmpeg
+                 build log reports LGPL v3 or later. Exact linked dependency
+                 and corresponding-source records still need to be captured
+                 before public binary redistribution. See licenses/NOTICE.txt
+                 for bundled notices and identified source revisions.
   Runtime reqs : none beyond the OS (self-contained build).
 
 libmpv-wrapper.dll
@@ -42,6 +59,18 @@ libmpv-wrapper.dll
   License      : LGPL-2.1 (native upstream manifest/LICENSE), not the
                  separate Rust/JavaScript plugin's MPL-2.0 license.
 
-Update procedure: replace both DLLs as a pair, re-record size/SHA-256/version
-above, and let Assert-NativeRuntimePair verify the staged set. Never ship a
-wrapper built for a different libmpv ABI than the DLL beside it.
+Historical superseded record (pre-2026-12-01, no longer staged)
+  Previous DLL : libmpv-2.dll v0.41.0-157-gdb22a4528 (embedded FileVersion)
+  Size         : 95,792,128 bytes
+  Digest       : C47E0F103169C834AD686AA998E041FD6C8520937EDCDA75A5D107923F41D470
+  Notes        : Prebuilt Windows mpv binary (exact distribution build and
+                 license unverified; known native TLS wrong-host acceptance
+                 and origin-isolation defects in the v0.9.4-beta era).
+
+Update procedure: verify both DLLs together, record the version, size and
+SHA-256 of any replacement, and run Assert-NativeRuntimePair for packaging
+consistency. Check wrapper ABI compatibility before staging a new core.
+Archive the corresponding source, applied patches, and build scripts for
+the exact runtime before publishing the installer. As of 2026-12-03 the
+pinned upstream build image above returned HTTP 404; the latest image is
+still available and does not establish the dependencies of this DLL.

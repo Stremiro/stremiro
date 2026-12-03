@@ -35,11 +35,7 @@ import {
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { InlineMenu } from '@/components/inline-menu';
 import { useSearchParams } from 'react-router';
-import {
-  CreateListDialog,
-  RenameListDialog,
-  warmListEditorDialog,
-} from '@/components/list/list-editor-dialog';
+import { CreateListDialog, RenameListDialog } from '@/components/list/list-editor-dialog';
 import { MEDIA_CARD_GRID_CLASS_NAME } from '@/components/media-card';
 import { PosterThumb } from '@/components/poster-thumb';
 import {
@@ -278,9 +274,6 @@ function SortableListCard({
             <button
               type='button'
               aria-label={`Edit ${list.name}`}
-              title='Edit list'
-              onPointerEnter={warmListEditorDialog}
-              onFocus={warmListEditorDialog}
               onClick={() => onRename(list)}
               className={CARD_HEADER_ACTION_CLASS}
             >
@@ -289,7 +282,6 @@ function SortableListCard({
             <button
               type='button'
               aria-label={`Delete ${list.name}`}
-              title='Delete list'
               disabled={isDeleting}
               onClick={() => onDelete(list)}
               className={cn(
@@ -327,7 +319,6 @@ function SortableListCard({
               key: 'rename',
               label: 'Edit',
               icon: Pencil,
-              onWarm: warmListEditorDialog,
               onSelect: () => onRename(list),
             },
             {
@@ -447,7 +438,6 @@ function SortableItemRow({
           <div className='mt-2 px-0.5'>
             <span
               dir='auto'
-              title={item.title}
               className='line-clamp-2 min-h-[2.5em] text-[14px] font-semibold leading-5 text-zinc-100 [overflow-wrap:anywhere]'
             >
               {item.title}
@@ -474,11 +464,7 @@ function SortableItemRow({
           className={cn(!isSelected && 'bg-black/40 group-hover/item:border-white/50')}
         />
         <PosterThumb poster={item.poster} title={item.title} mediaType={item.type} size='md' />
-        <span
-          dir='auto'
-          title={item.title}
-          className='truncate text-[14.5px] font-medium text-zinc-100'
-        >
+        <span dir='auto' className='truncate text-[14.5px] font-medium text-zinc-100'>
           {item.title}
         </span>
       </button>
@@ -564,7 +550,6 @@ function SortableItemRow({
           <span className='mt-2 block px-0.5'>
             <span
               dir='auto'
-              title={item.title}
               className='line-clamp-2 min-h-[2.5em] text-[14px] font-semibold leading-5 text-zinc-200 transition-colors duration-150 group-hover/item:text-white [overflow-wrap:anywhere] motion-reduce:transition-none'
             >
               {item.title}
@@ -625,7 +610,6 @@ function SortableItemRow({
         <span className='flex-1 min-w-0'>
           <span
             dir='auto'
-            title={item.title}
             className='block text-[14.5px] font-semibold tracking-[-0.01em] text-zinc-200 group-hover:text-white transition-colors duration-150 truncate motion-reduce:transition-none'
           >
             {item.title}
@@ -776,7 +760,6 @@ function ListItemsView({ list }: { list: UserList }) {
   const { triggerRef: selectionTriggerRef, ...selection } = useCollectionSelection(
     list.item_ids,
     filteredIds,
-    true,
     bulkRemove.isPending || reorderItems.isPending,
     false,
     addTitlesButtonRef,
@@ -897,13 +880,11 @@ function ListItemsView({ list }: { list: UserList }) {
         <CollectionBulkActionBar
           selectedCount={selection.selectedIds.size}
           filteredCount={filtered.length}
-          allFilteredSelected={
-            filtered.length > 0 && filtered.every((item) => selection.selectedIds.has(item.id))
-          }
+          allFilteredSelected={selection.allVisibleSelected}
           selectAllDisabled={selectAllDisabled}
           isBusy={bulkRemove.isPending || reorderItems.isPending}
-          onSelectAll={() => selection.selectAll(filteredIds)}
-          onInvert={() => selection.invert(filteredIds)}
+          onSelectAll={selection.selectAll}
+          onInvert={selection.invert}
           onClear={selection.clear}
           onDone={selection.exit}
           onRemove={() => void removeSelected()}
@@ -1244,7 +1225,7 @@ export function ListsManager({ expectedCount }: { expectedCount?: number }) {
   useFindShortcut(
     () =>
       listFilterRef.current ??
-      listsContainerRef.current?.querySelector<HTMLInputElement>('input[type="search"]') ??
+      listsContainerRef.current?.querySelector<HTMLInputElement>('input[data-search-field]') ??
       null,
   );
 
@@ -1290,8 +1271,6 @@ export function ListsManager({ expectedCount }: { expectedCount?: number }) {
           )}
           <Button
             ref={newListButtonRef}
-            onPointerEnter={warmListEditorDialog}
-            onFocus={warmListEditorDialog}
             onClick={() => setCreateOpen(true)}
             className='accent-lattice h-9 gap-2 rounded-lg border-0 px-3.5 text-[13px] font-semibold'
           >
@@ -1333,8 +1312,6 @@ export function ListsManager({ expectedCount }: { expectedCount?: number }) {
           </div>
           <Button
             size='sm'
-            onPointerEnter={warmListEditorDialog}
-            onFocus={warmListEditorDialog}
             onClick={() => setCreateOpen(true)}
             className='accent-lattice mt-1 h-9 border-0 px-4 text-xs font-semibold'
           >

@@ -22,8 +22,7 @@ use self::stream_health::{
 };
 use super::history_helpers::should_skip_watch_progress_save;
 use super::resume_store::{
-    ContinueWatchingDismissal, DismissalSource, HistoryMergeError, ProgressWrite, ResumeStore,
-    ResumeTitleIdentity,
+    ContinueWatchingDismissal, HistoryMergeError, ProgressWrite, ResumeStore,
 };
 use super::store_helpers::{clear_index_domain, decode_string_list};
 use super::{normalize_media_id, normalize_watch_progress_type, DurableStore, WatchProgress};
@@ -206,7 +205,7 @@ impl PlaybackStateService {
                 .is_ok()
     }
 
-    fn with_resume_store<T>(
+    pub(crate) fn with_resume_store<T>(
         &self,
         app: &AppHandle,
         operation: impl FnOnce(&mut ResumeStore) -> Result<T, String>,
@@ -262,20 +261,6 @@ impl PlaybackStateService {
         })
     }
 
-    pub(crate) fn should_skip_history_write(
-        &self,
-        key: &str,
-        incoming: &WatchProgress,
-        persisted_history: Option<&WatchProgress>,
-    ) -> bool {
-        self.cached_history_write_decision(key, incoming)
-            .or_else(|| {
-                persisted_history
-                    .map(|existing| should_skip_watch_progress_save(existing, incoming))
-            })
-            .unwrap_or(false)
-    }
-
     pub(crate) fn cached_history_write_decision(
         &self,
         key: &str,
@@ -313,91 +298,20 @@ impl PlaybackStateService {
         if cached.len() <= MAX_CACHED_HISTORY {
             return;
         }
-        let mut ordered: Vec<(u64, &String)> = cached
+        let mut ordered: Vec<(u64, &str)> = cached
             .iter()
-            .map(|(key, item)| (item.last_watched, key))
+            .map(|(key, item)| (item.last_watched, key.as_str()))
             .collect();
         let overflow = cached.len() - MAX_CACHED_HISTORY;
         ordered.select_nth_unstable(overflow - 1);
         let victims: Vec<String> = ordered
             .into_iter()
             .take(overflow)
-            .map(|(_, key)| key.clone())
+            .map(|(_, key)| key.to_string())
             .collect();
         for key in victims {
             cached.remove(&key);
         }
-    }
-
-    pub(crate) fn load_resume_entries(
-        &self,
-        app: &AppHandle,
-    ) -> Result<Vec<(String, WatchProgress)>, String> {
-        self.with_resume_store(app, |resume_store| resume_store.load_entries())
-    }
-
-    pub(crate) fn load_continue_watching_entries(
-        &self,
-        app: &AppHandle,
-        terminal_status_ids: &[&str],
-    ) -> Result<Vec<(String, WatchProgress)>, String> {
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_continue_watching_entries(terminal_status_ids)
-        })
-    }
-
-    pub(crate) fn load_continue_watching_dismissals(
-        &self,
-        app: &AppHandle,
-        source: DismissalSource,
-    ) -> Result<Vec<ContinueWatchingDismissal>, String> {
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_continue_watching_dismissals(source)
-        })
-    }
-
-    pub(crate) fn set_watch_status_dismissals(
-        &self,
-        app: &AppHandle,
-        targets: &[(String, String)],
-        dismissed: bool,
-    ) -> Result<(), String> {
-        self.with_resume_store(app, |store| {
-            store.set_watch_status_dismissals(targets, dismissed)
-        })
-    }
-
-    pub(crate) fn set_continue_watching_dismissed(
-        &self,
-        app: &AppHandle,
-        media_type: &str,
-        media_id: &str,
-        dismissed: bool,
-    ) -> Result<(), String> {
-        self.with_resume_store(app, |resume_store| {
-            if dismissed {
-                resume_store.dismiss_continue_watching(media_type, media_id)
-            } else {
-                resume_store.restore_continue_watching(media_type, media_id)
-            }
-        })
-    }
-
-    pub(crate) fn load_latest_resume_title_identities(
-        &self,
-        app: &AppHandle,
-        media_ids: &[&str],
-    ) -> Result<Vec<ResumeTitleIdentity>, String> {
-        if media_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_latest_title_identities(media_ids)
-        })
-    }
-
-    pub(crate) fn resume_counts(&self, app: &AppHandle) -> Result<(usize, usize), String> {
-        self.with_resume_store(app, |resume_store| resume_store.counts())
     }
 
     pub(crate) fn has_learned_playback_data(&self, app: &AppHandle) -> Result<bool, String> {
@@ -416,44 +330,6 @@ impl PlaybackStateService {
                     .is_some_and(|members| members.iter().any(serde_json::Value::is_string))
             })
         }))
-    }
-
-    pub(crate) fn total_watch_time_secs(&self, app: &AppHandle) -> Result<u64, String> {
-        self.with_resume_store(app, |resume_store| resume_store.total_watch_time_secs())
-    }
-
-    pub(crate) fn load_resume_entries_for_media_ids(
-        &self,
-        app: &AppHandle,
-        media_ids: &[&str],
-    ) -> Result<Vec<(String, WatchProgress)>, String> {
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_entries_for_media_ids(media_ids)
-        })
-    }
-
-    pub(crate) fn load_resume_entries_for_title(
-        &self,
-        app: &AppHandle,
-        media_type: &str,
-        media_id: &str,
-    ) -> Result<Vec<(String, WatchProgress)>, String> {
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_entries_for_title(media_type, media_id)
-        })
-    }
-
-    pub(crate) fn load_resume_entries_for_episode(
-        &self,
-        app: &AppHandle,
-        media_type: &str,
-        media_id: &str,
-        season: u32,
-        episode: u32,
-    ) -> Result<Vec<(String, WatchProgress)>, String> {
-        self.with_resume_store(app, |resume_store| {
-            resume_store.load_entries_for_episode(media_type, media_id, season, episode)
-        })
     }
 
     pub(crate) fn import_history_entries(
@@ -490,9 +366,9 @@ impl PlaybackStateService {
             }
             Ok(resume_store
                 .merge_entries(entries, is_backup_import, dismissals)
-                .map(|(imported_entries, pruned)| {
+                .map(|imported_entries| {
                     let imported = imported_entries.len();
-                    self.mark_history_persisted(imported_entries, pruned, start_generation);
+                    self.mark_history_persisted(imported_entries, false, start_generation);
                     imported
                 }))
         })??;
@@ -501,14 +377,6 @@ impl PlaybackStateService {
         self.bump_history_generation();
 
         Ok(imported)
-    }
-
-    pub(crate) fn get_resume_entry(
-        &self,
-        app: &AppHandle,
-        key: &str,
-    ) -> Result<Option<WatchProgress>, String> {
-        self.with_resume_store(app, |resume_store| resume_store.get_entry(key))
     }
 
     pub(crate) fn remove_keys(&self, app: &AppHandle, keys: &[String]) -> Result<(), String> {
@@ -532,9 +400,26 @@ impl PlaybackStateService {
         Ok(())
     }
 
+    pub(crate) fn trim_idle_caches(&self) {
+        let mut persisted = lock_or_recover(&self.persisted_history);
+        persisted.clear();
+        persisted.shrink_to_fit();
+        drop(persisted);
+        // Only shrink an already-open SQLite connection; never open the DB during an idle sweep.
+        if let Ok(guard) = self.resume_store.try_lock() {
+            if let Some(store) = guard.as_ref() {
+                store.shrink_memory();
+            }
+        }
+    }
+
     pub(crate) fn clear(&self, app: &AppHandle) -> Result<(), String> {
         // A failed JSON open must not leave cached snapshots suppressing re-saves.
-        lock_or_recover(&self.persisted_history).clear();
+        {
+            let mut persisted = lock_or_recover(&self.persisted_history);
+            persisted.clear();
+            persisted.shrink_to_fit();
+        }
 
         let store = self.open_state_store(app)?;
         self.bump_history_reset_epoch();
@@ -543,7 +428,11 @@ impl PlaybackStateService {
         self.with_resume_store(app, |resume_store| resume_store.clear())?;
         self.bump_history_generation();
         // A save may have refilled the cache during the JSON preflight.
-        lock_or_recover(&self.persisted_history).clear();
+        {
+            let mut persisted = lock_or_recover(&self.persisted_history);
+            persisted.clear();
+            persisted.shrink_to_fit();
+        }
 
         // Writers hold this lock across check + mutation + save, so these deletes
         // can't be raced by an in-flight writer past its check.

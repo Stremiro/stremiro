@@ -2,6 +2,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toLocalDate } from '@/lib/schedule-dates';
 import { Loader2 } from 'lucide-react';
 import {
+  lazy,
+  Suspense,
   useCallback,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -16,7 +18,6 @@ import {
 } from 'react';
 import { DesktopTitlebar } from '@/components/desktop-titlebar';
 import { MiniPlayer } from '@/components/mini-player';
-import { PlayerSkipButton } from '@/components/player-action-overlays';
 import {
   PlayerContextActions,
   PlayerControlsRow,
@@ -27,18 +28,22 @@ import {
   CHROME_ENTER_TIMING_CLASS,
   CHROME_EXIT_TIMING_CLASS,
 } from '@/components/player-chrome-styles';
-import { PlayerEpisodesPanel } from '@/components/player-episodes-panel';
 import { PlayerOsdOverlay } from '@/components/player-osd-overlay';
 import { PlayerEdgeProgress, PlayerProgressBar } from '@/components/player-progress-bar';
 import { PlayerPipChrome } from '@/components/player-pip-chrome';
-import { PlayerShortcutsOverlay } from '@/components/player-shortcuts-overlay';
 import { AudioTrackSelector, SubtitleTrackSelector } from '@/components/player-track-selectors';
-import { StreamSelector } from '@/components/stream-selector';
+import {
+  panelChunks,
+  warmPlayerEpisodesPanelChunk,
+  warmStreamSelectorChunk,
+} from '@/lib/route-chunks';
 import {
   PlayerEndCard,
   PlayerErrorOverlay,
   PlayerIdleOverlay,
   PlayerPauseResumeButton,
+  PlayerShortcutsOverlay,
+  PlayerSkipButton,
   PlayerUpNextCard,
 } from '@/components/player-state-overlays';
 import { RemoteImage } from '@/components/remote-image';
@@ -60,7 +65,6 @@ import { usePlayerTrackController } from '@/hooks/use-player-track-controller';
 import { usePlayerAddonSubtitles } from '@/hooks/use-player-addon-subtitles';
 import { usePlayerAutoResolve } from '@/hooks/use-player-auto-resolve';
 import { usePlayerHotkeys } from '@/hooks/use-player-hotkeys';
-import { usePlayerIdleOverlay } from '@/hooks/use-player-idle-overlay';
 import { getPlayerStreamLoadKey, usePlayerMpvLifecycle } from '@/hooks/use-player-mpv-lifecycle';
 import { usePlayerStreamSession } from '@/hooks/use-player-stream-session';
 import {
@@ -68,7 +72,7 @@ import {
   useMiniPlayerSurface,
   usePlayerSurfaceLayout,
 } from '@/hooks/use-player-surface-layout';
-import { usePlayerUiTimers } from '@/hooks/use-player-ui-timers';
+import { usePlayerIdleOverlay, usePlayerUiTimers } from '@/hooks/use-player-ui-timers';
 import { usePlayerViewportMode } from '@/hooks/use-player-viewport-mode';
 import { usePlayerVolumeControls } from '@/hooks/use-player-volume-controls';
 import { useStreamRecovery } from '@/hooks/use-stream-recovery';
@@ -116,7 +120,7 @@ import {
   resolvePlayerLaunch,
   resolveSafeInternalReturnPath,
 } from '@/lib/player-navigation';
-import { createPlaybackClock } from '@/lib/player-clock';
+import { createPlaybackClock, subscribeWhileHidden } from '@/lib/player-clock';
 import {
   blurActivePlayerControl,
   createWheelSeekAccumulator,
@@ -145,7 +149,7 @@ import {
   SKIP_TIMES_STALE_TIME_MS,
 } from '@/lib/query-invalidation';
 import { type PlayerStreamRequest, resolvePlayerStream } from '@/lib/resolve-player-stream';
-import type { StreamSelectorTarget } from '@/lib/stream-selector-target';
+import type { StreamSelectorTarget } from '@/lib/stream-selector-utils';
 import { createSubscribableStore } from '@/lib/subscribable-store';
 import {
   clearTimer,
@@ -240,6 +244,9 @@ function ExpandHeroSplash({
 const NEXT_EPISODE_AUTO_RESOLVE_TIMEOUT_MS = 12_000;
 // Remaining seconds that count as credits when SkipDB has no tail segment.
 const CREDITS_NEXT_EPISODE_LEAD_SECS = 30;
+const LazyStreamSelector = lazy(panelChunks.streamSelector);
+const LazyPlayerEpisodesPanel = lazy(panelChunks.playerEpisodesPanel);
+
 // An estimated intro skip is offered only over the opening stretch, never auto-applied.
 const INTRO_ESTIMATE_WINDOW_SECS = 600;
 type SelectedEpisodeStreamTarget = NextEpisodeStreamCoordinates & { startTime?: number };
@@ -786,20 +793,29 @@ export function Player() {
       ? nonBlank(openingStreamSource) || openingStreamName.trim()
       : undefined;
 
-  /** Skip segment under the playhead (1s lead-in); clock-subscribed so only segment changes re-render. */
-  const activeSkipSegment = useSyncExternalStore(clock.subscribe, () => {
-    if (!skipSegments.length || !duration) return null;
-    const time = clock.getSnapshot();
-    return skipSegments.find((seg) => time >= seg.start_time - 1 && time < seg.end_time) ?? null;
-  });
+  /** Skip segment under the playhead (1s lead-in); clock-subscribed only when preconditions hold. */
+  const hasSkipSegments = skipSegments.length > 0 && duration > 0;
+  const activeSkipSegment = useSyncExternalStore(
+    hasSkipSegments ? clock.subscribe : subscribeWhileHidden,
+    () => {
+      if (!hasSkipSegments) return null;
+      const time = clock.getSnapshot();
+      return skipSegments.find((seg) => time >= seg.start_time - 1 && time < seg.end_time) ?? null;
+    },
+  );
   const hasActiveSkipSegmentStarted = useSyncExternalStore(
-    clock.subscribe,
+    activeSkipSegment !== null ? clock.subscribe : subscribeWhileHidden,
     () => activeSkipSegment !== null && clock.getSnapshot() >= activeSkipSegment.start_time,
   );
-  const inCreditsWindow = useSyncExternalStore(clock.subscribe, () => {
-    const time = clock.getSnapshot();
-    return duration > 0 && time > 0 && duration - time <= CREDITS_NEXT_EPISODE_LEAD_SECS;
-  });
+  const canEnterCreditsWindow = !!nextEpisode && !activeSkipSegment && duration > 0;
+  const inCreditsWindow = useSyncExternalStore(
+    canEnterCreditsWindow ? clock.subscribe : subscribeWhileHidden,
+    () => {
+      if (!canEnterCreditsWindow) return false;
+      const time = clock.getSnapshot();
+      return time > 0 && duration - time <= CREDITS_NEXT_EPISODE_LEAD_SECS;
+    },
+  );
   // SkipDB's "skip ~Xs" fallback for episodes without intro timestamps: once per episode, only while
   // the chrome is up so it never sits over the opening scenes.
   const introEstimateSecs = skipTimes?.intro_estimate_secs;
@@ -807,22 +823,26 @@ export function Player() {
   const [introEstimateUsedKey, setIntroEstimateUsedKey] = useState<string | null>(null);
   const [introEstimatePendingKey, setIntroEstimatePendingKey] = useState<string | null>(null);
   const introEstimatePendingRef = useRef<string | null>(null);
-  const introEstimateOffered = useSyncExternalStore(clock.subscribe, () => {
-    if (
-      !introEstimateSecs ||
-      introEstimateUsedKey === introEstimateKey ||
-      introEstimatePendingKey === introEstimateKey ||
-      activeSkipSegment
-    )
-      return false;
-    if (!isExpanded || (isPlaying && !showControls)) return false;
-    const time = clock.getSnapshot();
-    return (
-      time > 0 &&
-      time < Math.min(INTRO_ESTIMATE_WINDOW_SECS, duration / 4) &&
-      time + introEstimateSecs < duration
-    );
-  });
+  const canOfferIntroEstimate =
+    !!introEstimateSecs &&
+    duration > 0 &&
+    introEstimateUsedKey !== introEstimateKey &&
+    introEstimatePendingKey !== introEstimateKey &&
+    !activeSkipSegment &&
+    isExpanded &&
+    (!isPlaying || showControls);
+  const introEstimateOffered = useSyncExternalStore(
+    canOfferIntroEstimate ? clock.subscribe : subscribeWhileHidden,
+    () => {
+      if (!canOfferIntroEstimate) return false;
+      const time = clock.getSnapshot();
+      return (
+        time > 0 &&
+        time < Math.min(INTRO_ESTIMATE_WINDOW_SECS, duration / 4) &&
+        time + introEstimateSecs < duration
+      );
+    },
+  );
 
   // The frameless window hides document.title; it still feeds the OS taskbar tooltip.
   const currentEpisodeLabel = formatSeasonEpisode(resolvedAbsoluteSeason, resolvedAbsoluteEpisode);
@@ -1125,6 +1145,7 @@ export function Player() {
   };
 
   const openPreparedStreamSelector = (nextTarget: SelectedEpisodeStreamTarget | null) => {
+    warmStreamSelectorChunk();
     selectorCommittedReloadRef.current = null;
     selectorOpenRequestIdRef.current += 1;
     clearNextEpisodeRequest();
@@ -2055,6 +2076,7 @@ export function Player() {
     if (showEpisodes) {
       closeEpisodesPanel();
     } else {
+      warmPlayerEpisodesPanelChunk();
       setEpisodesPanelMounted(true);
       setShowEpisodes(true);
     }
@@ -2162,16 +2184,17 @@ export function Player() {
   };
 
   // Docked mounts skip the expanded-chrome release entirely.
-  const releaseInactiveControls = useEffectEvent(() => {
-    if (!isExpanded) return;
-    windowActiveRef.current = false;
-    handleMouseLeave();
-  });
-  const releaseOutsideControls = useEffectEvent(() => {
-    if (!isExpanded) return;
-    handleMouseLeave();
-  });
-  useWindowRelease(releaseInactiveControls, releaseOutsideControls);
+  useWindowRelease(
+    () => {
+      if (!isExpanded) return;
+      windowActiveRef.current = false;
+      handleMouseLeave();
+    },
+    () => {
+      if (!isExpanded) return;
+      handleMouseLeave();
+    },
+  );
   useEffect(() => {
     if (!isExpanded) return;
     const handleFocus = () => {
@@ -2310,10 +2333,11 @@ export function Player() {
       streamEpisode: resolvedStreamEpisode,
     },
   );
-  // At EOF a resume press would just re-hit EOF.
+  // At EOF a resume press would just re-hit EOF; only subscribe while paused in expanded mode.
+  const canCheckEndOfStream = !isPlaying && isExpanded && !isPip && duration > 0;
   const atEndOfStream = useSyncExternalStore(
-    clock.subscribe,
-    () => duration > 0 && clock.getSnapshot() >= Math.max(duration - 0.5, 0),
+    canCheckEndOfStream ? clock.subscribe : subscribeWhileHidden,
+    () => canCheckEndOfStream && clock.getSnapshot() >= Math.max(duration - 0.5, 0),
   );
   const showPauseResume =
     !isPlaying &&
@@ -2460,22 +2484,24 @@ export function Player() {
   // The selector portals over either surface; `mounted` (not `open`) gates the tree so the exit animation plays.
   const streamSelectorNode =
     streamSelectorState.mounted && type && id ? (
-      <StreamSelector
-        open={showStreamSelector}
-        onClose={closeStreamSelector}
-        onClosed={handleStreamSelectorClosed}
-        onBeforePlayerNavigation={prepareForSelectorNavigation}
-        target={selectorTarget}
-        getStartTime={() =>
-          isSelectorForCurrentEpisode
-            ? playableResumePosition(
-                observedPositionRef.current === null ? undefined : clock.getSnapshot(),
-                startTime,
-              )
-            : (selectedEpisodeStreamTarget?.startTime ?? 0)
-        }
-        currentStreamKey={activeStreamKey}
-      />
+      <Suspense fallback={null}>
+        <LazyStreamSelector
+          open={showStreamSelector}
+          onClose={closeStreamSelector}
+          onClosed={handleStreamSelectorClosed}
+          onBeforePlayerNavigation={prepareForSelectorNavigation}
+          target={selectorTarget}
+          getStartTime={() =>
+            isSelectorForCurrentEpisode
+              ? playableResumePosition(
+                  observedPositionRef.current === null ? undefined : clock.getSnapshot(),
+                  startTime,
+                )
+              : (selectedEpisodeStreamTarget?.startTime ?? 0)
+          }
+          currentStreamKey={activeStreamKey}
+        />
+      </Suspense>
     ) : null;
 
   const canGoPrevious = !!previousEpisode && !isResolving;
@@ -2909,24 +2935,28 @@ export function Player() {
       />
 
       {episodesPanelMounted && (
-        <PlayerEpisodesPanel
-          panelRef={episodesPanelFrameRef}
-          open={showEpisodes}
-          isFullscreen={isFullscreen}
-          seasons={seasons}
-          selectedSeason={selectedSeason}
-          onSeasonChange={setSelectedSeason}
-          episodes={episodes ?? EMPTY_EPISODES}
-          currentSeason={resolvedAbsoluteSeason}
-          currentEpisode={resolvedAbsoluteEpisode}
-          backdrop={backdrop}
-          mediaId={id}
-          episodeProgress={episodeProgress}
-          watchedEpisodeCeiling={titleWatchProgress?.watchedEpisodeCeiling}
-          resumeTarget={episodeResumeTarget}
-          onEpisodeSelect={(ep) => openStreamSelectorForEpisode(ep, { pauseCurrentPlayback: true })}
-          onClose={closeEpisodesPanel}
-        />
+        <Suspense fallback={null}>
+          <LazyPlayerEpisodesPanel
+            panelRef={episodesPanelFrameRef}
+            open={showEpisodes}
+            isFullscreen={isFullscreen}
+            seasons={seasons}
+            selectedSeason={selectedSeason}
+            onSeasonChange={setSelectedSeason}
+            episodes={episodes ?? EMPTY_EPISODES}
+            currentSeason={resolvedAbsoluteSeason}
+            currentEpisode={resolvedAbsoluteEpisode}
+            backdrop={backdrop}
+            mediaId={id}
+            episodeProgress={episodeProgress}
+            watchedEpisodeCeiling={titleWatchProgress?.watchedEpisodeCeiling}
+            resumeTarget={episodeResumeTarget}
+            onEpisodeSelect={(ep) =>
+              openStreamSelectorForEpisode(ep, { pauseCurrentPlayback: true })
+            }
+            onClose={closeEpisodesPanel}
+          />
+        </Suspense>
       )}
 
       {showShortcuts && <PlayerShortcutsOverlay keymap={keymap} onClose={closeShortcuts} />}

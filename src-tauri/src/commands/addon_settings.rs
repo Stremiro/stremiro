@@ -153,7 +153,7 @@ async fn refresh_installed_addon_capabilities(
 /// Returns whether snapshots changed and whether their routing changed.
 pub(super) fn merge_classified_capabilities(
     latest: &mut [AddonConfig],
-    classified: Vec<AddonConfig>,
+    classified: impl IntoIterator<Item = AddonConfig>,
     new_install: bool,
 ) -> (bool, bool) {
     let mut snapshots: HashMap<_, _> = classified
@@ -452,6 +452,9 @@ fn apply_addon_configs_op(
                     .iter_mut()
                     .find(|config| config.id == id && !is_pinned_default_addon_url(&config.url))
                     .ok_or_else(|| "This addon link cannot be updated.".to_string())?;
+                if config.url == url {
+                    return Ok(false);
+                }
                 config.url = url;
                 config.name.clear();
                 config.capabilities = None;
@@ -544,43 +547,45 @@ pub async fn update_addon_configs(
     } else {
         String::new()
     };
-    let (classified, replaced_url) = if matches!(
+    let (mut classified, replaced_url) = if matches!(
         op,
         AddonConfigsOp::Add { .. } | AddonConfigsOp::ReplaceUrl { .. }
     ) {
-        let (mut candidate, replaced_url) =
-            super::with_store(app.clone(), super::SETTINGS_STORE_FILE, {
-                let op = op.clone();
-                let new_addon_id = new_addon_id.clone();
-                move |store| {
-                    let mut updated = load_addon_configs(&store);
-                    let (id, replaced_url) = if let AddonConfigsOp::ReplaceUrl { id, .. } = &op {
-                        let previous_url = updated
-                            .iter()
-                            .find(|config| &config.id == id)
-                            .map(|config| config.url.clone());
-                        (id.clone(), previous_url)
-                    } else {
-                        (new_addon_id.clone(), None)
-                    };
-                    apply_addon_configs_op(&mut updated, op, &new_addon_id)?;
-                    let candidate = updated
-                        .into_iter()
-                        .find(|config| config.id == id)
-                        .ok_or_else(|| "Could not prepare the addon link.".to_string())?;
-                    Ok::<_, String>((candidate, replaced_url))
+        super::with_store(app.clone(), super::SETTINGS_STORE_FILE, {
+            let op = op.clone();
+            let new_addon_id = new_addon_id.clone();
+            move |store| {
+                let mut updated = load_addon_configs(&store);
+                let (id, replaced_url) = if let AddonConfigsOp::ReplaceUrl { id, .. } = &op {
+                    let previous_url = updated
+                        .iter()
+                        .find(|config| &config.id == id)
+                        .map(|config| config.url.clone());
+                    (id.clone(), previous_url)
+                } else {
+                    (new_addon_id.clone(), None)
+                };
+                if !apply_addon_configs_op(&mut updated, op, &new_addon_id)? {
+                    return Ok((None, replaced_url));
                 }
-            })
-            .await?;
+                let candidate = updated
+                    .into_iter()
+                    .find(|config| config.id == id)
+                    .ok_or_else(|| "Could not prepare the addon link.".to_string())?;
+                Ok::<_, String>((Some(candidate), replaced_url))
+            }
+        })
+        .await?
+    } else {
+        (None, None)
+    };
+    if let Some(candidate) = &mut classified {
         let client = CLASSIFY_CLIENT
             .as_ref()
             .map_err(|_| "Could not initialize the addon manifest HTTP client.".to_string())?;
         candidate.capabilities =
             Some(fetch_addon_manifest_snapshot(client, &candidate.url, true).await?);
-        (vec![candidate], replaced_url)
-    } else {
-        (Vec::new(), None)
-    };
+    }
 
     // Manifest IO stays off the store gate; only the delta is reapplied at commit.
     let updated = super::run_blocking_store_op(move || {

@@ -7,7 +7,6 @@ import {
   Magnet,
   RotateCcw,
   SlidersHorizontal,
-  TriangleAlert,
   X,
 } from 'lucide-react';
 import { type Range, useVirtualizer } from '@tanstack/react-virtual';
@@ -61,6 +60,7 @@ import { formatAirDate } from '@/lib/schedule-dates';
 import {
   cn,
   formatSeasonEpisode,
+  formatSeasonLabel,
   formatTime,
   getEpisodeTitle,
   isHttpUrl,
@@ -287,7 +287,6 @@ export function StreamSelectorHeader({
         onClick={onRequestClose}
         aria-label='Close stream selector'
         aria-keyshortcuts='Escape'
-        title='Close (Esc)'
         className='absolute right-4 top-4 z-20 inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-black/50 text-white/70 shadow-[inset_0_1px_0_rgb(255_255_255/0.06)] backdrop-blur-md transition-colors hover:border-white/[0.18] hover:bg-black/70 hover:text-white focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/30 motion-reduce:transition-none'
       >
         <X aria-hidden='true' className='h-4 w-4' strokeWidth={2.25} />
@@ -319,19 +318,13 @@ export function StreamSelectorHeader({
                   <DialogTitle className='sr-only'>{title}</DialogTitle>
                 </>
               ) : (
-                <DialogTitle
-                  title={title}
-                  className='line-clamp-2 text-[28px] font-bold leading-[1.08] tracking-[-0.025em] text-white [@media(max-height:800px)]:line-clamp-1 [@media(max-height:800px)]:text-[23px]'
-                >
+                <DialogTitle className='line-clamp-2 text-[28px] font-bold leading-[1.08] tracking-[-0.025em] text-white [@media(max-height:800px)]:line-clamp-1 [@media(max-height:800px)]:text-[23px]'>
                   {title}
                 </DialogTitle>
               )}
             </div>
             {episodeTitle && (
-              <p
-                title={episodeTitle}
-                className='truncate text-[15px] font-medium leading-snug text-white/80'
-              >
+              <p className='truncate text-[15px] font-medium leading-snug text-white/80'>
                 {episodeTitle}
               </p>
             )}
@@ -436,7 +429,13 @@ export function StreamListLoadingState({
   );
 }
 
-function StreamRetryButton({ isRetrying, onRetry }: { isRetrying: boolean; onRetry: () => void }) {
+export function StreamRetryButton({
+  isRetrying,
+  onRetry,
+}: {
+  isRetrying: boolean;
+  onRetry: () => void;
+}) {
   return (
     <Button
       variant='outline'
@@ -460,32 +459,9 @@ function StreamRetryButton({ isRetrying, onRetry }: { isRetrying: boolean; onRet
   );
 }
 
-export function StreamListErrorState({
-  healthStrip,
-  isRetrying = false,
-  message,
-  onRetry,
-}: {
-  healthStrip?: ReactNode;
-  isRetrying?: boolean;
-  message: string;
-  onRetry: () => void;
-}) {
-  return (
-    <StreamListMessage
-      healthStrip={healthStrip}
-      role='alert'
-      icon={<TriangleAlert className='w-10 h-10 text-amber-400/60' strokeWidth={1.5} />}
-      title="Couldn't load streams."
-      body={message}
-      action={<StreamRetryButton isRetrying={isRetrying} onRetry={onRetry} />}
-    />
-  );
-}
-
 const STREAM_LIST_MESSAGE_ICON = <FileVideo aria-hidden='true' className='w-10 h-10 opacity-15' />;
 
-function StreamListMessage({
+export function StreamListMessage({
   action,
   body,
   healthStrip,
@@ -515,66 +491,6 @@ function StreamListMessage({
         className='flex-1 shrink-0 gap-2 text-muted-foreground'
       />
     </div>
-  );
-}
-
-export function StreamListOfflineState() {
-  return <StreamListMessage title="You're offline." body='Reconnect to load stream sources.' />;
-}
-
-export function StreamListNoAddonsState({
-  addonsEnabled,
-  mediaLabel,
-  onManageAddons,
-}: {
-  addonsEnabled: boolean;
-  mediaLabel: string;
-  onManageAddons: () => void;
-}) {
-  return (
-    <StreamListMessage
-      title={
-        addonsEnabled ? `No addon provides ${mediaLabel} streams.` : 'No enabled stream sources.'
-      }
-      body={
-        addonsEnabled
-          ? 'None of your enabled addons serve streams for this media type. Add a stream-capable addon for it in Settings → Addons.'
-          : 'Enable at least one addon in Settings → Addons, then try again.'
-      }
-      action={
-        <Button variant='outline' size='sm' onClick={onManageAddons}>
-          Manage addons
-        </Button>
-      }
-    />
-  );
-}
-
-export function StreamListEmptyState({
-  healthStrip,
-  isRetrying = false,
-  onRetry,
-  onManageAddons,
-}: {
-  healthStrip?: ReactNode;
-  isRetrying?: boolean;
-  onRetry: () => void;
-  onManageAddons: () => void;
-}) {
-  return (
-    <StreamListMessage
-      healthStrip={healthStrip}
-      title='No streams found.'
-      body='Your stream sources returned nothing for this title. Try again shortly or add another stream addon.'
-      action={
-        <div className='flex flex-wrap items-center justify-center gap-2'>
-          <StreamRetryButton isRetrying={isRetrying} onRetry={onRetry} />
-          <Button variant='outline' size='sm' onClick={onManageAddons}>
-            Manage addons
-          </Button>
-        </div>
-      }
-    />
   );
 }
 
@@ -715,7 +631,6 @@ export function StreamAddonHealthStrip({
             <button
               key={metric.id}
               type='button'
-              title={description}
               aria-disabled={isUnavailable || undefined}
               aria-pressed={isSelected}
               aria-label={description}
@@ -760,7 +675,6 @@ export function StreamAddonHealthStrip({
 
       <span
         aria-hidden='true'
-        title={summary}
         className='shrink-0 whitespace-nowrap text-[13px] tabular-nums text-zinc-400'
       >
         {returnedSourceCount}/{metrics.length}
@@ -777,7 +691,6 @@ export function StreamAddonHealthStrip({
           aria-disabled={isResolving || isRetrying || sourcesStillLoading || undefined}
           aria-busy={isRetrying}
           aria-label='Retry failed sources'
-          title='Retry failed sources'
           className='h-8 shrink-0 gap-1.5 rounded-md px-2 text-[13px] text-zinc-300 hover:bg-white/[0.06] hover:text-white aria-disabled:cursor-default'
         >
           <RotateCcw
@@ -1017,7 +930,6 @@ export function StreamResolveFeedbackToast({
           <button
             type='button'
             onClick={onCancel}
-            title='Cancel opening stream (Esc)'
             aria-keyshortcuts='Escape'
             className='pointer-events-auto h-8 shrink-0 rounded-md px-2.5 text-[14px] font-medium text-zinc-300 transition-colors duration-150 hover:bg-white/[0.06] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/40'
           >
@@ -1254,7 +1166,7 @@ export function StreamPackEpisodeList({
             index === 0 ? 'pt-0' : 'pt-2',
           )}
         >
-          {row.season === 0 ? 'Specials' : `Season ${row.season}`}
+          {formatSeasonLabel(row.season)}
         </p>
       );
     }
@@ -1299,9 +1211,9 @@ export function StreamPackEpisodeList({
             if (!disabled) onPick(ep);
           }}
           className={cn(
-            'group relative flex w-full items-center gap-3 overflow-hidden rounded-lg border px-2.5 py-2 text-left',
+            'group row-accent-hover flex w-full items-center gap-3 overflow-hidden rounded-lg border px-2.5 py-2 text-left',
             'bg-white/[0.02] border-white/[0.05] transition-[background-color,border-color,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none cursor-pointer',
-            'hover:bg-white/[0.045] hover:border-white/[0.1]',
+            'not-aria-disabled:hover:border-white/[0.1]',
             'focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/25',
             isTarget &&
               'border-[rgb(var(--accent-act-rgb)/0.22)] bg-[rgb(var(--accent-act-rgb)/0.05)]',
@@ -1354,10 +1266,7 @@ export function StreamPackEpisodeList({
                 />
               )}
             </div>
-            <p
-              title={episodeTitle}
-              className='mt-0.5 truncate text-[13px] font-medium leading-snug text-zinc-200 transition-colors group-hover:text-white'
-            >
+            <p className='mt-0.5 truncate text-[13px] font-medium leading-snug text-zinc-200 transition-colors group-hover:text-white'>
               {episodeTitle}
             </p>
             {airDate && <p className='mt-1 text-[12px] leading-none text-zinc-400'>{airDate}</p>}
@@ -1394,30 +1303,21 @@ export function StreamPackEpisodeList({
             type='button'
             onClick={onBack}
             aria-label='Back to streams'
-            title='Back to streams (Esc / Backspace)'
             aria-keyshortcuts='Escape Backspace'
             className='flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-black/40 text-white/70 transition-colors hover:bg-black/60 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/30'
           >
             <ChevronLeft aria-hidden='true' className='h-4 w-4' strokeWidth={2.25} />
           </button>
           <div className='min-w-0 flex-1'>
-            <p className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.18em] leading-none text-white/50'>
+            <p className={cn('flex items-center gap-1.5', HEADER_KICKER_CLASS)}>
               <span className='h-1 w-1 rounded-full bg-amber-400/80' />
               Episode pack
             </p>
-            <p
-              className='mt-1.5 truncate text-[13px] font-semibold leading-tight text-zinc-100'
-              title={packTitle}
-            >
+            <p className='mt-1.5 truncate text-[13px] font-semibold leading-tight text-zinc-100'>
               {packTitle}
             </p>
             {packMeta && (
-              <p
-                className='mt-0.5 truncate text-[11px] leading-snug text-zinc-400'
-                title={packMeta}
-              >
-                {packMeta}
-              </p>
+              <p className='mt-0.5 truncate text-[11px] leading-snug text-zinc-400'>{packMeta}</p>
             )}
           </div>
         </div>

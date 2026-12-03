@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Settings2, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import {
@@ -14,14 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { type LocalProfile, type LocalProfileUpdate } from '@/hooks/use-local-profile';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
-import {
-  applyAccentVars,
-  cn,
-  getAccentTextColor,
-  getErrorMessage,
-  HEX_COLOR_PATTERN,
-  nonBlank,
-} from '@/lib/utils';
+import { cn, getAccentTextColor, getErrorMessage, HEX_COLOR_PATTERN, nonBlank } from '@/lib/utils';
 
 export function ProfileSettingsPopover({
   profile,
@@ -47,10 +40,6 @@ export function ProfileSettingsPopover({
   const [draftIntensity, setDraftIntensity] = useState(profile.accentIntensity);
   const openingGenerationRef = useRef(0);
   const mountedRef = useMountedRef();
-  const profileRef = useRef(profile);
-  useLayoutEffect(() => {
-    profileRef.current = profile;
-  }, [profile]);
 
   if (isHydrating && open) setOpen(false);
 
@@ -73,13 +62,6 @@ export function ProfileSettingsPopover({
     draftName.trim() !== profile.username ||
     previewAccentColor.toLowerCase() !== profile.accentColor.toLowerCase() ||
     previewIntensity !== profile.accentIntensity;
-
-  // Live-preview the accent color across the profile card and app while editing; revert if dismissed.
-  useEffect(() => {
-    if (!open) return;
-    applyAccentVars(previewAccentColor, profile.accentTargets);
-    return () => applyAccentVars(profileRef.current.accentColor, profileRef.current.accentTargets);
-  }, [open, previewAccentColor, profile.accentTargets]);
 
   const handleSave = async () => {
     const trimmedName = draftName.trim();
@@ -107,7 +89,6 @@ export function ProfileSettingsPopover({
       <PopoverTrigger asChild>
         <button
           type='button'
-          title='Customize profile'
           aria-label='Customize profile'
           disabled={isHydrating}
           className='flex h-8 items-center gap-1.5 rounded-md px-2 text-zinc-400 transition-colors duration-150 enabled:hover:bg-white/[0.07] enabled:hover:text-zinc-200 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-white/25 disabled:cursor-not-allowed disabled:opacity-50'
@@ -156,11 +137,7 @@ export function ProfileSettingsPopover({
                   fallbackStyle={{ backgroundColor: `${active}1f`, color: active }}
                 />
                 <div className='min-w-0 flex-1'>
-                  <p
-                    dir='auto'
-                    title={previewName}
-                    className='truncate text-[12.5px] font-semibold text-white'
-                  >
+                  <p dir='auto' className='truncate text-[12.5px] font-semibold text-white'>
                     {previewName}
                   </p>
                   <p className='text-[11px] text-zinc-400'>
@@ -204,6 +181,7 @@ export function ProfileSettingsPopover({
               <AccentControls
                 accentColor={draftAccentColor}
                 committedColor={profile.accentColor}
+                accentTargets={profile.accentTargets}
                 intensity={draftIntensity}
                 committedIntensity={profile.accentIntensity}
                 onAccentColorChange={setDraftAccentColor}

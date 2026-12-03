@@ -12,6 +12,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -19,7 +20,6 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { InlineMenu } from '@/components/inline-menu';
-import { PlayerSkipButton } from '@/components/player-action-overlays';
 import { CHROME_ICON_STROKE, CHROME_VALUE_BUBBLE_CLASS } from '@/components/player-chrome-styles';
 import {
   MINI_ICON_BUTTON_CLASS,
@@ -29,7 +29,7 @@ import {
   PlayerVolumeControl,
 } from '@/components/player-control-buttons';
 import { PlayerSlider, type PlayerSliderMark } from '@/components/player-slider';
-import { PlayerEndCard } from '@/components/player-state-overlays';
+import { PlayerEndCard, PlayerSkipButton } from '@/components/player-state-overlays';
 import { RemoteImage } from '@/components/remote-image';
 import { useInlineMenu } from '@/hooks/use-inline-menu';
 import { useDelayedUnmount } from '@/hooks/use-delayed-unmount';
@@ -45,12 +45,7 @@ import { usePlayerKeymap } from '@/hooks/use-app-ui-preferences';
 import type { SkipSegment } from '@/lib/api';
 import { subscribeWhileHidden, type PlaybackClock } from '@/lib/player-clock';
 import { createWheelSeekAccumulator } from '@/lib/player-dom';
-import {
-  ariaKeyShortcuts,
-  formatBindingKey,
-  type PlayerKeymap,
-  withShortcutHint,
-} from '@/lib/player-keybindings';
+import { ariaKeyShortcuts, formatBindingKey, type PlayerKeymap } from '@/lib/player-keybindings';
 import { createSubscribableStore, type SubscribableStore } from '@/lib/subscribable-store';
 import type { MiniPlayerPosition } from '@/lib/player-session';
 import { clamp, clearTimer, cn, formatTime, prefersReducedMotion } from '@/lib/utils';
@@ -301,6 +296,7 @@ function MiniPlayerSeekSlider({
       )}
       <PlayerSlider
         variant='track'
+        active={active}
         aria-label='Seek'
         value={[Math.max(0, displayTime)]}
         max={Math.max(duration, 1)}
@@ -497,11 +493,9 @@ export function MiniPlayer({
     });
   }, [metrics.frameWidth, metrics.videoHeight, onVideoRectChange]);
 
-  // Callback churn must not restart the dock flight.
+  // Callback churn must not restart the dock flight; synced below in one commit-time ref update.
   const rectOpsRef = useRef({ reportVideoRect, onVideoRectChange, hasVideo });
-  useEffect(() => {
-    rectOpsRef.current = { reportVideoRect, onVideoRectChange, hasVideo };
-  });
+  const onExpandRef = useRef(onExpand);
 
   const cancelSnap = useCallback(() => {
     motionGenerationRef.current += 1;
@@ -509,15 +503,12 @@ export function MiniPlayer({
     cancelFrame(snapFrameRef);
   }, []);
 
-  const onExpandRef = useRef(onExpand);
-  useEffect(() => {
-    onExpandRef.current = onExpand;
-  });
-
   // Preload the artwork before docking or expanding.
   useEffect(() => {
     if (!backdrop) return;
     const image = new Image();
+    image.decoding = 'async';
+    image.fetchPriority = 'low';
     image.referrerPolicy = 'no-referrer';
     image.src = backdrop;
   }, [backdrop]);
@@ -668,8 +659,13 @@ export function MiniPlayer({
   );
 
   // The dock flight owns geometry until landing.
+  const justLandedRef = useRef(false);
   useEffect(() => {
     if (isDocking) return;
+    if (justLandedRef.current) {
+      justLandedRef.current = false;
+      return;
+    }
     onPositionChange(applyPosition(positionRef.current));
   }, [applyPosition, isDocking, onPositionChange]);
 
@@ -678,6 +674,8 @@ export function MiniPlayer({
   const revealSurfaceRef = useRef(revealSurface);
   const onPositionChangeRef = useRef(onPositionChange);
   useEffect(() => {
+    rectOpsRef.current = { reportVideoRect, onVideoRectChange, hasVideo };
+    onExpandRef.current = onExpand;
     dockingRef.current = isDocking;
     metricsRef.current = metrics;
     applyPositionRef.current = applyPosition;
@@ -716,6 +714,7 @@ export function MiniPlayer({
         const landed = applyPositionRef.current(positionRef.current);
         animation.cancel();
         landingRef.current = rectOpsRef.current.hasVideo;
+        justLandedRef.current = true;
         setRenderPosition(landed);
         onPositionChangeRef.current(landed);
         setIsDocking(false);
@@ -925,23 +924,26 @@ export function MiniPlayer({
   }, [isMoving]);
 
   // Scroll = volume, Shift+scroll = seek (expanded-player contract); React binds wheel passively, so a native listener owns preventDefault.
-  useEffect(() => {
-    const surface = videoSurfaceRef.current;
-    if (!surface) return;
-    const accumulateWheelSeek = createWheelSeekAccumulator();
-    const handleWheel = (event: WheelEvent) => {
+  const handleWheelEvent = useEffectEvent(
+    (event: WheelEvent, accumulate: (e: WheelEvent) => number) => {
       if (event.deltaY === 0) return;
       event.preventDefault();
       if (event.shiftKey) {
-        const seconds = accumulateWheelSeek(event);
+        const seconds = accumulate(event);
         if (seconds !== 0) onSeekRelative(seconds);
         return;
       }
       void onVolumeWheel(event).catch(() => undefined);
-    };
+    },
+  );
+  useEffect(() => {
+    const surface = videoSurfaceRef.current;
+    if (!surface) return;
+    const accumulateWheelSeek = createWheelSeekAccumulator();
+    const handleWheel = (event: WheelEvent) => handleWheelEvent(event, accumulateWheelSeek);
     surface.addEventListener('wheel', handleWheel, { passive: false });
     return () => surface.removeEventListener('wheel', handleWheel);
-  }, [onVolumeWheel, onSeekRelative]);
+  }, []);
 
   const snapGhostAnchor = snapTargetIndex !== null ? anchors[snapTargetIndex] : null;
   const showLiveSurface = hasVideo && !error;
@@ -1205,11 +1207,7 @@ export function MiniPlayer({
                         type='button'
                         onClick={onNextEpisode}
                         aria-label={`Next episode: ${upNext.label}`}
-                        title={withShortcutHint(
-                          `Next episode: ${upNext.label}`,
-                          keymap,
-                          'nextEpisode',
-                        )}
+                        aria-keyshortcuts={ariaKeyShortcuts(keymap, 'nextEpisode')}
                         className='min-w-0 truncate rounded px-1 py-1 text-left text-xs font-medium text-white hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60'
                       >
                         Up next · {upNext.label}

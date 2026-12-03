@@ -1,5 +1,6 @@
 use super::*;
 use crate::providers::addon_manifest::{parse_addon_manifest, snapshot_is_classified};
+use crate::providers::DiskEnvelope;
 use crate::test_helpers::{
     cinemeta_manifest, test_details, test_episode, TempPath, TestHttpServer,
 };
@@ -61,6 +62,11 @@ async fn tvmaze_episode_artwork_compacts_large_responses_and_replays_gaps() {
             row("A Really Long Episode Title", "2023-12-04", false),
             row("Regular", "2024-01-01", false),
             row("Special", "2024-01-01", true),
+            row("Sibling with artwork", "2024-01-02", false),
+            serde_json::json!({
+                "name": "Sibling without artwork", "airdate": "2024-01-02",
+                "type": "regular", "number": 2, "image": null,
+            }),
         ])
         .unwrap();
         assert_eq!(body.len() > 256 * 1024, padding > 0);
@@ -96,6 +102,7 @@ async fn tvmaze_episode_artwork_compacts_large_responses_and_replays_gaps() {
                 ),
                 episode("tt0388629:1:1", 1, "2024-01-01", "Regular"),
                 episode("tt0388629:0:1", 0, "2024-01-01", "Special"),
+                episode("tt0388629:1:2", 1, "2024-01-02", "Title mismatch"),
             ],
         );
         let mut repaired = details.clone();
@@ -116,6 +123,7 @@ async fn tvmaze_episode_artwork_compacts_large_responses_and_replays_gaps() {
             );
             assert!(episodes[index].alternate_video_id.is_none());
         }
+        assert!(episodes[4].thumbnail.is_none());
         assert_eq!(
             server.finish(),
             [
@@ -1012,7 +1020,7 @@ fn catalog_credit_matches_are_exact_bounded_and_search_only() {
             );
         }
     }
-    let mut links = vec![serde_json::json!({}); MAX_CAST + MAX_CREDITS + MAX_GENRES];
+    let mut links = vec![serde_json::json!({}); MAX_SEARCH_CREDIT_LINKS];
     links.push(serde_json::json!({"category":"Cast", "name":"Tom Hanks"}));
     let raw = serde_json::value::to_raw_value(&links).unwrap();
     assert!(!catalog_matches_search_credit(Some(&raw), "tom hanks"));
@@ -1119,42 +1127,32 @@ fn meta_decode_caps_valid_episodes_before_sorting_and_rejects_invalid_tail_json(
 }
 
 #[test]
-fn meta_credits_prefer_direct_fields_and_fall_back_to_link_names() {
+fn meta_genres_prefer_direct_fields_and_fall_back_to_link_names() {
     let mut value = serde_json::json!({
         "id": "tt1", "name": "Title", "type": "movie", "runtime": 142,
-        "director": "Primary Director",
+        "genre": ["Action"],
         "links": [
-            {"name": "Actor", "category": "cAsT", "url": "https://example.test"},
             {"name": "Drama", "category": "Genres"},
-            {"name": "Link Director", "category": "DIRECTORS"},
             {"name": "Ignored", "category": "imdb"}
         ]
     });
     let direct = parse_meta_item(value.clone()).unwrap();
     assert_eq!(direct.runtime.as_deref(), Some("142"));
-    assert_eq!(direct.cast.unwrap(), ["Actor"]);
-    assert_eq!(direct.genres.unwrap(), ["Drama"]);
-    assert_eq!(direct.directors.unwrap(), ["Primary Director"]);
-    value.as_object_mut().unwrap().remove("director");
+    assert_eq!(direct.genres.unwrap(), ["Action"]);
+    value.as_object_mut().unwrap().remove("genre");
     let fallback = parse_meta_item(value).unwrap();
-    assert_eq!(fallback.directors.unwrap(), ["Link Director"]);
+    assert_eq!(fallback.genres.unwrap(), ["Drama"]);
 }
 
 #[test]
-fn meta_parses_writers_country_and_awards_without_coercing_scalars() {
-    // Live-shaped Cinemeta payload: writer array, string country/awards.
+fn meta_parses_country_and_awards_without_coercing_scalars() {
+    // Live-shaped Cinemeta payload: string country/awards.
     let details = parse_meta_item(serde_json::json!({
         "id": "tt2560140", "name": "Show", "type": "series",
-        "writer": ["Yasuko Kobayashi", "Hiroshi Seko"],
         "country": "Japan",
-        "awards": "42 wins & 88 nominations total",
-        "links": [{"name": "Link Writer", "category": "Writers"}]
+        "awards": "42 wins & 88 nominations total"
     }))
     .expect("meta");
-    assert_eq!(
-        details.writers.as_deref().unwrap(),
-        ["Yasuko Kobayashi", "Hiroshi Seko"]
-    );
     assert_eq!(details.country.as_deref(), Some("Japan"));
     assert_eq!(
         details.awards.as_deref(),
@@ -1166,14 +1164,6 @@ fn meta_parses_writers_country_and_awards_without_coercing_scalars() {
         serde_json::to_value(&details).unwrap()["isAnime"],
         serde_json::json!(false)
     );
-
-    // `writer` wins over link names, matching the cast/director fallback.
-    let link_only = parse_meta_item(serde_json::json!({
-        "id": "tt1", "name": "Show", "type": "series",
-        "links": [{"name": "Link Writer", "category": "Writers"}]
-    }))
-    .unwrap();
-    assert_eq!(link_only.writers.as_deref().unwrap(), ["Link Writer"]);
 
     // Non-string scalars/objects drop instead of stringifying into the hero.
     for value in [
@@ -1196,18 +1186,16 @@ fn meta_parses_writers_country_and_awards_without_coercing_scalars() {
         "id": "tt1", "name": "Show", "type": "movie"
     }))
     .unwrap();
-    assert!(absent.writers.is_none());
     assert!(absent.country.is_none());
     assert!(absent.awards.is_none());
     let wire = serde_json::to_value(&absent).unwrap();
-    for key in ["writers", "country", "awards"] {
+    for key in ["country", "awards"] {
         assert!(wire.get(key).is_none(), "{key} must be omitted");
     }
 
-    // Lite and full shapes carry identical credit/origin fields.
+    // Lite and full shapes carry identical origin/award fields.
     let lite = meta_for_shape(&details, false);
     let full = meta_for_shape(&details, true);
-    assert_eq!(lite.writers, full.writers);
     assert_eq!(lite.country, full.country);
     assert_eq!(lite.awards, full.awards);
     assert_eq!(lite.is_anime, full.is_anime);
@@ -1266,8 +1254,7 @@ fn meta_card_shape_drops_episodes_and_seasons_only() {
         "type": "series",
         "description": "A show",
         "runtime": "45 min",
-        "cast": ["Actor"],
-        "director": ["Director"],
+        "country": "United States",
         "videos": [
             {"id": "tt1:1:1", "season": 1, "episode": 1},
             {"id": "tt1:1:2", "season": 1, "episode": 2}

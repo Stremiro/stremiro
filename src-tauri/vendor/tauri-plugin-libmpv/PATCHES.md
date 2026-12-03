@@ -2,13 +2,14 @@
 
 This is the Rust source of crates.io `tauri-plugin-libmpv` 0.3.2, upstream
 revision `5da4e044c276245dcfd8a279310e5106394a0679`, under MPL-2.0.
-The upstream license, Rust API and native wrapper ABI are unchanged.
+The upstream license and native wrapper ABI are unchanged.
 Only Rust sources, the build manifest and license documentation
 are retained; upstream JavaScript tooling and lockfiles are not needed here.
 
 Local changes:
 
-- Load only the bundled wrapper beside the executable or in its `lib` directory.
+- Load both bundled DLLs from `lib`, with the executable directory as a fallback.
+  Playback-intent warmup maps the core before the wrapper creates an instance.
 - Stop event forwarding after teardown instead of draining discarded events.
 - Consume owned property names and formats directly when building C strings.
 - Return the initialized window label without allocating it again.
@@ -41,6 +42,7 @@ Local changes:
   wait budget; retain the native handle, userdata and DLL until destroy returns.
 - Return the real message in `get_wid`'s fallback `UnsupportedPlatform` error
   instead of an empty string.
+- Pass Windows handles to mpv as unsigned 32-bit values.
 - Drop the unused `base64` dependency.
 - Remove the unused app handle and runtime generic from callback userdata.
 - Apply video margins under one instance lock; skip unchanged sides, cache each

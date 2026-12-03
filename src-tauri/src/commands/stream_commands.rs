@@ -107,6 +107,27 @@ impl StreamRequestRegistry {
         ))
     }
 
+    pub(super) async fn run_cancellable<T, E, F>(
+        &self,
+        request_id: Option<String>,
+        on_cancel: impl FnOnce() -> E,
+        work: F,
+    ) -> Result<T, E>
+    where
+        E: From<String>,
+        F: std::future::Future<Output = Result<T, E>>,
+    {
+        let Some(request_id) = request_id else {
+            return work.await;
+        };
+        let (_guard, mut cancellation) = self.register(request_id)?;
+        tokio::select! {
+            biased;
+            _ = cancellation.wait_for(|cancelled| *cancelled) => Err(on_cancel()),
+            result = work => result,
+        }
+    }
+
     fn cancel(&self, request_id: String) -> Result<(), String> {
         validate_stream_request_id(&request_id)?;
         let mut requests = lock_or_recover(&self.requests);
@@ -394,7 +415,6 @@ pub async fn get_stream_selector_data(
     )?;
 
     let on_progress = on_progress.map(|id| id.channel_on(webview));
-    super::player_mpv_commands::warm_mpv_in_background(&app);
     fetch_stream_selector_data(
         &app,
         &playback_state,
@@ -577,7 +597,6 @@ pub async fn resolve_best_stream(
         )?;
 
         let preferred_stream_key = preferred_stream_key.and_then(|key| normalize_stream_key(&key));
-        super::player_mpv_commands::warm_mpv_in_background(&app);
         let settled_early = AtomicBool::new(false);
         let streams = query
             .fetch_pool(
@@ -660,18 +679,18 @@ pub async fn resolve_best_stream(
             .await
             .map_err(|fallback| preferred_probe_error(error, fallback))
     };
-    let Some(request_id) = request_id else {
-        return work.await;
-    };
-    let (_guard, mut cancellation) = registry.register(request_id)?;
-    tokio::select! {
-        biased;
-        _ = cancellation.wait_for(|cancelled| *cancelled) => Err(ResolveStreamError::new(
-            ResolveStreamErrorKind::Cancelled,
-            "Stream resolve cancelled.",
-        )),
-        result = work => result,
-    }
+    registry
+        .run_cancellable(
+            request_id,
+            || {
+                ResolveStreamError::new(
+                    ResolveStreamErrorKind::Cancelled,
+                    "Stream resolve cancelled.",
+                )
+            },
+            work,
+        )
+        .await
 }
 
 #[command]

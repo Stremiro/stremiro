@@ -107,7 +107,7 @@ fn shorter_episode_lists_remove_only_stale_mappings_in_the_replaced_scope() {
     assert!(writes.is_empty());
     assert!(changed);
     assert_eq!(
-        max_mapped_canonical_season(&index, "series", "tt2560140"),
+        max_mapped_canonical_season(index.iter().map(String::as_str), "series", "tt2560140"),
         Some(1)
     );
     assert_eq!(deletes.len(), 4);
@@ -284,7 +284,7 @@ fn max_mapped_season_reads_only_the_titles_own_scope() {
         let index: Vec<String> = index.iter().map(|key| key.to_string()).collect();
         for (media_type, id, expected) in lookups {
             assert_eq!(
-                max_mapped_canonical_season(&index, media_type, id),
+                max_mapped_canonical_season(index.iter().map(String::as_str), media_type, id),
                 expected
             );
         }
@@ -360,7 +360,7 @@ fn partial_mapping_eviction_cannot_promote_a_surviving_season_to_final() {
     store.set(PLAYBACK_EPISODE_MAPPING_INDEX_KEY, json!(index));
     assert!(store.get(&digest_key).is_none());
     assert_eq!(
-        max_mapped_canonical_season(&index, "series", "tt2560140"),
+        max_mapped_canonical_season(index.iter().map(String::as_str), "series", "tt2560140"),
         Some(1)
     );
     assert!(!mapped_canonical_season_is_final(

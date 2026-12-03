@@ -14,7 +14,7 @@ import {
 } from '@/lib/history-playback';
 import { currentPathWithSearch, navigateApp, takeDetailsReturnState } from '@/lib/navigation';
 import { type PlayerRouteMediaType, resolvePlayerRouteMediaType } from '@/lib/player-navigation';
-import type { StreamSelectorTarget } from '@/lib/stream-selector-target';
+import type { StreamSelectorTarget } from '@/lib/stream-selector-utils';
 import { getEpisodeTitle, isSeriesLikeMediaType } from '@/lib/utils';
 
 // Stream-selector state for the details page. The player's Back hands over a
@@ -53,8 +53,9 @@ export function useDetailsStreamSelector({
   const detailsOriginFrom = typeof rawDetailsFrom === 'string' ? rawDetailsFrom : undefined;
 
   const streamSelectorType: PlayerRouteMediaType = resolvePlayerRouteMediaType(
-    // Rust-derived anime classification beats a meta payload's generic 'series'.
-    item?.isAnime ? 'anime' : item?.type || baseRouteType,
+    // Rust-derived anime classification beats a meta payload's generic 'series';
+    // movies stay movies, since `anime` streams resolve through series endpoints.
+    item?.isAnime && item.type === 'series' ? 'anime' : item?.type || baseRouteType,
   );
 
   // One builder for the fields every details-launched target shares.

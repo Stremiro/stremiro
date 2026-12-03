@@ -1,6 +1,7 @@
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 const URI_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
@@ -196,7 +197,7 @@ pub(crate) struct MediaItem {
     pub matches_search_credit: bool,
     // First claimant's declared catalog filter; request-local, never persisted or accepted over IPC.
     #[serde(skip)]
-    pub catalog_genre: Option<String>,
+    pub catalog_genre: Option<Arc<str>>,
     #[serde(rename = "type")]
     pub type_: String,
 }
@@ -237,12 +238,6 @@ pub(crate) struct MediaDetails {
     pub rating_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cast: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directors: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writers: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +379,14 @@ pub(crate) fn build_provider_http_client(
     builder.build()
 }
 
+pub(crate) fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    match value? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// Shared disk-cache payload: `key` binds an enrichment file to its logical cache
 /// key; subtitle entries omit it and keep their existing on-disk shape.
 #[derive(Serialize, Deserialize)]
@@ -396,7 +399,7 @@ pub(crate) struct DiskEnvelope<'a> {
 }
 
 /// Bounded read of one disk-cache file; oversize files are a miss. Callers hold their disk gate.
-pub(crate) fn read_cache_file(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_cache_file(path: &std::path::Path, max_bytes: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -445,4 +448,64 @@ pub(crate) fn write_cache_file(
         return None;
     }
     std::fs::write(path, bytes).ok()
+}
+
+pub(crate) struct DiskCachePolicy {
+    pub gate: &'static std::sync::Mutex<()>,
+    pub max_file_bytes: usize,
+    pub max_body_bytes: usize,
+    pub max_entries: usize,
+    pub max_ttl: Duration,
+}
+
+pub(crate) fn read_disk_envelope<T>(
+    policy: &DiskCachePolicy,
+    path: &std::path::Path,
+    expected_key: Option<&str>,
+    decode: impl FnOnce(&str) -> Option<T>,
+) -> Option<(T, std::time::SystemTime)> {
+    let bytes = {
+        let _guard = lock_or_recover(policy.gate);
+        read_cache_file(path, policy.max_file_bytes)?
+    };
+    let envelope: DiskEnvelope = serde_json::from_slice(&bytes).ok()?;
+    if expected_key.is_some_and(|key| envelope.key.as_deref() != Some(key))
+        || envelope.response.get().len() > policy.max_body_bytes
+    {
+        return None;
+    }
+    let remaining = envelope
+        .expires_at
+        .duration_since(std::time::SystemTime::now())
+        .ok()?;
+    // A farther-future stamp than the producer TTL is forged - reject it.
+    if remaining > policy.max_ttl {
+        return None;
+    }
+    Some((decode(envelope.response.get())?, envelope.expires_at))
+}
+
+pub(crate) fn write_disk_envelope(
+    policy: &DiskCachePolicy,
+    path: &std::path::Path,
+    key: Option<String>,
+    body: &[u8],
+    expires_at: std::time::SystemTime,
+    still_fresh: impl FnOnce() -> bool,
+) -> Option<()> {
+    let response = serde_json::from_slice(body).ok()?;
+    let bytes = serde_json::to_vec(&DiskEnvelope {
+        key,
+        expires_at,
+        response,
+    })
+    .ok()?;
+    if bytes.len() > policy.max_file_bytes {
+        return None;
+    }
+    let _guard = lock_or_recover(policy.gate);
+    if !still_fresh() {
+        return None;
+    }
+    write_cache_file(path, &bytes, policy.max_entries)
 }

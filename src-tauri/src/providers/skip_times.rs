@@ -101,6 +101,12 @@ pub(crate) fn normalize_imdb_id(input: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
+pub(super) fn resolve_imdb_id(id: &str, imdb_id: Option<&str>) -> Option<String> {
+    imdb_id
+        .and_then(normalize_imdb_id)
+        .or_else(|| normalize_imdb_id(id))
+}
+
 pub(crate) struct SkipTimesProvider {
     client: LazyLock<reqwest::Result<Client>>,
     cache: TtlCache<SkipTimesResult>,
@@ -141,14 +147,7 @@ impl SkipTimesProvider {
     pub(crate) fn new() -> Self {
         Self {
             client: LazyLock::new(|| {
-                super::ensure_rustls_crypto_provider();
-                Client::builder()
-                    .user_agent(concat!(
-                        "Stremiro/",
-                        env!("CARGO_PKG_VERSION"),
-                        " (+https://github.com/stremiro/stremiro)"
-                    ))
-                    .redirect(super::fetch_policy::ssrf_redirect_policy())
+                super::provider_http_builder()
                     .connect_timeout(Duration::from_secs(8))
                     .timeout(Duration::from_secs(15))
                     .pool_idle_timeout(Duration::from_secs(60))

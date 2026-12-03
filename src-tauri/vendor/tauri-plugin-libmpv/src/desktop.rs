@@ -5,11 +5,15 @@ use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::Emitter;
 use tauri::{plugin::PluginApi, AppHandle, Manager, Runtime};
+
+#[cfg(windows)]
+use libloading::os::windows::{
+    Library, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 use crate::models::*;
 use crate::utils::get_wid;
@@ -86,7 +90,7 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
     let mpv = Mpv {
         app: app.clone(),
         instances: Mutex::new(HashMap::new()),
-        wrapper: OnceCell::new(),
+        libraries: OnceCell::new(),
     };
     Ok(mpv)
 }
@@ -94,7 +98,13 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
 pub struct Mpv<R: Runtime> {
     app: AppHandle<R>,
     pub instances: Mutex<HashMap<String, MpvInstance>>,
-    pub wrapper: OnceCell<Arc<LibmpvWrapper>>,
+    libraries: OnceCell<Arc<MpvLibraries>>,
+}
+
+struct MpvLibraries {
+    wrapper: LibmpvWrapper,
+    #[cfg(windows)]
+    _core: Library,
 }
 
 pub unsafe extern "C" fn event_callback(event: *const c_char, userdata: *mut c_void) {
@@ -165,8 +175,14 @@ impl<R: Runtime> Mpv<R> {
         self.init_wid_mode(mpv_config, window_label)
     }
 
-    pub fn warm_wrapper(&self) -> Result<()> {
+    pub fn warm_libraries(&self) -> Result<()> {
         self.get_wrapper().map(|_| ())
+    }
+
+    /// Treat a busy native call as possible playback without blocking the caller.
+    pub fn may_have_instance(&self, window_label: &str) -> bool {
+        self.lock_instances_bounded(std::time::Duration::ZERO)
+            .is_none_or(|instances| instances.contains_key(window_label))
     }
 
     fn init_wid_mode(&self, mpv_config: MpvConfig, window_label: &str) -> Result<String> {
@@ -295,13 +311,13 @@ impl<R: Runtime> Mpv<R> {
             );
             return Ok(());
         };
-        let wrapper = Arc::clone(self.get_wrapper()?);
+        let libraries = Arc::clone(self.get_libraries()?);
         let label = window_label.to_string();
         let (completed, completion) = mpsc::channel();
         if let Err(error) = std::thread::Builder::new()
             .name("mpv-destroy".into())
             .spawn(move || {
-                Self::destroy_instance(instance, &wrapper, &label);
+                Self::destroy_instance(instance, &libraries.wrapper, &label);
                 let _ = completed.send(());
             })
         {
@@ -583,45 +599,49 @@ impl<R: Runtime> Mpv<R> {
         }
     }
 
-    fn get_wrapper(&self) -> Result<&Arc<LibmpvWrapper>> {
-        self.wrapper.get_or_try_init(|| {
-            info!("libmpv-wrapper not initialized. Trying to load libmpv-wrapper now...");
+    fn get_wrapper(&self) -> Result<&LibmpvWrapper> {
+        self.get_libraries().map(|libraries| &libraries.wrapper)
+    }
 
-            let lib_name = "libmpv-wrapper.dll";
-
-            let mut search_dirs: Vec<PathBuf> = Vec::new();
-            if let Ok(exe_path) = std::env::current_exe() {
-                if let Some(exe_dir) = exe_path.parent() {
-                    search_dirs.push(exe_dir.to_path_buf());
-                    search_dirs.push(exe_dir.join("lib"));
-                }
-            }
-
-            let valid_lib_path: String = search_dirs
-                .iter()
-                .map(|dir| dir.join(lib_name))
-                .find(|path| path.exists())
-                .map(|path| path.to_string_lossy().into_owned())
+    fn get_libraries(&self) -> Result<&Arc<MpvLibraries>> {
+        self.libraries.get_or_try_init(|| {
+            let exe = std::env::current_exe()?;
+            let exe_dir = exe.parent().ok_or_else(|| {
+                Error::FFI("Could not locate the executable directory".into())
+            })?;
+            let dir = [exe_dir.join("lib"), exe_dir.to_path_buf()]
+                .into_iter()
+                .find(|dir| {
+                    dir.join("libmpv-wrapper.dll").is_file() && dir.join("libmpv-2.dll").is_file()
+                })
                 .ok_or_else(|| {
-                    Error::FFI(format!(
-                        "Bundled {lib_name} not found beside the executable or in its lib directory"
-                    ))
+                    Error::FFI(
+                        "Bundled libmpv DLL pair not found beside the executable or in its lib directory"
+                            .into(),
+                    )
                 })?;
 
-            info!("Attempting to load libmpv-wrapper from: {}", valid_lib_path);
-            let result = unsafe { LibmpvWrapper::new(&valid_lib_path) };
-
-            match result {
-                Ok(wrapper) => {
-                    info!("Successfully loaded libmpv-wrapper.");
-                    Ok(Arc::new(wrapper))
+            // The wrapper opens its sibling libmpv lazily when the first core is created.
+            #[cfg(windows)]
+            let core = {
+                let path = dir.join("libmpv-2.dll");
+                unsafe {
+                    Library::load_with_flags(
+                        &path,
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
                 }
-                Err(e) => Err(Error::FFI(format!(
-                    "Failed to load libmpv-wrapper from '{}'. Error: {:?}",
-                    valid_lib_path, e
-                ))
-                .into()),
-            }
+                .map_err(|error| Error::FFI(format!("Could not load {}: {error}", path.display())))?
+            };
+            let path = dir.join("libmpv-wrapper.dll");
+            let wrapper = unsafe { LibmpvWrapper::new(&path) }
+                .map_err(|error| Error::FFI(format!("Could not load {}: {error}", path.display())))?;
+            info!("Loaded libmpv libraries from {}.", dir.display());
+            Ok(Arc::new(MpvLibraries {
+                wrapper,
+                #[cfg(windows)]
+                _core: core,
+            }))
         })
     }
 }

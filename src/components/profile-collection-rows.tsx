@@ -130,7 +130,6 @@ function LibraryListRow({
         <div className='flex-1 min-w-0'>
           <p
             dir='auto'
-            title={item.title}
             className='text-[14.5px] font-semibold tracking-[-0.01em] text-zinc-200 truncate transition-colors duration-150 group-hover:text-white motion-reduce:transition-none'
           >
             {item.title}
@@ -303,7 +302,6 @@ function HistoryListRow({
         <div className='flex-1 min-w-0'>
           <p
             dir='auto'
-            title={item.title}
             className='text-[14.5px] font-semibold tracking-[-0.01em] text-zinc-200 truncate transition-colors duration-150 group-hover:text-white motion-reduce:transition-none'
           >
             {item.title}
@@ -357,7 +355,6 @@ function HistoryListRow({
               if (!isPlayPending) void handlePlay(e);
             }}
             aria-label={`Play ${item.title}`}
-            title='Play'
             aria-disabled={isPlayPending || undefined}
           >
             {isPlayPending ? (
@@ -379,7 +376,6 @@ function HistoryListRow({
               removeItem.mutate();
             }}
             aria-label={`Remove ${item.title} from history`}
-            title='Remove from history'
             aria-disabled={removeItem.isPending || undefined}
           >
             <X className='w-3 h-3' />

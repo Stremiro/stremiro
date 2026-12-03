@@ -95,8 +95,6 @@ fn normalize_media_details_normalizes_years_and_episodes() {
         year: Some("2013-04-07".to_string()),
         rating: Some(" 8.30 ".into()),
         runtime: Some("142 min".into()),
-        cast: Some(vec![" Actor ".into(), "actor".into(), "Other".into()]),
-        directors: Some(vec![" Director ".into(), "DIRECTOR".into()]),
         genres: Some(vec![" Drama ".into(), "drama".into()]),
         episodes: Some(vec![
             Episode {
@@ -123,8 +121,6 @@ fn normalize_media_details_normalizes_years_and_episodes() {
     assert_eq!(normalized.imdb_id.as_deref(), Some("tt123"));
     assert_eq!(normalized.rating.as_deref(), Some("8.30"));
     assert_eq!(normalized.runtime.as_deref(), Some("2h 22m"));
-    assert_eq!(normalized.cast.unwrap(), ["Actor", "Other"]);
-    assert_eq!(normalized.directors.unwrap(), ["Director"]);
     assert_eq!(normalized.genres.unwrap(), ["Drama"]);
     assert_eq!(normalized.display_year.as_deref(), Some("2013"));
     assert_eq!(normalized.release_date.as_deref(), Some("2013-04-07"));
@@ -164,6 +160,14 @@ fn build_release_date_prefers_explicit_date_and_falls_back_to_year_start() {
         Some("2024-01-01")
     );
     assert_eq!(build_release_date(Some("Unknown")), None);
+    assert_eq!(
+        build_release_date(Some("2024-10-0é")).as_deref(),
+        Some("2024-01-01"),
+    );
+    assert_eq!(
+        build_release_date(Some("2024-10-05T00:00:00Z")).as_deref(),
+        Some("2024-10-05"),
+    );
     // Invalid matched dates reject instead of degrading to the year fallback.
     for invalid in [
         "2025-02-29",
@@ -361,12 +365,6 @@ fn normalize_media_details_bounds_lists_and_episode_fields() {
         title: "Series".to_string(),
         year: Some("2024".to_string()),
         rating: Some("r".repeat(500)),
-        cast: Some((0..200).map(|index| format!("actor-{index}")).collect()),
-        directors: Some(
-            (0..16)
-                .map(|index| format!("{index}{}", "d".repeat(200)))
-                .collect(),
-        ),
         episodes: Some((1..=2).map(episode).collect()),
         seasons: Some(vec![MediaSeason {
             number: 1,
@@ -382,10 +380,6 @@ fn normalize_media_details_bounds_lists_and_episode_fields() {
         Some(crate::commands::MEDIA_ID_MAX_CHARS)
     );
     assert_eq!(normalized.rating, None);
-    assert_eq!(normalized.cast.as_ref().map(Vec::len), Some(64));
-    let directors = normalized.directors.unwrap();
-    assert_eq!(directors.len(), 8);
-    assert!(directors.iter().all(|name| name.chars().count() == 128));
     let episodes = normalized.episodes.expect("episodes");
     assert_eq!(episodes.len(), 2);
     assert_eq!(episodes[0].id.len(), 256);
@@ -396,15 +390,8 @@ fn normalize_media_details_bounds_lists_and_episode_fields() {
 }
 
 #[test]
-fn normalize_media_details_bounds_writers_country_and_awards() {
+fn normalize_media_details_bounds_country_and_awards() {
     let details = MediaDetails {
-        writers: Some(
-            (0..16)
-                .map(|index| format!("{index}{}", "w".repeat(200)))
-                .chain(std::iter::once(" Writer ".into()))
-                .chain(std::iter::once("WRITER".into()))
-                .collect(),
-        ),
         country: Some(format!(" {} ", "c".repeat(300))),
         awards: Some(format!(" {} ", "a".repeat(300))),
         ..test_details("tt1", "movie")
@@ -412,9 +399,6 @@ fn normalize_media_details_bounds_writers_country_and_awards() {
 
     let normalized = normalize_media_details(details);
 
-    let writers = normalized.writers.unwrap();
-    assert_eq!(writers.len(), 8);
-    assert!(writers.iter().all(|name| name.chars().count() == 128));
     assert_eq!(
         normalized.country.as_deref().map(|c| c.chars().count()),
         Some(128)
@@ -426,16 +410,8 @@ fn normalize_media_details_bounds_writers_country_and_awards() {
     assert!(normalized.country.as_deref().is_some_and(|c| c == c.trim()));
     assert!(normalized.awards.as_deref().is_some_and(|a| a == a.trim()));
 
-    // Writer lists dedupe by ASCII fold, same as directors.
-    let deduped = normalize_media_details(MediaDetails {
-        writers: Some(vec![" Writer ".into(), "WRITER".into(), "Other".into()]),
-        ..test_details("tt1", "movie")
-    });
-    assert_eq!(deduped.writers.as_deref().unwrap(), ["Writer", "Other"]);
-
     // Bounding is idempotent.
     let once = normalize_media_details(MediaDetails {
-        writers: deduped.writers,
         country: normalized.country.clone(),
         awards: normalized.awards,
         ..test_details("tt1", "movie")
@@ -517,6 +493,16 @@ fn is_anime_derives_from_type_id_genres_and_country_only() {
         (
             "US Animation",
             details("tt0133093", "movie", &["Animation"], Some("United States")),
+            false,
+        ),
+        (
+            "Animation + secondary Japan co-production",
+            details(
+                "tt2293640",
+                "movie",
+                &["Animation", "Adventure"],
+                Some("United States, France, Japan"),
+            ),
             false,
         ),
         (

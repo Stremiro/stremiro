@@ -51,23 +51,13 @@ export function reinsertSnapshotRows<T>(
   return rows;
 }
 
-// Serialize native writes per query key; only the newest write owns the cache.
-// Monotonic generations: a racing refetch can overwrite the optimistic marker, so ownership is "latest write", never payload identity.
-const writeStates = new Map<string, { generation: number; tail?: Promise<unknown> }>();
-let nextWriteGeneration = 0;
-
-function bumpWriteGeneration(queueId: string): number {
-  const generation = ++nextWriteGeneration;
-  const state = writeStates.get(queueId);
-  if (state) state.generation = generation;
-  else writeStates.set(queueId, { generation });
-  return generation;
-}
+// Only the queue tail can publish, unless a buffered edit already owns the cache.
+const writeStates = new Map<string, { tail: Promise<unknown>; buffered: boolean }>();
 
 /** Buffered edits take cache ownership before their native write is queued. */
 export function claimOptimisticQueryWrite(queryKey: QueryKey): void {
   const state = writeStates.get(JSON.stringify(queryKey));
-  if (state) state.generation = ++nextWriteGeneration;
+  if (state) state.buffered = true;
 }
 
 /** Wait for writes already queued before a backup reads or restores settings. */
@@ -89,10 +79,9 @@ export async function runOptimisticQueryMutation<TData, TVariables>({
   if (optimisticData !== undefined) queryClient.setQueryData<TData>(queryKey, optimisticData);
 
   const queueId = JSON.stringify(queryKey);
-  const generation = bumpWriteGeneration(queueId);
-  const isNewestWrite = () => writeStates.get(queueId)?.generation === generation;
-  const previous = writeStates.get(queueId)?.tail ?? Promise.resolve();
-  const current = previous
+  const state = writeStates.get(queueId) ?? { tail: Promise.resolve(), buffered: false };
+  const isNewestWrite = () => state.tail === current && !state.buffered;
+  const current = state.tail
     .catch(() => {})
     .then(async () => {
       try {
@@ -108,11 +97,11 @@ export async function runOptimisticQueryMutation<TData, TVariables>({
         throw error;
       }
     });
-  writeStates.get(queueId)!.tail = current;
+  state.tail = current;
+  state.buffered = false;
+  writeStates.set(queueId, state);
   const cleanup = () => {
-    if (writeStates.get(queueId)?.tail === current) {
-      writeStates.delete(queueId);
-    }
+    if (state.tail === current) writeStates.delete(queueId);
   };
   void current.then(cleanup, cleanup);
   return trackPendingAppWrite(current);

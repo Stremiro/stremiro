@@ -1,16 +1,16 @@
 use super::{
     build_candidate_input, build_probe_candidates, find_preferred_position, probe_candidate,
-    resolve_candidate_results, resolve_probe_candidates, CandidateProbeResult, PreferredStreamHint,
-    ProbeError, ProbeRequestIdentity, ResolveStreamErrorKind, ResolvedStream, StreamExclusions,
-    StreamPoolQuery, StreamResolveCandidateInput, BEST_STREAM_MAX_CANDIDATES,
-    BEST_STREAM_PROBE_CONCURRENCY, SAME_HOST_PROBE_SPACING,
+    resolve_probe_candidates, BestResolvedStream, PreferredStreamHint, ProbeError,
+    ProbeRequestIdentity, ResolveStreamError, ResolveStreamErrorKind, ResolvedStream,
+    StreamExclusions, StreamPoolQuery, StreamResolveCandidateInput, BEST_STREAM_MAX_CANDIDATES,
+    BEST_STREAM_PROBE_CONCURRENCY, RANKED_WINNER_GRACE, SAME_HOST_PROBE_SPACING,
 };
 use crate::commands::stream_fetcher::StreamRankingOverrides;
 use crate::providers::addons::{
     stream_conflicts_with_episode_targets, AddonStream, SelectionPriority, StreamEpisodeMatchKind,
 };
 use crate::test_helpers::test_stream;
-use futures_util::stream::FuturesOrdered;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1045,13 +1045,29 @@ async fn probe_stagger_wait_obeys_the_shared_deadline() {
     );
 }
 
-async fn fake_probe(
-    candidate: StreamResolveCandidateInput,
-    timeout: Duration,
-    inner: FakeProbeInner,
-) -> CandidateProbeResult {
-    let result = tokio::time::timeout(timeout, inner).await;
-    (candidate, result)
+async fn run_fake_probes(
+    candidates: impl IntoIterator<Item = (StreamResolveCandidateInput, Duration, FakeProbeInner)>,
+    excluded_url: Option<&str>,
+) -> Result<BestResolvedStream, ResolveStreamError> {
+    let (inputs, mut probes): (Vec<_>, VecDeque<_>) = candidates
+        .into_iter()
+        .map(|(candidate, timeout, probe)| {
+            let identity = ProbeRequestIdentity::from_candidate(&candidate);
+            ((candidate, Duration::ZERO, identity), (timeout, probe))
+        })
+        .unzip();
+    resolve_probe_candidates(
+        inputs,
+        None,
+        excluded_url,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        None,
+        |candidate, _, _| {
+            let (timeout, probe) = probes.pop_front().expect("fake probe for each candidate");
+            async move { (candidate, tokio::time::timeout(timeout, probe).await) }
+        },
+    )
+    .await
 }
 
 #[tokio::test(start_paused = true)]
@@ -1094,20 +1110,46 @@ async fn candidate_results_failed_first_rank_passes_to_next() {
         ),
     ];
     for (source, timeout, inner, excluded_url, expected_key) in cases {
-        let mut candidates = FuturesOrdered::new();
-        candidates.push_back(fake_probe(candidate_input(source, "s:a"), timeout, inner));
-        candidates.push_back(fake_probe(
-            candidate_input("b", "s:b"),
-            Duration::from_secs(1),
-            Box::pin(async { Ok(resolved("https://cdn.example/b.mkv")) }),
-        ));
-
-        let winner = resolve_candidate_results(candidates, excluded_url)
-            .await
-            .expect("next-ranked probe wins");
+        let winner = run_fake_probes(
+            [
+                (candidate_input(source, "s:a"), timeout, inner),
+                (
+                    candidate_input("b", "s:b"),
+                    Duration::from_secs(1),
+                    Box::pin(async { Ok(resolved("https://cdn.example/b.mkv")) }),
+                ),
+            ],
+            excluded_url,
+        )
+        .await
+        .expect("next-ranked probe wins");
 
         assert_eq!(winner.stream_key.as_deref(), Some(expected_key));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_pool_limits_wait_for_a_hung_higher_rank() {
+    let started = tokio::time::Instant::now();
+    let winner = run_fake_probes(
+        [
+            (
+                candidate_input("hung", "s:hung"),
+                Duration::from_secs(60),
+                Box::pin(std::future::pending()) as FakeProbeInner,
+            ),
+            (
+                candidate_input("winner", "s:winner"),
+                Duration::from_secs(60),
+                Box::pin(async { Ok(resolved("https://cdn.example/winner.mkv")) }),
+            ),
+        ],
+        None,
+    )
+    .await
+    .expect("lower rank wins when its grace period expires");
+    assert_eq!(winner.stream_key.as_deref(), Some("s:winner"));
+    assert_eq!(started.elapsed(), RANKED_WINNER_GRACE);
 }
 
 #[tokio::test]
@@ -1158,40 +1200,42 @@ async fn recovery_candidate_results_accept_same_url_for_a_different_prepared_req
 
 #[tokio::test]
 async fn candidate_results_error_kinds_cover_failures_and_rate_limits() {
-    let mut candidates = FuturesOrdered::new();
-    candidates.push_back(fake_probe(
-        candidate_input("a", "s:a"),
-        Duration::from_secs(1),
-        Box::pin(async { Err("boom".to_string().into()) }),
-    ));
-    candidates.push_back(fake_probe(
-        candidate_input("b", "s:b"),
-        Duration::from_secs(1),
-        Box::pin(async { Err("gone".to_string().into()) }),
-    ));
-
-    let error = resolve_candidate_results(candidates, None)
-        .await
-        .expect_err("all probes failed");
+    let error = run_fake_probes(
+        [
+            (
+                candidate_input("a", "s:a"),
+                Duration::from_secs(1),
+                Box::pin(async { Err("boom".to_string().into()) }) as FakeProbeInner,
+            ),
+            (
+                candidate_input("b", "s:b"),
+                Duration::from_secs(1),
+                Box::pin(async { Err("gone".to_string().into()) }),
+            ),
+        ],
+        None,
+    )
+    .await
+    .expect_err("all probes failed");
     assert_eq!(error.kind, ResolveStreamErrorKind::Failed);
     assert!(error.message.contains("a: boom"));
     assert!(error.message.contains("b: gone"));
 
-    let mut candidates = FuturesOrdered::new();
-    candidates.push_back(fake_probe(
-        candidate_input("a", "s:a"),
-        Duration::from_secs(1),
-        Box::pin(async {
-            Err(ProbeError {
-                message: "range probe returned HTTP 429".to_string(),
-                rate_limited: true,
-            })
-        }),
-    ));
-
-    let error = resolve_candidate_results(candidates, None)
-        .await
-        .expect_err("the only probe failed");
+    let error = run_fake_probes(
+        [(
+            candidate_input("a", "s:a"),
+            Duration::from_secs(1),
+            Box::pin(async {
+                Err(ProbeError {
+                    message: "range probe returned HTTP 429".to_string(),
+                    rate_limited: true,
+                })
+            }) as FakeProbeInner,
+        )],
+        None,
+    )
+    .await
+    .expect_err("the only probe failed");
     assert_eq!(error.kind, ResolveStreamErrorKind::RateLimited);
 }
 
@@ -1206,24 +1250,26 @@ async fn candidate_results_drops_queued_probe_futures_after_winner() {
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(dropped.clone());
 
-    let mut candidates = FuturesOrdered::new();
-    candidates.push_back(fake_probe(
-        candidate_input("a", "s:a"),
-        Duration::from_secs(1),
-        Box::pin(async { Ok(resolved("https://cdn.example/a.mkv")) }),
-    ));
-    candidates.push_back(fake_probe(
-        candidate_input("b", "s:b"),
-        Duration::from_secs(60),
-        Box::pin(async move {
-            let _flag = flag;
-            std::future::pending::<Result<ResolvedStream, ProbeError>>().await
-        }),
-    ));
-
-    let winner = resolve_candidate_results(candidates, None)
-        .await
-        .expect("first-ranked probe wins");
+    let winner = run_fake_probes(
+        [
+            (
+                candidate_input("a", "s:a"),
+                Duration::from_secs(1),
+                Box::pin(async { Ok(resolved("https://cdn.example/a.mkv")) }) as FakeProbeInner,
+            ),
+            (
+                candidate_input("b", "s:b"),
+                Duration::from_secs(60),
+                Box::pin(async move {
+                    let _flag = flag;
+                    std::future::pending().await
+                }),
+            ),
+        ],
+        None,
+    )
+    .await
+    .expect("first-ranked probe wins");
 
     assert_eq!(winner.stream_key.as_deref(), Some("s:a"));
     assert!(dropped.load(Ordering::SeqCst));

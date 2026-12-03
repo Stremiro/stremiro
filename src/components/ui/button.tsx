@@ -73,9 +73,8 @@ function SaveIndicator({ saved, className }: { saved: boolean; className?: strin
 function CopyButton({
   onCopy,
   className,
-  title,
   ...props
-}: Omit<React.ComponentProps<'button'>, 'onClick' | 'children'> & {
+}: Omit<React.ComponentProps<'button'>, 'onClick' | 'children' | 'title'> & {
   onCopy: () => Promise<boolean>;
 }) {
   const [state, setState] = React.useState<'idle' | 'copying' | 'copied'>('idle');
@@ -91,7 +90,7 @@ function CopyButton({
     <button
       type='button'
       {...props}
-      title={copied ? 'Copied' : title}
+      aria-label={copied ? 'Copied to clipboard' : props['aria-label']}
       aria-busy={state === 'copying' || undefined}
       aria-disabled={state !== 'idle' || undefined}
       data-copied={copied}

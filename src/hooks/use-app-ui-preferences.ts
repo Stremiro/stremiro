@@ -138,15 +138,7 @@ export function useAppUiPreferences<T = AppUiPreferences>(
       DEFAULT_APP_UI_PREFERENCES;
     try {
       await runOptimisticQueryMutation({
-        mutate: async (patch: AppUiPreferencesPatch) => {
-          const saved = await api.saveAppUiPreferences(patch);
-          queryClient.setQueryData<AppUiPreferences>(APP_UI_PREFERENCES_QUERY_KEY, (current) => ({
-            ...(current ?? saved),
-            effectivePlayerKeybindings: saved.effectivePlayerKeybindings,
-            defaultPlayerKeybindings: saved.defaultPlayerKeybindings,
-          }));
-          return saved;
-        },
+        mutate: api.saveAppUiPreferences,
         optimisticData: { ...latest, ...mergedPatch },
         queryClient,
         queryKey: APP_UI_PREFERENCES_QUERY_KEY,

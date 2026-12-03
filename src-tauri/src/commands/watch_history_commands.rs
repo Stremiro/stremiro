@@ -3,8 +3,8 @@ use super::history_helpers::{
     continue_watching_candidates, hydrate_watch_progress_lookup_id, is_series_like_watch_progress,
     merge_watch_progress_donors, normalize_episode_coordinate, playable_resume_start_time,
     prepare_live_watch_progress, resume_rows, sanitize_watch_progress,
-    watch_progress_absolute_episode, watch_progress_absolute_season, with_progress_annotations,
-    HistoryEntryQuery,
+    should_skip_watch_progress_save, watch_progress_absolute_episode,
+    watch_progress_absolute_season, with_progress_annotations, HistoryEntryQuery,
 };
 use super::playback_state::PlaybackStateService;
 use super::resume_store::{HistoryMergeError, MAX_RESUME_TOTAL_ENTRIES};
@@ -98,25 +98,28 @@ pub(crate) fn build_title_watch_history_rows(items: Vec<WatchProgress>) -> Vec<W
 
 /// Borrows the rows and copies only the selected resume entries.
 pub(super) fn build_continue_watching_entries(items: &[WatchProgress]) -> Vec<WatchProgress> {
-    let mut positions: HashMap<(&str, &str), usize> = HashMap::new();
-    let mut winners: Vec<Option<&WatchProgress>> = Vec::new();
-    for row in items {
-        positions
-            .entry((row.type_.as_str(), row.id.as_str()))
-            .or_insert_with(|| {
-                winners.push(None);
-                winners.len() - 1
-            });
-    }
+    let mut winners: HashMap<_, &WatchProgress> = HashMap::new();
     for row in continue_watching_candidates(items.iter()) {
-        let index = positions[&(row.type_.as_str(), row.id.as_str())];
-        if winners[index].is_none_or(|winner| compare_continue_watching(row, winner).is_lt()) {
-            winners[index] = Some(row);
-        }
+        winners
+            .entry((row.type_.as_str(), row.id.as_str()))
+            .and_modify(|winner| {
+                if compare_continue_watching(row, winner).is_lt() {
+                    *winner = row;
+                }
+            })
+            .or_insert(row);
     }
-    let mut list: Vec<WatchProgress> = winners.into_iter().flatten().cloned().collect();
-    for item in &mut list {
-        hydrate_watch_progress_lookup_id(item);
+    let mut list = Vec::with_capacity(winners.len());
+    // Ties follow each title's first history row, even if that row cannot resume.
+    for row in items {
+        if winners.is_empty() {
+            break;
+        }
+        if let Some(winner) = winners.remove(&(row.type_.as_str(), row.id.as_str())) {
+            let mut winner = winner.clone();
+            hydrate_watch_progress_lookup_id(&mut winner);
+            list.push(winner);
+        }
     }
     list.sort_by(compare_continue_watching);
     list
@@ -182,6 +185,7 @@ pub async fn save_watch_progress(
     playback_state: State<'_, PlaybackStateService>,
     progress: SaveWatchProgress,
 ) -> Result<(), String> {
+    let start_generation = playback_state.history_generation();
     let Some(mut progress) = prepare_live_watch_progress(progress.progress, progress.completed)?
     else {
         return Ok(());
@@ -197,12 +201,11 @@ pub async fn save_watch_progress(
         progress.episode,
     );
     // Cheap in-memory coalescing first; only a surviving write pays a blocking SQLite round-trip.
-    if playback_state.should_skip_history_write(&key, &progress, None) {
+    if playback_state.cached_history_write_decision(&key, &progress) == Some(true) {
         return Ok(());
     }
 
     // One blocking round-trip for read-check-write; the SQL recency guard keeps it safe.
-    let start_generation = playback_state.history_generation();
     playback_state
         .run_store_op(&app, move |service, app| {
             // Drop writes that raced a clear/remove — else an in-flight save can resurrect history.
@@ -212,8 +215,11 @@ pub async fn save_watch_progress(
             let skip = match service.cached_history_write_decision(&key, &progress) {
                 Some(skip) => skip,
                 None => {
-                    let persisted = service.get_resume_entry(app, &key)?;
-                    service.should_skip_history_write(&key, &progress, persisted.as_ref())
+                    let persisted =
+                        service.with_resume_store(app, |store| store.get_entry(&key))?;
+                    persisted
+                        .as_ref()
+                        .is_some_and(|row| should_skip_watch_progress_save(row, &progress))
                 }
             };
             if skip {
@@ -262,8 +268,9 @@ pub async fn save_watch_progress_batch(
     }
 
     // Cheap in-memory coalescing first; only surviving rows pay the write.
-    prepared
-        .retain(|(key, progress)| !playback_state.should_skip_history_write(key, progress, None));
+    prepared.retain(|(key, progress)| {
+        playback_state.cached_history_write_decision(key, progress) != Some(true)
+    });
     if prepared.is_empty() {
         return Ok(());
     }
@@ -289,7 +296,7 @@ pub async fn get_watch_history(
 ) -> Result<Vec<WatchProgress>, String> {
     let (items, source_health_priorities) =
         load_entries_with_source_health(&app, playback_state.inner(), |service, app| {
-            service.load_resume_entries(app)
+            service.with_resume_store(app, |store| store.load_entries())
         })
         .await?;
 
@@ -432,10 +439,10 @@ pub struct EpisodeWatchStatusChange {
     status: String,
 }
 
-fn episode_watch_status(
-    id: &str,
+fn episode_watch_status<'a>(
+    id: &'a str,
     title_episodes: Option<&[WatchedEpisode]>,
-    watched_episodes: &HashSet<TitleEpisodeKey<'_>>,
+    mut was_watched: impl FnMut(TitleEpisodeKey<'a>) -> bool,
     targets: &[WatchedEpisode],
     watched: bool,
     previous_status: Option<&str>,
@@ -458,7 +465,7 @@ fn episode_watch_status(
             if targets.contains(&(ep.season, ep.episode)) {
                 watched
             } else {
-                watched_episodes.contains(&(id, ep.season, ep.episode))
+                was_watched((id, ep.season, ep.episode))
             }
         });
     Some(if complete { "watched" } else { "watching" })
@@ -479,33 +486,34 @@ pub(super) fn prepare_episode_watch_changes(
     watched: bool,
     now: u64,
 ) -> Result<EpisodeWatchChanges, String> {
-    let mut by_episode: HashMap<(u32, u32), Vec<(String, WatchProgress)>> = HashMap::new();
-    let mut occupied_keys = HashSet::with_capacity(existing.len());
+    // Only requested episodes need buckets. Taking each bucket also deduplicates targets.
+    let mut by_episode: HashMap<_, Vec<_>> = episodes
+        .iter()
+        .map(|episode| ((episode.season, episode.episode), Vec::new()))
+        .collect();
+    let mut occupied_keys = HashSet::with_capacity(if watched { existing.len() } else { 0 });
     let mut stamp = now;
     for (key, row) in existing {
         stamp = stamp.max(row.last_watched);
-        occupied_keys.insert(key.clone());
+        if watched {
+            occupied_keys.insert(key.clone());
+        }
         if let (Some(season), Some(episode)) = (
             watch_progress_absolute_season(&row),
             watch_progress_absolute_episode(&row),
         ) {
-            by_episode
-                .entry((season, episode))
-                .or_default()
-                .push((key, row));
+            if let Some(matches) = by_episode.get_mut(&(season, episode)) {
+                matches.push((key, row));
+            }
         }
     }
     let mut writes = Vec::new();
     let mut deletes = Vec::new();
     let mut previous_rows = Vec::new();
-    let mut seen = HashSet::new();
     for episode in episodes {
-        if !seen.insert((episode.season, episode.episode)) {
+        let Some(mut matches) = by_episode.remove(&(episode.season, episode.episode)) else {
             continue;
-        }
-        let mut matches = by_episode
-            .remove(&(episode.season, episode.episode))
-            .unwrap_or_default();
+        };
         if !watched {
             for (key, row) in matches {
                 deletes.push(key);
@@ -595,20 +603,31 @@ pub async fn set_episodes_watched(
             let mut previous_rows = Vec::new();
             let mut status_change = None;
             if !episodes.is_empty() && (!watched || service.history_reset_epoch() == start_epoch) {
-            let existing = service.load_resume_entries_for_title(app, &item.type_, &item.id)?;
-            let rows: Vec<_> = existing.iter().map(|(_, row)| row.clone()).collect();
-            let history = build_title_watch_history_rows(rows);
-            let watched_episodes = title_episode_progress_rows(&history, None)
-                .filter_map(|(episode, row)| row.is_watched.then_some(episode))
-                .collect();
+            let existing = service.with_resume_store(app, |store| {
+                store.load_entries_for_title(&item.type_, &item.id)
+            })?;
             let status_store = super::open_store(app, super::WATCH_STATUS_STORE_FILE)?;
             let library_store = super::open_store(app, super::LIBRARY_STORE_FILE)?;
             let mut statuses = load_watch_statuses_map(&status_store)?;
             let previous_status = statuses.remove(&item.id);
+            let mut watched_episodes = None;
             let status = episode_watch_status(
                 &item.id,
                 title_episodes.as_deref(),
-                &watched_episodes,
+                |(id, season, episode)| {
+                    watched_episodes
+                        .get_or_insert_with(|| {
+                            let history = build_title_watch_history_rows(
+                                existing.iter().map(|(_, row)| row.clone()).collect(),
+                            );
+                            title_episode_progress_rows(&history, None)
+                                .filter_map(|((row_id, season, episode), row)| {
+                                    (row_id == id && row.is_watched).then_some((season, episode))
+                                })
+                                .collect::<HashSet<_>>()
+                        })
+                        .contains(&(season, episode))
+                },
                 &episodes,
                 watched,
                 previous_status.as_deref(),
@@ -674,7 +693,7 @@ pub async fn set_episodes_watched(
         let (rows, source_health_priorities) = entries_with_source_health(
             app,
             service,
-            service.load_resume_entries_for_media_ids(app, &[&item.id])?,
+            service.with_resume_store(app, |store| store.load_entries_for_media_ids(&[&item.id]))?,
         );
         Ok((
             build_title_watch_progress_with_priorities(rows, Some(&source_health_priorities)),
@@ -696,7 +715,7 @@ pub async fn get_title_watch_progress(
 
     let (items, source_health_priorities) =
         load_entries_with_source_health(&app, playback_state.inner(), move |service, app| {
-            service.load_resume_entries_for_media_ids(app, &[&id])
+            service.with_resume_store(app, |store| store.load_entries_for_media_ids(&[&id]))
         })
         .await?;
 
@@ -725,16 +744,9 @@ pub async fn get_resume_position(
     // Movie rows are never series-like, so their health lookup returns before opening the store.
     let (items, source_health_priorities) =
         load_entries_with_source_health(&app, playback_state.inner(), move |service, app| {
-            match (season, episode) {
-                (Some(season), Some(episode)) => service.load_resume_entries_for_episode(
-                    app,
-                    &normalized_type,
-                    &title_media_id,
-                    season,
-                    episode,
-                ),
-                _ => service.load_resume_entries_for_title(app, &normalized_type, &title_media_id),
-            }
+            service.with_resume_store(app, |store| {
+                store.load_entries_for_scope(&normalized_type, &title_media_id, season, episode)
+            })
         })
         .await?;
 
@@ -759,7 +771,9 @@ pub async fn get_total_watch_time_secs(
     playback_state: State<'_, PlaybackStateService>,
 ) -> Result<u64, String> {
     playback_state
-        .run_store_op(&app, |service, app| service.total_watch_time_secs(app))
+        .run_store_op(&app, |service, app| {
+            service.with_resume_store(app, |store| store.total_watch_time_secs())
+        })
         .await
 }
 
@@ -821,7 +835,8 @@ async fn remove_history_items(
     service
         .run_store_op(&app, move |service, app| {
             let ids: Vec<_> = targets.keys().map(String::as_str).collect();
-            let rows = service.load_resume_entries_for_media_ids(app, &ids)?;
+            let rows =
+                service.with_resume_store(app, |store| store.load_entries_for_media_ids(&ids))?;
             let (keys, removed) = select_history_removals(rows, &targets);
             // remove_keys fences periodic saves without advancing the clear/import reset epoch.
             service.remove_keys(app, &keys)?;
@@ -869,7 +884,13 @@ pub async fn set_continue_watching_dismissed(
         normalize_watch_progress_type(&type_).ok_or_else(|| "Invalid media type.".to_string())?;
     playback_state
         .run_store_op(&app, move |service, app| {
-            service.set_continue_watching_dismissed(app, &media_type, &id, dismissed)
+            service.with_resume_store(app, |store| {
+                if dismissed {
+                    store.dismiss_continue_watching(&media_type, &id)
+                } else {
+                    store.restore_continue_watching(&media_type, &id)
+                }
+            })
         })
         .await
 }
@@ -899,16 +920,16 @@ mod tests {
             episode: 1,
         };
         let all = [special, regular[0], regular[1]];
-        let mut progress = HashSet::new();
+        let no_history = |_| panic!("these targets already determine the result");
         assert_eq!(
-            episode_watch_status("show", Some(&all), &progress, &regular, true, None),
+            episode_watch_status("show", Some(&all), no_history, &regular, true, None),
             Some("watched")
         );
         assert_eq!(
             episode_watch_status(
                 "show",
                 Some(&all),
-                &progress,
+                no_history,
                 &regular,
                 true,
                 Some("watched")
@@ -919,7 +940,7 @@ mod tests {
             episode_watch_status(
                 "show",
                 Some(&[regular[0], regular[1], later]),
-                &progress,
+                |_| false,
                 &regular,
                 true,
                 None
@@ -927,19 +948,19 @@ mod tests {
             Some("watching")
         );
         assert_eq!(
-            episode_watch_status("show", Some(&[]), &progress, &[special], true, None),
+            episode_watch_status("show", Some(&[]), no_history, &[special], true, None),
             Some("watching")
         );
         assert_eq!(
-            episode_watch_status("show", None, &progress, &regular, true, Some("watched")),
+            episode_watch_status("show", None, no_history, &regular, true, Some("watched")),
             None
         );
-        progress.insert(("show", 1, 1));
+        let progress = |key| key == ("show", 1, 1);
         assert_eq!(
             episode_watch_status(
                 "show",
                 Some(&all),
-                &progress,
+                progress,
                 &regular[1..],
                 true,
                 Some("watching")
@@ -947,14 +968,14 @@ mod tests {
             Some("watched")
         );
         assert_eq!(
-            episode_watch_status("other", Some(&all), &progress, &regular[1..], true, None),
+            episode_watch_status("other", Some(&all), progress, &regular[1..], true, None),
             Some("watching")
         );
         assert_eq!(
             episode_watch_status(
                 "show",
                 Some(&all),
-                &progress,
+                no_history,
                 &regular,
                 false,
                 Some("watched")
@@ -968,7 +989,7 @@ mod tests {
             Some("dropped"),
         ] {
             assert_eq!(
-                episode_watch_status("show", Some(&all), &progress, &regular, false, previous),
+                episode_watch_status("show", Some(&all), no_history, &regular, false, previous),
                 None
             );
         }

@@ -1,7 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AppWindow, ArrowDownRight, GripHorizontal, Loader2 } from 'lucide-react';
 import { useState, useSyncExternalStore } from 'react';
-import { PlayerSkipButton } from '@/components/player-action-overlays';
+import { PlayerSkipButton } from '@/components/player-state-overlays';
 import {
   CHROME_ENTER_TIMING_CLASS,
   CHROME_EXIT_TIMING_CLASS,
@@ -105,7 +105,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
             <p
               role={error ? 'alert' : 'status'}
               className='line-clamp-2 min-w-0 text-xs leading-4 text-white/80'
-              title={error || status}
             >
               {error ||
                 status ||
@@ -150,7 +149,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
           <button
             type='button'
             aria-label='Drag picture in picture title to move. Enter snaps to bottom-right.'
-            title='Drag title to move · Enter to snap to bottom-right'
             className='flex min-w-0 flex-1 cursor-grab items-center gap-1.5 rounded-md px-1 py-2 text-left text-xs font-medium text-white/75 transition-colors hover:bg-white/5 hover:text-white active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40'
             onPointerDown={(event) => {
               if (event.button === 0)
@@ -176,7 +174,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
             )}
             onClick={returnToApp}
             aria-label='Return to app'
-            title='Return to app (Esc)'
             aria-keyshortcuts='Escape'
           >
             <AppWindow aria-hidden='true' className='h-4 w-4' strokeWidth={CHROME_ICON_STROKE} />
@@ -218,7 +215,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
               label={
                 error ? 'Try again' : ended ? 'Watch again' : props.isPlaying ? 'Pause' : 'Play'
               }
-              title={error ? 'Try again' : ended ? 'Watch again' : undefined}
               onClick={() =>
                 error
                   ? props.onRetry()
@@ -233,11 +229,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
               label={volumeIsSilent ? 'Unmute' : 'Mute'}
               muted={volumeIsSilent}
               volume={props.volume}
-              title={
-                volumeIsSilent
-                  ? undefined
-                  : `Volume ${Math.round(props.volume)}% · scroll to adjust`
-              }
               onClick={() => void props.onToggleMute().catch(() => undefined)}
               onWheel={(event) => {
                 if (event.deltaY === 0) return;
@@ -259,7 +250,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
                   type='button'
                   className='min-w-0 cursor-pointer truncate rounded-md px-2 py-1.5 text-xs text-white/75 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40'
                   onClick={props.onCancelAutoPlay}
-                  title='Cancel autoplay'
                 >
                   Cancel autoplay
                 </button>
@@ -270,7 +260,6 @@ export function PlayerPipChrome(props: PlayerPipChromeProps) {
                 type='button'
                 className={CHROME_ICON_BUTTON_CLASS}
                 aria-label='Snap picture in picture to bottom-right'
-                title='Snap to bottom-right of this screen'
                 disabled={snapping}
                 onClick={snapToCorner}
               >

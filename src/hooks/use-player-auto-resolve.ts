@@ -56,22 +56,27 @@ export function usePlayerAutoResolve({
   type,
 }: UsePlayerAutoResolveOptions) {
   const lastAutoResolveLookupIdRef = useRef<string | null>(null);
+  const activeStreamUrl = stream.activeStreamUrl;
   const getTitle = useEffectEvent(() => title);
+  const getStream = useEffectEvent(() => stream);
+  const onErrorChange = useEffectEvent(setError);
+  const onResolveStatusChange = useEffectEvent(setResolveStatus);
+  const onStopLoading = useEffectEvent(stopLoading);
 
   useEffect(() => {
     if (!error) return;
-    if (stream.activeStreamUrl || isResolving || !type || !id || !mountedRef.current) return;
+    if (activeStreamUrl || isResolving || !type || !id || !mountedRef.current) return;
 
     const nextLookupId = streamLookupId || id;
     const lastAttemptedLookupId = lastAutoResolveLookupIdRef.current;
     if (!lastAttemptedLookupId || nextLookupId === lastAttemptedLookupId) return;
 
-    setError(null);
-  }, [error, stream, isResolving, type, id, streamLookupId, mountedRef, setError]);
+    onErrorChange(null);
+  }, [error, activeStreamUrl, isResolving, type, id, streamLookupId, mountedRef]);
 
   useEffect(() => {
     // While the manual selector is open the user owns stream choice.
-    if (stream.activeStreamUrl || error || !type || !id || !mountedRef.current) return;
+    if (activeStreamUrl || error || !type || !id || !mountedRef.current) return;
     if (showStreamSelector) return;
 
     const abort = new AbortController();
@@ -84,22 +89,29 @@ export function usePlayerAutoResolve({
       // A replayed effect can clean up before taking this launch's one-shot result.
       await Promise.resolve();
       if (!isCurrent()) return;
+      const currentStream = getStream();
       const staged = takeResolvedPlayerLaunch(resolvedLaunchId);
       if (staged) {
-        applyResolvedStreamToSession(stream, staged);
-        setResolveStatus(null);
+        applyResolvedStreamToSession(currentStream, staged);
+        onResolveStatusChange(null);
         return;
       }
       if (shouldWaitForResolvedLookupId) return;
-      setResolveStatus('');
-      setError(null);
+      onResolveStatusChange('');
+      onErrorChange(null);
       const lookupId = streamLookupId || id;
       lastAutoResolveLookupIdRef.current = lookupId;
       const preferred = {
         streamKey: routeRequestedStreamKey ?? routeSelectedStreamKey,
-        sourceId: routeRequestedStreamKey ? undefined : stream.activeStreamSourceIdRef.current,
-        sourceName: routeRequestedStreamKey ? undefined : stream.activeStreamSourceNameRef.current,
-        streamFamily: routeRequestedStreamKey ? undefined : stream.activeStreamFamilyRef.current,
+        sourceId: routeRequestedStreamKey
+          ? undefined
+          : currentStream.activeStreamSourceIdRef.current,
+        sourceName: routeRequestedStreamKey
+          ? undefined
+          : currentStream.activeStreamSourceNameRef.current,
+        streamFamily: routeRequestedStreamKey
+          ? undefined
+          : currentStream.activeStreamFamilyRef.current,
       };
 
       try {
@@ -123,15 +135,17 @@ export function usePlayerAutoResolve({
           },
         );
         if (isCurrent()) {
-          applyResolvedStreamToSession(stream, result);
-          setResolveStatus(null);
+          applyResolvedStreamToSession(getStream(), result);
+          onResolveStatusChange(null);
         }
       } catch (err: unknown) {
         if (isCurrent()) {
           if (import.meta.env.DEV) console.warn('[player] auto-resolve failed');
-          setError(err instanceof Error ? err.message : 'Failed to resolve stream automatically.');
-          setResolveStatus(null);
-          stopLoading();
+          onErrorChange(
+            err instanceof Error ? err.message : 'Failed to resolve stream automatically.',
+          );
+          onResolveStatusChange(null);
+          onStopLoading();
         }
       }
     };
@@ -142,7 +156,7 @@ export function usePlayerAutoResolve({
       abort.abort();
     };
   }, [
-    stream,
+    activeStreamUrl,
     type,
     effectiveResolveMediaType,
     id,
@@ -157,11 +171,8 @@ export function usePlayerAutoResolve({
     streamLookupId,
     routeRequestedStreamKey,
     routeSelectedStreamKey,
-    stopLoading,
     autoResolveGenRef,
     mountedRef,
-    setError,
-    setResolveStatus,
   ]);
 
   return () => {

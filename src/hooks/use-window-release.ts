@@ -1,21 +1,25 @@
-import { useEffect } from 'react';
+import { useEffect, useEffectEvent } from 'react';
 
 /** Clear interaction state on blur/hide; pointer exit can use a partial release. */
 export function useWindowRelease(release: () => void, onPointerOut?: () => void) {
+  const handleRelease = useEffectEvent(release);
+  const handlePointerExit = useEffectEvent(() => onPointerOut?.());
+  const listenPointerOut = onPointerOut !== undefined;
+
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') release();
+      if (document.visibilityState === 'hidden') handleRelease();
     };
     const handlePointerOut = (event: PointerEvent) => {
-      if (event.relatedTarget === null) onPointerOut?.();
+      if (event.relatedTarget === null) handlePointerExit();
     };
-    window.addEventListener('blur', release);
+    window.addEventListener('blur', handleRelease);
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    if (onPointerOut) document.addEventListener('pointerout', handlePointerOut);
+    if (listenPointerOut) document.addEventListener('pointerout', handlePointerOut);
     return () => {
-      window.removeEventListener('blur', release);
+      window.removeEventListener('blur', handleRelease);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (onPointerOut) document.removeEventListener('pointerout', handlePointerOut);
+      if (listenPointerOut) document.removeEventListener('pointerout', handlePointerOut);
     };
-  }, [release, onPointerOut]);
+  }, [listenPointerOut]);
 }

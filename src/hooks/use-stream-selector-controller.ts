@@ -15,10 +15,10 @@ import {
   type StreamSourceSummary,
 } from '@/lib/api';
 import { episodeProgressKey } from '@/lib/history-playback';
-import { streamSelectorQueryKey } from '@/lib/query-invalidation';
+import { getDiscoveryEpoch, streamSelectorQueryKey } from '@/lib/query-invalidation';
 import { playerStreamRankingOptions } from '@/lib/resolve-player-stream';
-import { buildStreamRankingCacheKey } from '@/lib/stream-ranking-cache-key';
-import type { StreamSelectorTarget } from '@/lib/stream-selector-target';
+import { buildStreamRankingCacheKey } from '@/lib/api-cache';
+import type { StreamSelectorTarget } from '@/lib/stream-selector-utils';
 import { createObjectIdentity, isSeriesLikeMediaType } from '@/lib/utils';
 
 const STREAM_SELECTOR_GC_TIME_MS = 1000 * 60 * 2;
@@ -45,14 +45,15 @@ function shareStreamSelectorData(previousData: unknown, nextData: unknown): Stre
   const { streams: previousStreams, ...previousFields } = previous;
   const { streams: nextStreams, ...nextFields } = next;
   // Ranking inserts/moves rows, so index-based sharing would rebuild unchanged streams.
-  const previousByKey = new Map(previousStreams.map((stream) => [stream.streamKey, stream]));
-  const streams = nextStreams.map((stream) =>
-    replaceEqualDeep(previousByKey.get(stream.streamKey), stream),
-  );
+  const previousByKey = new Map<string, AddonStream>();
+  for (const stream of previousStreams) previousByKey.set(stream.streamKey, stream);
+  let sameStreams = nextStreams.length === previousStreams.length;
+  const streams = nextStreams.map((stream, index) => {
+    const shared = replaceEqualDeep(previousByKey.get(stream.streamKey), stream);
+    sameStreams &&= shared === previousStreams[index];
+    return shared;
+  });
   const fields = replaceEqualDeep(previousFields, nextFields);
-  const sameStreams =
-    streams.length === previousStreams.length &&
-    streams.every((stream, index) => stream === previousStreams[index]);
   if (sameStreams && fields === previousFields) return previous;
   return { ...fields, streams: sameStreams ? previousStreams : streams };
 }
@@ -178,6 +179,7 @@ export function useStreamSelectorController({
       const hasCachedStreams =
         !!queryClient.getQueryData<StreamSelectorData>(selectorQueryKey)?.streams.length;
       const generation = ++selectorFetchGenerationRef.current;
+      const discoveryEpoch = getDiscoveryEpoch();
       return api.getStreamSelectorData(
         type,
         lookupId,
@@ -188,7 +190,11 @@ export function useStreamSelectorController({
         hasCachedStreams
           ? undefined
           : (snapshot) => {
-              if (selectorOpenRef.current && generation === selectorFetchGenerationRef.current) {
+              if (
+                selectorOpenRef.current &&
+                generation === selectorFetchGenerationRef.current &&
+                discoveryEpoch === getDiscoveryEpoch()
+              ) {
                 queryClient.setQueryData<StreamSelectorData>(selectorQueryKey, (previous) =>
                   previous?.streams.length && snapshot.streams.length === 0 ? previous : snapshot,
                 );

@@ -91,7 +91,7 @@ export function InlineMenu({
         layout === 'flow' ? 'relative' : 'absolute inset-0',
         orientation === 'vertical'
           ? layout === 'flow'
-            ? 'flex-col gap-0.5 p-1.5'
+            ? 'flex-col gap-0.5 px-2 pb-1'
             : 'flex-col p-1'
           : 'items-center justify-center-safe gap-1 overflow-x-auto p-1.5',
         presence.exiting ? 'animate-surface-out' : 'animate-surface-in',
@@ -120,10 +120,13 @@ export function InlineMenu({
           className: cn(
             ITEM_CLASS_NAME,
             ORIENTATION_ITEM_CLASS_NAME[orientation],
-            layout === 'flow' && 'min-h-9 flex-none gap-2.5 px-2.5 py-2 text-[13px] leading-5',
+            layout === 'flow' &&
+              'min-h-8 flex-none gap-2 px-2.5 py-1.5 text-[13px] leading-5 ring-1 ring-transparent ring-inset hover:ring-white/[0.06] focus-visible:ring-white/15',
             action.muted && 'text-zinc-400',
             action.destructive && 'hover:text-red-300 focus-visible:text-red-300',
-            layout === 'flow' && action.destructive && 'mt-1 text-red-300',
+            layout === 'flow' &&
+              action.destructive &&
+              'mt-0.5 text-red-300/90 hover:bg-red-400/[0.08] focus-visible:bg-red-400/[0.08]',
           ),
           onPointerEnter: action.onWarm,
           onFocus: action.onWarm,
@@ -134,7 +137,7 @@ export function InlineMenu({
               aria-hidden='true'
               className={cn(
                 ICON_CLASS_NAME,
-                layout === 'flow' && 'size-4',
+                layout === 'flow' && 'size-4 text-zinc-400',
                 action.destructive &&
                   'group-hover/item:text-red-300 group-focus-visible/item:text-red-300',
                 action.iconClassName,

@@ -1,6 +1,5 @@
 import { ChevronsUpDown, type LucideIcon } from 'lucide-react';
 import type { ComponentProps, ReactNode } from 'react';
-import { PageSectionHeader } from '@/components/page-section';
 import { RetryBanner } from '@/components/retry-banner';
 import { Button } from '@/components/ui/button';
 import {
@@ -65,11 +64,10 @@ export function settingsControlId(label: string) {
   return `setting-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
 }
 
-export { PageSection as SettingsGroup } from '@/components/page-section';
-
-export function SettingsGroupHeader(props: ComponentProps<typeof PageSectionHeader>) {
-  return <PageSectionHeader {...props} />;
-}
+export {
+  PageSection as SettingsGroup,
+  PageSectionHeader as SettingsGroupHeader,
+} from '@/components/page-section';
 
 export function SettingsCard({ className, ...props }: ComponentProps<'div'>) {
   return (
@@ -170,9 +168,7 @@ export function SettingsSelect<Value extends string | number>({
             SETTINGS_OUTLINE_BUTTON_CLASS,
           )}
         >
-          <span title={valueLabel} className='truncate'>
-            {valueLabel}
-          </span>
+          <span className='truncate'>{valueLabel}</span>
           <ChevronsUpDown
             aria-hidden='true'
             className='size-4 shrink-0 text-zinc-500 transition-colors duration-150 group-hover/select:text-zinc-300 group-data-[state=open]/select:text-zinc-200 motion-reduce:transition-none'

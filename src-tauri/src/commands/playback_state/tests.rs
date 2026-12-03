@@ -753,7 +753,10 @@ fn deleted_history_snapshot_cannot_repopulate_coalescing_cache() {
     };
     let generation = service.history_generation();
     service.mark_history_persisted([(key.clone(), progress.clone())], false, generation);
-    assert!(service.should_skip_history_write(&key, &progress, None));
+    assert_eq!(
+        service.cached_history_write_decision(&key, &progress),
+        Some(true)
+    );
 
     let mut persisted = crate::providers::lock_or_recover(&service.persisted_history);
     let pending_service = service.clone();
@@ -771,14 +774,20 @@ fn deleted_history_snapshot_cannot_repopulate_coalescing_cache() {
     drop(persisted);
     pending.join().expect("pending save completion");
 
-    assert!(!service.should_skip_history_write(&key, &progress, None));
+    assert_eq!(service.cached_history_write_decision(&key, &progress), None);
     let generation = service.history_generation();
     service.mark_history_persisted([(key.clone(), progress.clone())], false, generation);
-    assert!(service.should_skip_history_write(&key, &progress, None));
+    assert_eq!(
+        service.cached_history_write_decision(&key, &progress),
+        Some(true)
+    );
 
     // A write whose cap pruning deleted rows drops every cached snapshot.
     let other_key = "movie:tt456".to_string();
     service.mark_history_persisted([(other_key.clone(), progress.clone())], true, generation);
-    assert!(!service.should_skip_history_write(&key, &progress, None));
-    assert!(!service.should_skip_history_write(&other_key, &progress, None));
+    assert_eq!(service.cached_history_write_decision(&key, &progress), None);
+    assert_eq!(
+        service.cached_history_write_decision(&other_key, &progress),
+        None
+    );
 }

@@ -15,9 +15,19 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_libmpv::MpvExt;
 
 const BACKGROUND_SETTLE_DELAY: Duration = Duration::from_secs(2);
-const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const BACKGROUND_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(60);
+/// Back off idle sweeps while no native player needs activity checks.
+const BACKGROUND_IDLE_SWEEP_SCHEDULE: &[Duration] = &[
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+    Duration::from_secs(1800),
+];
+/// Initial 2s trim + 1m + 5m sweeps cover TanStack Query's max 5m stale window.
+const FRONTEND_IDLE_TRIM_SWEEPS: usize = 3;
 
 /// Kept out of `AppShellState` so unit tests do not link `tauri::Wry` menu drops,
 /// and lock-free so main-thread dispatch inside `MenuItem::set_text` can never deadlock.
@@ -252,11 +262,13 @@ pub(crate) fn hydrate_preferences(app: &AppHandle, preferences: &AppUiPreference
 fn sync_tray_state(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppShellState>();
     let window = app.get_webview_window("main");
-    let hidden_or_minimized = window.as_ref().is_none_or(is_background_window);
-    let hidden = window.is_none_or(|window| !window.is_visible().unwrap_or(false));
+    let visible = window.as_ref().and_then(|window| window.is_visible().ok());
+    let hidden_or_minimized = window
+        .as_ref()
+        .is_none_or(|window| visible == Some(false) || window.is_minimized().unwrap_or(false));
     let tray_visible = state.close_to_tray.load(Ordering::Relaxed)
         || state.minimize_to_tray.load(Ordering::Relaxed)
-        || hidden;
+        || visible != Some(true);
     let desired = (hidden_or_minimized, tray_visible);
     if state.tray_sync_matches(desired) {
         return Ok(());
@@ -382,19 +394,15 @@ pub(crate) fn handle_main_window_event(window: &tauri::Window, event: &tauri::Wi
     let app = window.app_handle();
     match event {
         tauri::WindowEvent::Resized(_) if window.is_minimized().unwrap_or(false) => {
-            handle_main_window_minimized(app);
-            let _ = sync_tray_state(app);
+            handle_main_window_minimized(app)
         }
-        tauri::WindowEvent::Focused(true) => {
-            restore_foreground_memory(app);
-            let _ = sync_tray_state(app);
-        }
+        tauri::WindowEvent::Focused(true) => restore_foreground_memory(app),
         tauri::WindowEvent::Resized(_) if window.is_visible().unwrap_or(false) => {
-            restore_foreground_memory(app);
-            let _ = sync_tray_state(app);
+            restore_foreground_memory(app)
         }
-        _ => {}
+        _ => return,
     }
+    let _ = sync_tray_state(app);
 }
 
 fn handle_main_window_minimized(app: &AppHandle) {
@@ -447,24 +455,51 @@ fn start_background_maintenance(app: &AppHandle) {
 async fn run_background_maintenance(app: AppHandle, background_epoch: u64) {
     // Give close-to-tray time to settle its pause and save before probing mpv.
     tokio::time::sleep(BACKGROUND_SETTLE_DELAY).await;
+    let mut idle_step = 0usize;
+    let mut was_idle = false;
     while is_background_epoch_current(&app, background_epoch) {
-        let Some(window) = app.get_webview_window("main").filter(is_background_window) else {
-            break;
-        };
-        purge_expired_provider_caches(&app);
         let playback_active = super::player_mpv_commands::is_playback_active(app.clone()).await;
-        let target_window = window.clone();
+        if !app
+            .state::<AppShellState>()
+            .is_background_epoch_current(background_epoch)
+        {
+            return;
+        }
+        if playback_active {
+            idle_step = 0;
+        }
+        let idle = !playback_active;
+        purge_expired_provider_caches(&app, idle && !was_idle, background_epoch);
+        was_idle = idle;
+        let emit_frontend_trim = idle && idle_step < FRONTEND_IDLE_TRIM_SWEEPS;
+        let target_app = app.clone();
         let _ = app.run_on_main_thread(move || {
             // Restore and the delayed memory request are serialized on the window thread.
-            let app = target_window.app_handle();
+            let app = &target_app;
             if is_background_epoch_current(app, background_epoch) {
-                if !playback_active {
+                if emit_frontend_trim {
                     let _ = app.emit("app://memory-trim", ());
                 }
-                set_webview_memory_target(app, !playback_active);
+                set_webview_memory_target(app, idle);
             }
         });
-        tokio::time::sleep(BACKGROUND_SWEEP_INTERVAL).await;
+        let instance_exists = app.mpv().may_have_instance("main");
+        let next_delay = if playback_active {
+            BACKGROUND_ACTIVE_POLL_INTERVAL
+        } else if let Some(&delay) = BACKGROUND_IDLE_SWEEP_SCHEDULE.get(idle_step) {
+            idle_step += 1;
+            if instance_exists {
+                delay.min(BACKGROUND_ACTIVE_POLL_INTERVAL)
+            } else {
+                delay
+            }
+        } else if instance_exists {
+            // OS media controls can resume a paused instance while the window stays hidden.
+            BACKGROUND_ACTIVE_POLL_INTERVAL
+        } else {
+            break;
+        };
+        tokio::time::sleep(next_delay).await;
     }
 }
 
@@ -666,7 +701,7 @@ fn hide_main_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn purge_expired_provider_caches(app: &AppHandle) {
+fn purge_expired_provider_caches(app: &AppHandle, trim_idle: bool, background_epoch: u64) {
     if let Some(transport) = app.try_state::<AddonTransport>() {
         transport.purge_expired_caches();
     }
@@ -675,6 +710,9 @@ fn purge_expired_provider_caches(app: &AppHandle) {
     }
     if let Some(client) = app.try_state::<EnrichmentClient>() {
         client.purge_expired_caches();
+        if trim_idle {
+            client.trim_idle_memory();
+        }
     }
     if let Some(cache) = app.try_state::<super::calendar_commands::CalendarScheduleCache>() {
         cache.purge_expired();
@@ -682,7 +720,23 @@ fn purge_expired_provider_caches(app: &AppHandle) {
     if let Some(skip_times) = app.try_state::<SkipTimesProvider>() {
         skip_times.purge_expired_caches();
     }
+    crate::providers::fetch_policy::purge_expired_caches();
     super::app_update_commands::purge_expired_caches();
+    if trim_idle {
+        if let Some(playback_state) = app.try_state::<super::playback_state::PlaybackStateService>()
+        {
+            let app = app.clone();
+            let service = playback_state.inner().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if app
+                    .state::<AppShellState>()
+                    .is_background_epoch_current(background_epoch)
+                {
+                    service.trim_idle_caches();
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]

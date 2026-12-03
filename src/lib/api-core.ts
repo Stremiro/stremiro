@@ -2,8 +2,6 @@ import { Channel, invoke, type InvokeArgs, type InvokeOptions } from '@tauri-app
 import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { getErrorMessage } from '@/lib/utils';
 
-export { getErrorMessage } from '@/lib/utils';
-
 const isDev = import.meta.env.DEV;
 
 export type InvokeApi = <T>(
