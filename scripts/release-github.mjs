@@ -10,7 +10,7 @@
 // `manifest` writes latest.json next to the installer in
 // src-tauri/target/release/bundle/nsis. `publish` additionally creates (or
 // updates) the GitHub release via the `gh` CLI and uploads the installer,
-// its .sig, and latest.json.
+// its .sig, latest.json, and the matching native source archives.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -123,6 +123,24 @@ function writeManifest() {
 }
 
 function publishRelease() {
+  const provenancePath = path.join(rootDir, 'src-tauri', 'lib', 'PROVENANCE.txt');
+  if (
+    !fs.existsSync(provenancePath) ||
+    !fs.readFileSync(provenancePath, 'utf8').split(/\r?\n/).includes('Public redistribution: ready')
+  ) {
+    fail('Native runtime redistribution is on hold. See src-tauri/lib/PROVENANCE.txt.');
+  }
+
+  const nativeSources = ['native-sources.tar.xz', 'native-dependencies.tar'].map((name) =>
+    path.join(bundleDir, `${tauriConfig.productName}_${version}_${name}`),
+  );
+  for (const archive of nativeSources) {
+    const stat = fs.statSync(archive, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) {
+      fail(`Missing native source archive: ${path.basename(archive)}`);
+    }
+  }
+
   execFileSync('gh', ['--version'], { stdio: 'ignore' });
   execFileSync('bun', [path.join(rootDir, 'scripts', 'release-version.mjs'), 'check', tag], {
     cwd: rootDir,
@@ -133,6 +151,7 @@ function publishRelease() {
   const assets = [updaterBundle, updaterSignature, 'latest.json'].map((name) =>
     path.join(bundleDir, name),
   );
+  assets.push(...nativeSources);
   const notesArgs = notesPath ? ['--notes-file', notesPath] : ['--notes', `Stremiro ${tag}`];
 
   let isDraft;

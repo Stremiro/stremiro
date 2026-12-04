@@ -1,15 +1,13 @@
 Bundled native playback components
 
 libmpv-2.dll
-  mpv 0.42.0 for Windows x86-64, upstream MinGW LGPL release build.
+  mpv 0.42.0 for Windows x86-64, rebuilt by Stremiro from upstream sources.
   Copyright the mpv contributors.
   mpv source: https://github.com/mpv-player/mpv/tree/b0841e8c4d156b8403dc1876c4cbd9011eb583f3
   Release: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
-  Build: https://github.com/mpv-player/mpv/actions/runs/41936479105/job/126946096816
-  The release archive includes LGPL-2.1. Upstream identifies the Windows
-  LGPL build as LGPLv3, and its linked FFmpeg build reports LGPL v3 or later.
+  mpv is built in LGPL-2.1-or-later mode. Linked FFmpeg uses LGPL-3.0-or-later.
   FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/baa68e68b34e2de912eb7e94342cebd2545f05ed
-  Reported libplacebo version: https://github.com/haasn/libplacebo/releases/tag/v7.387.0
+  FFmpeg-Builds source and dependency recipes are included with this release.
   See LGPL-2.1.txt, LGPL-3.0.txt and GPL-3.0.txt.
 
 libmpv-wrapper.dll
@@ -18,3 +16,12 @@ libmpv-wrapper.dll
   Source: https://github.com/nini22P/libmpv-wrapper/tree/7b986564c051c6188ed187787481f6bc99ae8b5a
   Release: https://github.com/nini22P/libmpv-wrapper/releases/tag/v0.1.1
   See LGPL-2.1.txt.
+
+Corresponding source for these DLLs is available alongside the installer:
+https://github.com/Stremiro/stremiro/releases/tag/v0.9.8-beta
+Download the native-sources.tar.xz and native-dependencies.tar assets.
+They include source revisions, build recipes, patches, and SHA-256 sums.
+See THIRD-PARTY.txt for additional component license and copyright notices.
+
+With Stremiro closed, either DLL can be replaced in the installed lib
+directory with an interface-compatible build.
