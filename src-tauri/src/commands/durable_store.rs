@@ -92,6 +92,7 @@ impl DurableStoreRegistry {
                     data: Arc::new(Mutex::new(StoreData {
                         entries,
                         dirty: false,
+                        list_index_validated: false,
                         #[cfg(test)]
                         save_count: 0,
                     })),
@@ -126,8 +127,16 @@ pub(crate) struct DurableStore {
 struct StoreData {
     entries: HashMap<String, Value>,
     dirty: bool,
+    list_index_validated: bool,
     #[cfg(test)]
     save_count: usize,
+}
+
+impl StoreData {
+    fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.list_index_validated = false;
+    }
 }
 
 fn read_store_entries(path: &Path) -> Result<serde_json::Result<HashMap<String, Value>>, String> {
@@ -168,6 +177,14 @@ fn quarantine_store(path: &Path, error: &serde_json::Error) -> Result<(), String
 }
 
 impl DurableStore {
+    pub(super) fn list_index_validated(&self) -> bool {
+        lock_or_recover(&self.data).list_index_validated
+    }
+
+    pub(super) fn mark_list_index_validated(&self) {
+        lock_or_recover(&self.data).list_index_validated = true;
+    }
+
     pub(crate) fn get(&self, key: impl AsRef<str>) -> Option<Value> {
         lock_or_recover(&self.data)
             .entries
@@ -204,13 +221,13 @@ impl DurableStore {
         } else {
             data.entries.insert(key.as_ref().to_string(), value);
         }
-        data.dirty = true;
+        data.mark_changed();
     }
 
     pub(crate) fn delete(&self, key: impl AsRef<str>) -> bool {
         let mut data = lock_or_recover(&self.data);
         if data.entries.remove(key.as_ref()).is_some() {
-            data.dirty = true;
+            data.mark_changed();
             return true;
         }
         false
@@ -221,7 +238,7 @@ impl DurableStore {
         let before = data.entries.len();
         data.entries.retain(|key, _| !matches(key));
         if data.entries.len() != before {
-            data.dirty = true;
+            data.mark_changed();
         }
     }
 

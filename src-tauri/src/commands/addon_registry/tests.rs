@@ -1,11 +1,12 @@
 use super::{
-    add_subtitle_if_unique, addon_allows_catalog, catalog_fetch_page_from_source,
-    catalog_page_next_skip, catalog_search_extras, collect_catalog_outcomes, collect_with_deadline,
-    extra_skip_value, fetch_catalog_pages_for_target_groups, fetch_subtitles_for_addon,
-    merge_catalog_pages, merge_search_catalog_pages, resource_request_type, run_catalog_work_pool,
-    searchable_catalogs, select_search_catalog_work, AddonResourceError, AddonResourceErrorKind,
+    catalog_declares_extra, catalog_fetch_page_from_source, catalog_page_next_skip,
+    catalog_search_extras, collect_catalog_outcomes, collect_with_deadline,
+    fetch_catalog_pages_for_target_groups, fetch_subtitles_for_addon, merge_catalog_pages,
+    merge_search_catalog_pages, resource_request_type, run_catalog_work_pool, searchable_catalogs,
+    select_catalog_targets, select_search_catalog_work, AddonResourceError, AddonResourceErrorKind,
     CatalogFetchPage, CatalogGraceStart, CatalogGroupSelection, CatalogTarget, CatalogWorkItem,
-    SearchCatalogSource, SearchSourceCursor, SourcedAddonSubtitle, CATALOG_STRAGGLER_GRACE,
+    MetaPreference, SearchCatalogSource, SearchSourceCursor, SourcedAddonSubtitle,
+    CATALOG_STRAGGLER_GRACE,
 };
 use crate::commands::config_store::{resolve_addon_configs, AddonConfig};
 use crate::providers::addon_manifest::parse_addon_manifest;
@@ -138,9 +139,15 @@ async fn resource_grace_waits_for_success_after_fast_failure() {
     let client = AddonResourceClient::new();
     for attempt in 0..2 {
         let started = std::time::Instant::now();
-        let details = super::fetch_meta_details_from_addons(&client, &addons, "movie", "tt1", None)
-            .await
-            .unwrap();
+        let details = super::fetch_meta_details_from_addons(
+            &client,
+            &addons,
+            "movie",
+            "tt1",
+            MetaPreference::FirstValid,
+        )
+        .await
+        .unwrap();
         let elapsed = started.elapsed();
         assert_eq!(details.title, "Fallback");
         if attempt == 0 {
@@ -162,10 +169,16 @@ async fn resource_grace_waits_for_success_after_fast_failure() {
     let cached_primary = [addons[1].clone(), addons[0].clone()];
     let started = std::time::Instant::now();
     assert_eq!(
-        super::fetch_meta_details_from_addons(&client, &cached_primary, "movie", "tt1", None)
-            .await
-            .unwrap()
-            .title,
+        super::fetch_meta_details_from_addons(
+            &client,
+            &cached_primary,
+            "movie",
+            "tt1",
+            MetaPreference::FirstValid
+        )
+        .await
+        .unwrap()
+        .title,
         "Fallback"
     );
     assert!(started.elapsed() < super::META_HEDGE_DELAY);
@@ -205,7 +218,7 @@ async fn genre_lookup_still_uses_primary_when_cached_fallback_has_no_genres() {
         &addons,
         "movie",
         "tt1",
-        Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+        MetaPreference::GenresBy(tokio::time::Instant::now() + Duration::from_secs(1)),
     )
     .await
     .unwrap();
@@ -217,6 +230,16 @@ async fn genre_lookup_still_uses_primary_when_cached_fallback_has_no_genres() {
 #[tokio::test]
 async fn metadata_imdb_anchor_rejects_wrong_titles_but_allows_provider_id_mapping() {
     for (requested, response, accepted) in [
+        (
+            "tt0388629",
+            r#"{"meta":{"id":"TT9999999","imdb_id":"invalid","name":"Wrong","type":"series"}}"#,
+            false,
+        ),
+        (
+            "tt0388629",
+            r#"{"meta":{"id":"tt:alias","imdbId":"tt9999999","name":"Wrong","type":"series"}}"#,
+            false,
+        ),
         (
             "tt0388629",
             r#"{"meta":{"id":"tt9999999","name":"Wrong","type":"series"}}"#,
@@ -239,15 +262,16 @@ async fn metadata_imdb_anchor_rejects_wrong_titles_but_allows_provider_id_mappin
         ),
     ] {
         let server = TestHttpServer::new(vec![(200, response, None)]);
-        let (_, result) = super::fetch_ranked_meta(
-            &AddonResourceClient::new(),
-            &server.url,
-            "series",
-            requested,
-            0,
-        )
-        .await;
+        let client = AddonResourceClient::new();
+        let (_, result) =
+            super::fetch_ranked_meta(&client, &server.url, "series", requested, 0).await;
         assert_eq!(result.is_ok(), accepted, "{requested}: {response}");
+        assert_eq!(
+            client
+                .cached_meta(&server.url, "series", requested)
+                .is_some(),
+            accepted
+        );
         assert_eq!(server.finish().len(), 1);
     }
 }
@@ -269,9 +293,15 @@ async fn metadata_source_selection_rejects_cross_kind_payloads_and_keeps_anime_a
         addon_at(&fallback.url, "fallback", "Fallback"),
     ];
     let client = AddonResourceClient::new();
-    let details = super::fetch_meta_details_from_addons(&client, &addons, "series", "tt1", None)
-        .await
-        .unwrap();
+    let details = super::fetch_meta_details_from_addons(
+        &client,
+        &addons,
+        "series",
+        "tt1",
+        MetaPreference::FirstValid,
+    )
+    .await
+    .unwrap();
     assert_eq!(details.title, "Series fallback");
     assert_eq!(details.type_, "anime");
     assert!(details.is_anime);
@@ -279,6 +309,41 @@ async fn metadata_source_selection_rejects_cross_kind_payloads_and_keeps_anime_a
     assert_eq!(details.id, "kitsu:1");
     assert_eq!(wrong.finish(), ["/meta/series/tt1.json"]);
     assert_eq!(fallback.finish(), ["/meta/series/tt1.json"]);
+}
+
+#[tokio::test]
+async fn episode_metadata_prefers_a_complete_source_and_keeps_the_summary_as_a_fallback() {
+    let summary = TestHttpServer::new(vec![(
+        200,
+        r#"{"meta":{"id":"tt1","name":"Summary","type":"series","videos":[]}}"#,
+        None,
+    )]);
+    let complete = TestHttpServer::new(vec![(
+        200,
+        r#"{"meta":{"id":"tt1","name":"Complete","type":"series","videos":[{"id":"tt1:1:2","season":1,"episode":2}]}}"#,
+        None,
+    )]);
+    let addons = [
+        addon_at(&summary.url, "primary", "Primary"),
+        addon_at(&complete.url, "fallback", "Fallback"),
+    ];
+    let client = AddonResourceClient::new();
+    for (sources, preference, title) in [
+        (&addons[..], MetaPreference::FirstValid, "Summary"),
+        (&addons[..], MetaPreference::PreferEpisodes, "Complete"),
+        (&addons[..1], MetaPreference::PreferEpisodes, "Summary"),
+    ] {
+        let details =
+            super::fetch_meta_details_from_addons(&client, sources, "series", "tt1", preference)
+                .await
+                .unwrap();
+        assert_eq!(details.title, title);
+        if title == "Complete" {
+            assert_eq!(details.episodes.as_ref().unwrap()[0].id, "tt1:1:2");
+        }
+    }
+    assert_eq!(summary.finish(), ["/meta/series/tt1.json"]);
+    assert_eq!(complete.finish(), ["/meta/series/tt1.json"]);
 }
 
 #[tokio::test]
@@ -316,7 +381,7 @@ async fn anime_metadata_uses_declared_type_and_preserves_series_fallbacks() {
             &[addon],
             "anime",
             "kitsu:1",
-            None,
+            MetaPreference::FirstValid,
         )
         .await
         .unwrap();
@@ -346,16 +411,35 @@ async fn catalog_pool_bounds_all_groups_and_restores_source_order() {
             .collect()
     };
     let client = AddonResourceClient::new();
-    let (stalled, stalled_url) = stalled_listener();
-    stalled.set_nonblocking(true).unwrap();
-    {
-        let pending = run_catalog_work_pool(
-            &client,
-            work(&vec![stalled_url; 4]),
-            3,
-            None,
-            CatalogGraceStart::AllGroupsReady,
-        );
+    for separate_offsets in [false, true] {
+        let (stalled, stalled_url) = stalled_listener();
+        stalled.set_nonblocking(true).unwrap();
+        let pending = async {
+            let work: Vec<CatalogWorkItem> = work(&vec![stalled_url; 4]);
+            if separate_offsets {
+                let window = super::CatalogFetchWindow::new(Duration::from_secs(5));
+                let (earlier, later) = work.into_iter().partition(|item| item.group == 0);
+                tokio::join!(
+                    run_catalog_work_pool(
+                        &client,
+                        earlier,
+                        3,
+                        Some(&window),
+                        CatalogGraceStart::AllGroupsReady
+                    ),
+                    run_catalog_work_pool(
+                        &client,
+                        later,
+                        3,
+                        Some(&window),
+                        CatalogGraceStart::AllGroupsReady
+                    ),
+                );
+            } else {
+                run_catalog_work_pool(&client, work, 3, None, CatalogGraceStart::AllGroupsReady)
+                    .await;
+            }
+        };
         tokio::pin!(pending);
         let observe = async {
             let mut connections = Vec::new();
@@ -507,9 +591,8 @@ async fn catalog_group_merge_marks_dropped_straggler_partial() {
         extras: Vec::new(),
         supports_skip: true,
     };
-    let groups = |targets: Vec<CatalogTarget>| -> Vec<CatalogGroupSelection> {
-        vec![Ok((targets, Vec::new()))]
-    };
+    let groups =
+        |targets: Vec<CatalogTarget>| -> Vec<CatalogGroupSelection> { vec![Ok((targets, 0))] };
 
     // A source dropped by the straggler grace keeps the answered page but
     // must flag it partial so browse surfaces the notice.
@@ -546,11 +629,11 @@ async fn catalog_group_merge_marks_dropped_straggler_partial() {
     assert!(!page.partial);
 
     // A strict scan deadline still fails an incomplete bucket outright.
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    let window = super::CatalogFetchWindow::new(Duration::from_millis(200));
     let mut results = fetch_catalog_pages_for_target_groups(
         &client,
         groups(vec![target(&ready.url, "top"), target(&stalled_url, "top")]),
-        Some(deadline),
+        Some(&window),
     )
     .await;
     assert_eq!(results.len(), 1);
@@ -560,35 +643,77 @@ async fn catalog_group_merge_marks_dropped_straggler_partial() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_healthy_sibling_does_not_cut_off_the_same_groups_search_retry() {
+    let outcomes = futures_util::stream::iter([0, 1, 2])
+        .map(|order| async move {
+            match order {
+                0 => (),
+                1 => tokio::time::sleep(CATALOG_STRAGGLER_GRACE * 2).await,
+                _ => std::future::pending().await,
+            }
+            (0, order, Ok(item_page("tt1", 1)))
+        })
+        .buffer_unordered(3);
+    let collected = tokio::time::timeout(
+        CATALOG_STRAGGLER_GRACE * 4,
+        collect_catalog_outcomes(
+            outcomes,
+            vec![3],
+            CATALOG_STRAGGLER_GRACE,
+            CatalogGraceStart::AfterSearchRetries(HashSet::from([(0, 1)])),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        collected
+            .iter()
+            .map(|(_, order, _)| *order)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+}
+
 #[test]
 fn classified_search_uses_only_declared_search_catalogs() {
     let addon = classified_cinemeta_addon();
-    assert!(searchable_catalogs(&addon, "movie").eq([("movie", "top", true)]));
+    assert!(searchable_catalogs(&addon, "movie")
+        .map(|(kind, id, catalog)| (
+            kind,
+            id,
+            catalog.is_some_and(|catalog| catalog_declares_extra(catalog, "skip"))
+        ))
+        .eq([("movie", "top", true)]));
     assert!(searchable_catalogs(&addon, "series").next().is_none());
 
     let search = [extra("search", "dune")];
     let with_genre = [extra("search", "dune"), extra("genre", "Animation")];
-    assert!(addon_allows_catalog(&addon, "movie", "top", &search));
-    assert!(addon_allows_catalog(&addon, "movie", "top", &with_genre));
-    assert!(!addon_allows_catalog(
-        &addon,
-        "movie",
-        "imdbRating",
-        &search
-    ));
+    assert!(select_catalog_targets(std::slice::from_ref(&addon), "movie", "top", &search).is_ok());
+    assert!(
+        select_catalog_targets(std::slice::from_ref(&addon), "movie", "top", &with_genre).is_ok()
+    );
+    assert!(
+        select_catalog_targets(std::slice::from_ref(&addon), "movie", "imdbRating", &search)
+            .is_err()
+    );
 }
 
 #[test]
 fn unclassified_addon_is_not_skipped() {
     let addon = cinemeta_addon();
     let extras = [extra("search", "dune")];
-    assert!(addon_allows_catalog(&addon, "movie", "top", &extras));
-    assert!(searchable_catalogs(&addon, "movie").eq([("movie", "top", false)]));
+    assert!(select_catalog_targets(std::slice::from_ref(&addon), "movie", "top", &extras).is_ok());
+    assert!(matches!(
+        searchable_catalogs(&addon, "movie").next(),
+        Some(("movie", "top", None))
+    ));
 }
 
 #[test]
-fn query_extras_include_skip_only_on_later_pages() {
-    let first = catalog_search_extras("dune", Some(" Drama "), 0);
+fn query_extras_trim_genre_and_keep_search_first() {
+    let first = catalog_search_extras("dune", Some(" Drama "));
     assert_eq!(
         first
             .iter()
@@ -596,11 +721,6 @@ fn query_extras_include_skip_only_on_later_pages() {
             .collect::<Vec<_>>(),
         [("search", "dune"), ("genre", "Drama")]
     );
-    let next = catalog_search_extras("dune", None, 50);
-    assert_eq!(next[0].name, "search");
-    assert_eq!(next[0].value, "dune");
-    assert_eq!(next[1].name, "skip");
-    assert_eq!(extra_skip_value(&next), 50);
 }
 
 #[test]
@@ -756,7 +876,7 @@ async fn browse_supplies_required_zero_offset_for_typed_year_and_custom_catalogs
             .unwrap();
             let page = super::fetch_catalog_pages_for_target_groups(
                 &AddonResourceClient::new(),
-                vec![Ok((targets, extras))],
+                vec![Ok((targets, 0))],
                 None,
             )
             .await
@@ -878,11 +998,17 @@ fn search_sources_advance_independently_and_drop_exhausted_sources() {
         )
         .unwrap(),
     );
-    assert!(searchable_catalogs(&addon, "movie").eq([
-        ("movie", "single", false),
-        ("movie", "paged", true),
-        ("movie", "larger", true)
-    ]));
+    assert!(searchable_catalogs(&addon, "movie")
+        .map(|(kind, id, catalog)| (
+            kind,
+            id,
+            catalog.is_some_and(|catalog| catalog_declares_extra(catalog, "skip"))
+        ))
+        .eq([
+            ("movie", "single", false),
+            ("movie", "paged", true),
+            ("movie", "larger", true)
+        ]));
     let (work, sources) =
         select_search_catalog_work(&[addon.clone()], "dune", &["movie"], &[None], None, false);
     assert_eq!(work.len(), 3);
@@ -1171,15 +1297,13 @@ fn catalog_cursor_counts_source_entries_before_cards_are_dropped() {
     );
 }
 
-#[test]
-fn extra_skip_value_reads_the_declared_skip_extra() {
-    for (extras, expected) in [
-        (vec![], 0),
-        (vec![extra("genre", "Animation")], 0),
-        (vec![extra("genre", "Animation"), extra("skip", "50")], 50),
-    ] {
-        assert_eq!(extra_skip_value(&extras), expected);
-    }
+fn extra_skip_value(extras: &[CatalogExtra]) -> u32 {
+    extras
+        .iter()
+        .find(|extra| extra.name == "skip")
+        .map_or(0, |extra| {
+            extra.value.parse().expect("numeric request offset")
+        })
 }
 
 #[test]
@@ -1233,15 +1357,16 @@ fn empty_search_pages_preserve_constituent_failures_for_retry() {
         if failure_first {
             pages.reverse();
         }
-        assert_eq!(
-            merge_search_catalog_pages(
-                sources(),
-                vec![pages.into_iter().enumerate().collect()],
-                true
-            )
-            .unwrap_err(),
-            "movie search unavailable"
-        );
+        let page = merge_search_catalog_pages(
+            sources(),
+            vec![pages.into_iter().enumerate().collect()],
+            true,
+        )
+        .expect("a healthy empty catalog permits spelling recovery");
+        assert!(page.items.is_empty());
+        assert!(page.partial);
+        assert_eq!(page.cursors.len(), 1);
+        assert!(page.cursors[0].retry);
     }
     let page = merge_search_catalog_pages(
         sources(),
@@ -1273,8 +1398,11 @@ fn empty_search_pages_preserve_constituent_failures_for_retry() {
 fn classified_catalog_allows_skip_and_animation_genre() {
     let addon = classified_cinemeta_addon();
     let extras = [extra("genre", "Animation"), extra("skip", "50")];
-    assert!(addon_allows_catalog(&addon, "movie", "top", &extras));
-    assert!(addon_allows_catalog(&addon, "movie", "imdbRating", &extras));
+    assert!(select_catalog_targets(std::slice::from_ref(&addon), "movie", "top", &extras).is_ok());
+    assert!(
+        select_catalog_targets(std::slice::from_ref(&addon), "movie", "imdbRating", &extras)
+            .is_ok()
+    );
 }
 
 /// Mixed-type catalog addon: a required-`search` Podcast catalog, a required-
@@ -1523,10 +1651,16 @@ async fn capability_gaps_are_tagged_and_other_failures_are_not() {
         super::select_catalog_targets(&subtitles_only, "movie", "top", &[])
             .map(|_| ())
             .unwrap_err(),
-        super::fetch_meta_details_from_addons(&client, &subtitles_only, "movie", "tt1", None)
-            .await
-            .map(|_| ())
-            .unwrap_err(),
+        super::fetch_meta_details_from_addons(
+            &client,
+            &subtitles_only,
+            "movie",
+            "tt1",
+            MetaPreference::FirstValid,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err(),
     ];
     for message in gaps {
         assert!(message.ends_with("in Settings → Addons."), "{message}");
@@ -1579,7 +1713,11 @@ fn subtitle_routing_follows_declared_resource_type_and_prefix() {
 
 #[tokio::test]
 async fn anime_subtitles_use_each_addons_declared_type_and_prefix() {
-    let body = r#"{"subtitles":[{"id":"sub","url":"https://subs.test/sub.srt","lang":"eng"}]}"#;
+    let body = r#"{"subtitles":[
+        {"id":"sub","url":"https://subs.test/sub.srt","lang":"eng"},
+        {"id":"sub","url":"https://subs.test/sub.srt","lang":" ENG "},
+        {"id":"sub","url":"https://subs.test/sub.srt","lang":"English"}
+    ]}"#;
     let anime = TestHttpServer::new(vec![(200, body, None)]);
     let series = TestHttpServer::new(vec![(200, body, None)]);
     let addon = |url: &str, id: &str, manifest| AddonConfig {
@@ -1602,9 +1740,14 @@ async fn anime_subtitles_use_each_addons_declared_type_and_prefix() {
     assert_eq!(
         result
             .iter()
-            .map(|item| item.source_id.as_str())
+            .map(|item| (item.source_id.as_str(), item.lang.as_deref().unwrap()))
             .collect::<Vec<_>>(),
-        ["anime", "series"]
+        [
+            ("anime", "eng"),
+            ("anime", "English"),
+            ("series", "eng"),
+            ("series", "English")
+        ]
     );
     assert_eq!(anime.finish(), ["/subtitles/Anime/kitsu%3A42%3A3.json"]);
     assert_eq!(series.finish(), ["/subtitles/series/tt1%3A2%3A3.json"]);
@@ -1735,10 +1878,8 @@ async fn subtitle_queries_apply_resource_type_and_prefix_gates_to_each_candidate
 }
 
 #[test]
-fn subtitle_merge_dedupes_by_source_identity() {
+fn subtitle_selection_key_includes_source_identity() {
     let addon = subtitle_addon();
-    let mut subtitles: Vec<SourcedAddonSubtitle> = Vec::new();
-    let mut seen = HashSet::new();
     let item = AddonSubtitle {
         id: "sub-1".to_string(),
         url: "https://subtitles-addon.test/subs/en.srt".to_string(),
@@ -1746,14 +1887,12 @@ fn subtitle_merge_dedupes_by_source_identity() {
         label: None,
     };
 
-    add_subtitle_if_unique(&mut subtitles, &mut seen, &addon, &item);
-    add_subtitle_if_unique(&mut subtitles, &mut seen, &addon, &item);
-    assert_eq!(subtitles.len(), 1);
-    assert_eq!(subtitles[0].source_id, addon.id);
-    assert_eq!(subtitles[0].source_name, addon.name);
-    assert_eq!(subtitles[0].lang.as_deref(), Some("eng"));
+    let subtitle = super::sourced_subtitle(&addon, &item);
+    assert_eq!(subtitle.source_id, addon.id);
+    assert_eq!(subtitle.source_name, addon.name);
+    assert_eq!(subtitle.lang.as_deref(), Some("eng"));
     assert_eq!(
-        serde_json::to_value(&subtitles[0]).unwrap()["selectionKey"],
+        serde_json::to_value(&subtitle).unwrap()["selectionKey"],
         r#"["https://subtitles-addon.test","sub-1","https://subtitles-addon.test/subs/en.srt","eng"]"#
     );
 }
@@ -1765,14 +1904,7 @@ fn sourced_subtitle(id: &str, label: Option<&str>) -> SourcedAddonSubtitle {
         lang: None,
         label: label.map(str::to_string),
     };
-    let mut subtitles = Vec::new();
-    add_subtitle_if_unique(
-        &mut subtitles,
-        &mut HashSet::new(),
-        &subtitle_addon(),
-        &item,
-    );
-    subtitles.pop().unwrap()
+    super::sourced_subtitle(&subtitle_addon(), &item)
 }
 
 #[test]
@@ -1849,12 +1981,9 @@ fn subtitle_merge_preserves_delimiter_containing_identities() {
             .collect(),
     ));
     let mut subtitles = Vec::new();
-    let mut seen = HashSet::new();
     for (source_id, subtitle_id) in identities {
         let addon = addons.iter().find(|addon| addon.id == source_id).unwrap();
-        add_subtitle_if_unique(
-            &mut subtitles,
-            &mut seen,
+        subtitles.push(super::sourced_subtitle(
             addon,
             &AddonSubtitle {
                 id: subtitle_id.to_string(),
@@ -1862,7 +1991,7 @@ fn subtitle_merge_preserves_delimiter_containing_identities() {
                 lang: Some("eng".to_string()),
                 label: None,
             },
-        );
+        ));
     }
     assert_eq!(subtitles.len(), 2);
     assert_eq!(
@@ -1873,23 +2002,4 @@ fn subtitle_merge_preserves_delimiter_containing_identities() {
         subtitles[1].selection_key,
         r#"["source","variant|entry","https://subtitles-addon.test/file.srt","eng"]"#
     );
-}
-
-#[test]
-fn subtitle_merge_keeps_language_variants_of_same_url() {
-    let addon = subtitle_addon();
-    let mut subtitles: Vec<SourcedAddonSubtitle> = Vec::new();
-    let mut seen = HashSet::new();
-    let subtitle = |lang: &str| AddonSubtitle {
-        id: "sub-1".to_string(),
-        url: "https://subtitles-addon.test/subs/multi.srt".to_string(),
-        lang: Some(lang.to_string()),
-        label: None,
-    };
-
-    add_subtitle_if_unique(&mut subtitles, &mut seen, &addon, &subtitle("eng"));
-    add_subtitle_if_unique(&mut subtitles, &mut seen, &addon, &subtitle("English"));
-    // Same language in different case is still the same variant.
-    add_subtitle_if_unique(&mut subtitles, &mut seen, &addon, &subtitle(" ENG "));
-    assert_eq!(subtitles.len(), 2);
 }

@@ -31,6 +31,8 @@ pub struct TrackLanguageSelectionResolution {
     pub selected_matches: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_track_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternative_track_ids: Vec<i64>,
 }
 
 /// Settings, exact language tags, safe metadata tokens and mpv options share one table.
@@ -361,14 +363,15 @@ pub(crate) fn normalize_language_token(value: Option<&str>, allow_off: bool) -> 
         return Some(normalized);
     }
 
-    if let Some(canonical) = canonicalize_language_value(&normalized) {
-        return Some(canonical.to_string());
-    }
+    canonicalize_language_value(&normalized)
+        .or_else(|| language_from_text(&normalized))
+        .map(str::to_string)
+}
 
-    let token_text = super::normalize_token_text(&normalized);
-    token_text
+fn language_from_text(text: &str) -> Option<&'static str> {
+    super::normalize_token_text(text)
         .split_whitespace()
-        .find_map(|token| canonicalize_language_token(token).map(str::to_string))
+        .find_map(canonicalize_language_token)
 }
 
 /// Track metadata is untrusted IPC input feeding a per-char tokenizer: bound
@@ -445,18 +448,18 @@ fn contains_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
 
 // The resolver canonicalizes preferences; prose titles match only the table's safe aliases.
 fn track_language_score(track: &TrackLanguageCandidate, preferred_language: &str) -> i32 {
-    let tagged_language = normalize_language_token(track.lang.as_deref(), false);
-    if tagged_language
-        .as_ref()
+    let lang = normalize_lower(track.lang.as_deref()).unwrap_or_default();
+    let tag = canonicalize_language_value(&lang);
+    if tag
+        .or_else(|| language_from_text(&lang))
         .is_some_and(|language| language != preferred_language)
     {
         return 0;
     }
 
-    let lang = normalize_lower(track.lang.as_deref()).unwrap_or_default();
     let title_text = super::normalize_token_text(track.title.as_deref().unwrap_or_default());
     let title_tokens = title_text.split_whitespace().collect::<Vec<_>>();
-    let mut score = if canonicalize_language_value(&lang).is_some() {
+    let mut score = if tag.is_some() {
         if lang.contains(['-', '_']) {
             100
         } else {
@@ -530,12 +533,7 @@ pub(crate) fn infer_track_preferred_language(
     lang: Option<&str>,
     title: Option<&str>,
 ) -> Option<String> {
-    normalize_language_token(lang, false).or_else(|| {
-        let title_text = super::normalize_token_text(title?);
-        title_text
-            .split_whitespace()
-            .find_map(|token| canonicalize_language_token(token).map(str::to_string))
-    })
+    normalize_language_token(lang, false).or_else(|| language_from_text(title?).map(str::to_string))
 }
 
 fn track_matches_preferred_language(
@@ -557,35 +555,37 @@ fn track_matches_preferred_language(
         .any(|token| aliases.contains(&token))
 }
 
-fn find_track_by_language(
-    tracks: &[TrackLanguageCandidate],
-    preferred_language: &str,
-    selected_track_id: Option<i64>,
-) -> Option<i64> {
-    tracks
-        .iter()
-        .map(|track| (track, track_language_score(track, preferred_language)))
-        .filter(|(_, score)| *score > 0)
-        .min_by_key(|(track, score)| {
-            (
-                std::cmp::Reverse(*score),
-                Some(track.id) != selected_track_id,
-            )
-        })
-        .map(|(track, _)| track.id)
-}
-
 pub(crate) fn resolve_preferred_track_selection(
     tracks: &[TrackLanguageCandidate],
     preferred_language: Option<&str>,
     selected_track_id: Option<i64>,
+    include_alternatives: bool,
 ) -> TrackLanguageSelectionResolution {
     let normalized_preferred_language = normalize_language_token(preferred_language, false);
     let Some(preferred_language) = normalized_preferred_language.as_deref() else {
         return TrackLanguageSelectionResolution::default();
     };
 
-    let matched_track_id = find_track_by_language(tracks, preferred_language, selected_track_id);
+    let matches = tracks.iter().filter_map(|track| {
+        let score = track_language_score(track, preferred_language);
+        let rank = (
+            std::cmp::Reverse(score),
+            Some(track.id) != selected_track_id,
+        );
+        (score > 0).then_some((rank, track.id))
+    });
+    // Embedded selection needs only the best match. Addon downloads can fail over in rank order.
+    let (matched_track_id, alternative_track_ids) = if include_alternatives {
+        let mut ranked: Vec<_> = matches.collect();
+        ranked.sort_by_key(|&(rank, _)| rank);
+        let mut ids = ranked.into_iter().map(|(_, id)| id);
+        (ids.next(), ids.collect())
+    } else {
+        (
+            matches.min_by_key(|&(rank, _)| rank).map(|(_, id)| id),
+            Vec::new(),
+        )
+    };
 
     let selected_matches = match (selected_track_id, matched_track_id) {
         (Some(selected_track_id), Some(best_track_id)) => selected_track_id == best_track_id,
@@ -607,6 +607,7 @@ pub(crate) fn resolve_preferred_track_selection(
     TrackLanguageSelectionResolution {
         selected_matches,
         matched_track_id,
+        alternative_track_ids,
     }
 }
 

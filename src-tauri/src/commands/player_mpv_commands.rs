@@ -7,7 +7,7 @@ use super::config_store::{
 };
 use super::history_helpers::is_near_completion_watch_progress;
 use super::language::build_mpv_language_selection_options;
-use super::player_track_commands::{mpv_property, property_flag};
+use super::player_track_commands::property_flag;
 use super::streaming_helpers::parse_playback_url;
 use crate::providers::fetch_policy::same_origin_for_proxy_headers;
 use crate::providers::lock_or_recover;
@@ -268,7 +268,7 @@ fn build_reused_mpv_reset_properties(
     start_paused: bool,
     preferred_audio_language: Option<&str>,
     preferred_subtitle_language: Option<&str>,
-) -> Vec<(String, Value)> {
+) -> Vec<(&'static str, Value)> {
     let mut language_options =
         build_mpv_language_selection_options(preferred_audio_language, preferred_subtitle_language);
     mpv_start_properties(initial_volume, initial_muted, start_paused)
@@ -290,7 +290,7 @@ fn build_reused_mpv_reset_properties(
         ])
         .map(|(name, value)| {
             (
-                name.to_string(),
+                name,
                 language_options.remove(name).map_or(value, Value::String),
             )
         })
@@ -387,7 +387,12 @@ pub(crate) async fn player_mpv_command(
                 proxy.clear_session();
                 let label = window.label();
                 // Keep addon headers in the Rust loopback proxy; mpv never holds credentials.
-                set_native_mpv_property(&app, label, "http-header-fields", &Value::from(""))?;
+                set_native_property_batch(
+                    &app,
+                    label,
+                    &[("http-header-fields", Value::from(""))],
+                    None,
+                )?;
                 let request_headers = subtitles::request_headers(&headers);
                 let proxy_url = proxy.open_session(source.clone(), request_headers.clone());
                 let load_result = app
@@ -444,10 +449,13 @@ pub async fn player_mpv_add_subtitle(
     let context_label = label.clone();
     let subtitle_url = parsed.clone();
     let (path, headers) = run_mpv_op("subtitle context", move || {
-        let path = mpv_property(&context_app, &context_label, "path", "string")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| "No active playback for subtitle selection.".to_string())?;
+        let path = match context_app
+            .mpv()
+            .get_property("path", "string", &context_label)
+        {
+            Ok(Value::String(path)) if !path.is_empty() => path,
+            _ => return Err("No active playback for subtitle selection.".to_string()),
+        };
         let headers = lock_or_recover(&MPV_STREAM_HEADERS)
             .as_ref()
             .map(|stream| subtitle_headers(stream, &path, &subtitle_url))
@@ -463,8 +471,9 @@ pub async fn player_mpv_add_subtitle(
     run_mpv_op("subtitle add", move || {
         request.ensure_current()?;
         let mpv = app.mpv();
-        if !mpv_property(&app, &label, "path", "string")
-            .is_some_and(|current| current.as_str() == Some(path.as_str()))
+        if !mpv
+            .get_property("path", "string", &label)
+            .is_ok_and(|current| current.as_str() == Some(path.as_str()))
         {
             return Err("Playback changed during subtitle download.".to_string());
         }
@@ -540,13 +549,14 @@ fn validate_mpv_properties(properties: &[(String, Value)]) -> Result<(), String>
 }
 
 fn apply_mpv_properties(
-    properties: &[(String, Value)],
+    properties: &[(impl AsRef<str>, Value)],
     mute_epoch: Option<u64>,
     mut set_property: impl FnMut(&str, &Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut first_error = None;
     let mut volume_failed = false;
     for (name, value) in properties {
+        let name = name.as_ref();
         // Failed volume or a newer mute must not expose an obsolete, possibly louder volume.
         if name == "mute"
             && is_unmute_value(value)
@@ -563,36 +573,14 @@ fn apply_mpv_properties(
     first_error.map_or(Ok(()), Err)
 }
 
-fn set_native_mpv_property(
-    app: &AppHandle,
-    window_label: &str,
-    name: &str,
-    value: &Value,
-) -> Result<(), String> {
-    app.mpv()
-        .set_property(name, value, window_label)
-        .or_else(|_| {
-            let text = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            app.mpv().command(
-                "set",
-                &[Value::String(name.to_string()), Value::String(text)],
-                window_label,
-            )
-        })
-        .map_err(|error| format!("mpv set '{name}' failed: {error}"))
-}
-
 fn mpv_audio_properties(
     audio_delay: Option<f64>,
     night_mode: Option<bool>,
-) -> Vec<(String, Value)> {
+) -> Vec<(&'static str, Value)> {
     let mut properties = Vec::with_capacity(2);
     if let Some(delay) = audio_delay {
         properties.push((
-            "audio-delay".to_string(),
+            "audio-delay",
             Value::from(normalize_audio_delay(Some(delay))),
         ));
     }
@@ -603,7 +591,7 @@ fn mpv_audio_properties(
         } else {
             ""
         };
-        properties.push(("af".to_string(), Value::from(filter)));
+        properties.push(("af", Value::from(filter)));
     }
     properties
 }
@@ -611,10 +599,24 @@ fn mpv_audio_properties(
 fn set_native_property_batch(
     app: &AppHandle,
     window_label: &str,
-    properties: &[(String, Value)],
+    properties: &[(impl AsRef<str>, Value)],
+    mute_epoch: Option<u64>,
 ) -> Result<(), String> {
-    apply_mpv_properties(properties, None, |name, value| {
-        set_native_mpv_property(app, window_label, name, value)
+    let mpv = app.mpv();
+    apply_mpv_properties(properties, mute_epoch, |name, value| {
+        mpv.set_property(name, value, window_label)
+            .or_else(|_| {
+                let text = match value {
+                    Value::String(text) => text.clone(),
+                    _ => value.to_string(),
+                };
+                mpv.command(
+                    "set",
+                    &[Value::from(name), Value::String(text)],
+                    window_label,
+                )
+            })
+            .map_err(|error| format!("mpv set '{name}' failed: {error}"))
     })
 }
 
@@ -627,7 +629,7 @@ pub async fn player_mpv_set_audio_settings(
 ) -> Result<(), String> {
     let properties = mpv_audio_properties(audio_delay, night_mode);
     run_mpv_op("audio settings", move || {
-        set_native_property_batch(&app, window.label(), &properties)
+        set_native_property_batch(&app, window.label(), &properties, None)
     })
     .await
 }
@@ -638,7 +640,7 @@ fn mpv_subtitle_appearance_properties(
     edge: SubtitleEdge,
     bold: bool,
     italic: bool,
-) -> Vec<(String, Value)> {
+) -> [(&'static str, Value); 9] {
     let font = match font {
         SubtitleFont::Default => "sans-serif",
         SubtitleFont::Modern => "Segoe UI Variable Text",
@@ -689,9 +691,6 @@ fn mpv_subtitle_appearance_properties(
         ("sub-shadow-offset", Value::from(shadow_offset)),
         ("sub-back-color", Value::from(back_color)),
     ]
-    .into_iter()
-    .map(|(name, value)| (name.to_string(), value))
-    .collect()
 }
 
 #[command]
@@ -706,7 +705,7 @@ pub async fn player_mpv_set_subtitle_appearance(
 ) -> Result<(), String> {
     let properties = mpv_subtitle_appearance_properties(font, color, edge, bold, italic);
     run_mpv_op("subtitle appearance", move || {
-        set_native_property_batch(&app, window.label(), &properties)
+        set_native_property_batch(&app, window.label(), &properties, None)
     })
     .await
 }
@@ -727,9 +726,7 @@ pub async fn player_mpv_set_properties(
         .any(|(name, _)| name == "mute")
         .then(next_mute_write_epoch);
     let result = run_mpv_op("set", move || {
-        apply_mpv_properties(&properties, mute_epoch, |name, value| {
-            set_native_mpv_property(&app, window.label(), name, value)
-        })
+        set_native_property_batch(&app, window.label(), &properties, mute_epoch)
     })
     .await;
     match result {
@@ -762,11 +759,11 @@ fn read_playback_position(
     let mut time_pos = get_property("time-pos", "double").and_then(|value| value.as_f64());
     // Property reads can straddle a seek; only a settled, idle core can confirm terminal EOF.
     let native_eof = (check_eof || seek_target_secs.is_some())
-        && property_flag(get_property("eof-reached", "flag"));
+        && property_flag(get_property("eof-reached", "flag")) == Some(true);
     let eof_reached = native_eof
         && check_eof
-        && !property_flag(get_property("seeking", "flag"))
-        && property_flag(get_property("core-idle", "flag"));
+        && property_flag(get_property("seeking", "flag")) == Some(false)
+        && property_flag(get_property("core-idle", "flag")) == Some(true);
     if native_eof && !eof_reached {
         time_pos = None;
     }
@@ -820,11 +817,13 @@ pub async fn player_mpv_get_playback_position(
     // One IPC per poll; synchronous native reads stay off the async executor.
     // A timeout releases IPC; an already-running native call cannot be stopped.
     run_mpv_op("position probe", move || {
+        let mpv = app.mpv();
+        let label = window.label();
         Ok(read_playback_position(
             duration_secs,
             seek_target_secs,
             check_eof.unwrap_or(false),
-            |name, format| mpv_property(&app, window.label(), name, format),
+            |name, format| mpv.get_property(name, format, label).ok(),
         ))
     })
     .await
@@ -833,19 +832,17 @@ pub async fn player_mpv_get_playback_position(
 fn classify_playback_active(
     mut read_flag: impl FnMut(&str) -> Result<Value, MpvError>,
 ) -> Result<bool, String> {
-    let paused = match read_flag("pause") {
-        Ok(paused) => paused,
-        Err(MpvError::InstanceNotFound(_)) => return Ok(false),
-        Err(error) => return Err(error.to_string()),
-    };
-    if property_flag(Some(paused)) {
-        return Ok(false);
+    for name in ["pause", "idle-active"] {
+        let value = match read_flag(name) {
+            Ok(value) => value,
+            Err(MpvError::InstanceNotFound(_)) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        if property_flag(Some(value)) == Some(true) {
+            return Ok(false);
+        }
     }
-    match read_flag("idle-active") {
-        Ok(idle) => Ok(!property_flag(Some(idle))),
-        Err(MpvError::InstanceNotFound(_)) => Ok(false),
-        Err(error) => Err(error.to_string()),
-    }
+    Ok(true)
 }
 
 pub(crate) async fn is_playback_active(app: AppHandle) -> bool {
@@ -853,7 +850,8 @@ pub(crate) async fn is_playback_active(app: AppHandle) -> bool {
         return false;
     }
     run_mpv_op("activity probe", move || {
-        classify_playback_active(|name| app.mpv().get_property(name, "flag", "main"))
+        let mpv = app.mpv();
+        classify_playback_active(|name| mpv.get_property(name, "flag", "main"))
     })
     .await
     .unwrap_or_else(|error| {
@@ -885,7 +883,8 @@ pub async fn player_mpv_init(
         *lock_or_recover(&MPV_STREAM_HEADERS) = None;
         subtitles::SESSION.clear_tracks();
         let label = window.label();
-        if app.mpv().may_have_instance(label) {
+        let mpv = app.mpv();
+        if mpv.may_have_instance(label) {
             let reset_properties = build_reused_mpv_reset_properties(
                 initial_volume,
                 initial_muted,
@@ -893,13 +892,12 @@ pub async fn player_mpv_init(
                 preferred_audio_language.as_deref(),
                 preferred_subtitle_language.as_deref(),
             );
-            if app.mpv().command("stop", &[], label).is_ok()
-                && set_native_property_batch(&app, label, &reset_properties).is_ok()
+            if mpv.command("stop", &[], label).is_ok()
+                && set_native_property_batch(&app, label, &reset_properties, None).is_ok()
             {
                 return Ok(true);
             }
-            app.mpv()
-                .destroy(label)
+            mpv.destroy(label)
                 .map_err(|error| format!("mpv reset recovery destroy failed: {error}"))?;
         }
         let shader_cache_dir = ensure_mpv_shader_cache_dir(&app);
@@ -911,8 +909,7 @@ pub async fn player_mpv_init(
             preferred_subtitle_language.as_deref(),
             shader_cache_dir.as_deref(),
         );
-        app.mpv()
-            .init(mpv_config, label)
+        mpv.init(mpv_config, label)
             .map_err(|error| format!("mpv init failed: {error}"))?;
         Ok(false)
     });
@@ -923,70 +920,3 @@ pub async fn player_mpv_init(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn numeric_property_ranges_apply_to_batches() {
-    for (name, valid, invalid) in [
-        ("volume", [0.0, 75.5, 100.0], [-0.01, 100.01]),
-        ("speed", [0.25, 1.0, 4.0], [0.24, 4.01]),
-    ] {
-        for number in valid {
-            for value in [Value::from(number), Value::String(number.to_string())] {
-                assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_ok());
-            }
-        }
-        let invalid_values = invalid
-            .into_iter()
-            .flat_map(|number| [Value::from(number), Value::String(number.to_string())])
-            .chain(["NaN", "inf", "-inf", "1e999", "yes", ""].map(Value::from))
-            .chain([Value::Bool(true), Value::Null]);
-        for value in invalid_values {
-            assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_err());
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn classify_playback_active_distinguishes_missing_instance_idle_paused_and_errors() {
-    assert_eq!(
-        classify_playback_active(|_| Err(MpvError::InstanceNotFound("main".into()))),
-        Ok(false)
-    );
-    assert_eq!(
-        classify_playback_active(|name| match name {
-            "pause" => Ok(Value::Bool(true)),
-            _ => unreachable!("idle-active should not be queried while paused"),
-        }),
-        Ok(false)
-    );
-    assert_eq!(
-        classify_playback_active(|name| match name {
-            "pause" => Ok(Value::Bool(false)),
-            "idle-active" => Ok(Value::Bool(true)),
-            _ => unreachable!(),
-        }),
-        Ok(false)
-    );
-    assert_eq!(
-        classify_playback_active(|name| match name {
-            "pause" => Ok(Value::Bool(false)),
-            "idle-active" => Ok(Value::Bool(false)),
-            _ => unreachable!(),
-        }),
-        Ok(true)
-    );
-    assert_eq!(
-        classify_playback_active(|name| match name {
-            "pause" => Ok(Value::Bool(false)),
-            "idle-active" => Err(MpvError::InstanceNotFound("main".into())),
-            _ => unreachable!(),
-        }),
-        Ok(false)
-    );
-    assert!(
-        classify_playback_active(|_| Err(MpvError::InvalidConfig("transient".into()))).is_err(),
-        "unexpected mpv errors must bubble up so is_playback_active fails safe"
-    );
-}

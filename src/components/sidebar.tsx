@@ -236,7 +236,10 @@ export function Sidebar({ className }: SidebarProps) {
                   focusSearchInput();
                 } else if (currentPathWithSearch() === to) {
                   event.preventDefault();
-                  window.scrollTo({ top: 0, behavior: scrollBehavior() });
+                  const settingsScroll =
+                    document.querySelector<HTMLElement>('[data-settings-scroll]');
+                  const scroller = settingsScroll?.scrollTop ? settingsScroll : window;
+                  scroller.scrollTo({ top: 0, behavior: scrollBehavior() });
                 }
               }
             : undefined

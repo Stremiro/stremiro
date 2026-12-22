@@ -1,6 +1,11 @@
 import { type ClassNameValue, twMerge } from 'tailwind-merge';
 import type { AccentTargets } from '@/lib/api';
 
+// Both addon types and IDs can contain colons.
+export function mediaIdentityKey(type: string, id: string): string {
+  return `${type.length}:${type}:${id}`;
+}
+
 export function cn(...inputs: ClassNameValue[]) {
   return twMerge(inputs);
 }

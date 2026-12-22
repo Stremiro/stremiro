@@ -1,7 +1,7 @@
 import { hashKey, type QueryClient, type QueryFilters } from '@tanstack/react-query';
 import type { CalendarRange, LibraryFilters } from '@/lib/api';
 import { clearBestStreamCache } from '@/lib/api-cache';
-import { createGeneration, nonBlank } from '@/lib/utils';
+import { createGeneration, createObjectIdentity, nonBlank } from '@/lib/utils';
 
 export const LIBRARY_QUERY_KEY = ['library'] as const;
 export const PROFILE_LIBRARY_QUERY_KEY = ['profile-library'] as const;
@@ -12,8 +12,8 @@ export function profileLibraryQueryKey(filters: LibraryFilters) {
 }
 // Rust interleaves continue-watching + Up Next from one snapshot, keyed per local day.
 export const RESUME_RAIL_QUERY_KEY = 'resume-rail';
-export function resumeRailQueryKey(localToday: string | undefined) {
-  return [RESUME_RAIL_QUERY_KEY, localToday ?? ''] as const;
+export function resumeRailQueryKey(localToday: string) {
+  return [RESUME_RAIL_QUERY_KEY, localToday] as const;
 }
 export const WATCH_HISTORY_QUERY_KEY = ['watch-history'] as const;
 export const RECENT_WATCH_SEED_QUERY_KEY = [...WATCH_HISTORY_QUERY_KEY, 'recent-seed'] as const;
@@ -47,13 +47,19 @@ export const DETAILS_QUERY_KEY = ['details'] as const;
 // Shared addon-config entry so settings saves refresh the selector.
 export const ADDON_CONFIGS_QUERY_KEY = ['addonConfigs'] as const;
 export const ADDON_CONFIGS_STALE_TIME_MS = 1000 * 60 * 5;
-/** Installed ids track registry membership for duplicate verdicts. */
+// Manifest URLs may include credentials. Only an opaque draft id belongs in query keys.
+const inspectionDraftId = createObjectIdentity();
 export function addonUrlInspectionQueryKey(
-  url: string,
+  draft: { url: string },
   installedIds: readonly string[],
   replacingId?: string,
 ) {
-  return ['addonUrlInspection', url, installedIds.toSorted(), replacingId ?? null] as const;
+  return [
+    'addonUrlInspection',
+    inspectionDraftId(draft),
+    installedIds.toSorted(),
+    replacingId ?? null,
+  ] as const;
 }
 // Derived from the addon registry's manifests; refreshed with discovery.
 export const BROWSE_GENRES_QUERY_KEY = ['browseGenres'] as const;
@@ -311,7 +317,9 @@ export async function invalidateAddonCapabilityQueries(
   await Promise.all(
     [
       ADDON_CONFIGS_QUERY_KEY,
-      ...(routingChanged ? [...ADDON_ROUTING_QUERY_KEYS, STREAMS_QUERY_KEY] : []),
+      ...(routingChanged
+        ? [...ADDON_ROUTING_QUERY_KEYS, RECENT_WATCH_SEED_QUERY_KEY, STREAMS_QUERY_KEY]
+        : []),
     ].map((queryKey) => invalidateQuery(queryClient, queryKey)),
   );
 }

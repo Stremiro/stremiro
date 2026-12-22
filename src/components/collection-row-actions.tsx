@@ -1,5 +1,5 @@
 import { Bookmark, CircleDashed } from 'lucide-react';
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { CreateListDialog } from '@/components/list/list-editor-dialog';
 import {
   DropdownMenu,
@@ -16,13 +16,11 @@ import {
   useItemWatchStatus,
   useMediaCollectionActions,
 } from '@/hooks/use-media-library';
-import { type MediaItem, WATCH_STATUS_LABELS, WATCH_STATUSES } from '@/lib/api';
+import { type MediaItem, type UserList, WATCH_STATUS_LABELS, WATCH_STATUSES } from '@/lib/api';
+import { panelChunks, warmSaveToCollectionChunk } from '@/lib/route-chunks';
 
-const loadSaveToCollectionPanel = () => import('@/components/list/save-to-collection');
-const SaveToCollectionPanel = lazy(() =>
-  loadSaveToCollectionPanel().then((module) => ({ default: module.SaveToCollectionPanel })),
-);
-const warmSaveToCollectionPanel = () => void loadSaveToCollectionPanel().catch(() => undefined);
+const SaveToCollectionPanel = lazy(panelChunks.saveToCollection);
+type AddToNewList = (list: UserList) => Promise<void>;
 
 // Ghost icon buttons that surface on row hover/focus — same reveal as the row remove buttons.
 const ROW_ACTION_CLASS =
@@ -70,17 +68,12 @@ function StatusMenuItems({ item }: { item: MediaItem }) {
 function RowListsContent({
   item,
   onCreateList,
-  actionsRef,
 }: {
   item: MediaItem;
-  onCreateList: () => void;
-  actionsRef: React.RefObject<ReturnType<typeof useMediaCollectionActions> | null>;
+  onCreateList: (addToNewList: AddToNewList) => void;
 }) {
   const libraryQuery = useIsItemInLibrary(item.id);
   const actions = useMediaCollectionActions({ item, isInLibrary: libraryQuery.data === true });
-  useEffect(() => {
-    actionsRef.current = actions;
-  });
   return (
     <Suspense
       fallback={
@@ -95,7 +88,7 @@ function RowListsContent({
         showLibrary
         libraryBusy={libraryQuery.isPending}
         actions={actions}
-        onCreateList={onCreateList}
+        onCreateList={() => onCreateList(actions.addItemToNewList)}
       />
     </Suspense>
   );
@@ -104,9 +97,7 @@ function RowListsContent({
 // Hover-revealed quick actions for collection rows: watch-status menu + save-to-list popover.
 export function CollectionRowActions({ item }: { item: MediaItem }) {
   const { data: status } = useItemWatchStatus(item.id);
-  const [createListOpen, setCreateListOpen] = useState(false);
-  // The popover unmounts when the dialog steals focus; the latest actions stay callable via ref.
-  const actionsRef = useRef<ReturnType<typeof useMediaCollectionActions> | null>(null);
+  const [addToNewList, setAddToNewList] = useState<AddToNewList>();
   return (
     <div className='flex shrink-0 items-center gap-0.5'>
       <DropdownMenu>
@@ -132,8 +123,8 @@ export function CollectionRowActions({ item }: { item: MediaItem }) {
           <button
             type='button'
             aria-label={`Save ${item.title} to a list`}
-            onPointerEnter={warmSaveToCollectionPanel}
-            onFocus={warmSaveToCollectionPanel}
+            onPointerEnter={warmSaveToCollectionChunk}
+            onFocus={warmSaveToCollectionChunk}
             className={ROW_ACTION_CLASS}
           >
             <Bookmark aria-hidden='true' className='size-3.5' />
@@ -144,19 +135,17 @@ export function CollectionRowActions({ item }: { item: MediaItem }) {
           className='w-64 rounded-xl border-white/[0.08] bg-zinc-950/95 p-0 shadow-2xl backdrop-blur-xl'
         >
           <div className='flex max-h-[min(20rem,var(--radix-popover-content-available-height))] flex-col overflow-y-auto overscroll-contain p-1.5 scrollbar-hide'>
-            <RowListsContent
-              item={item}
-              actionsRef={actionsRef}
-              onCreateList={() => setCreateListOpen(true)}
-            />
+            <RowListsContent item={item} onCreateList={(add) => setAddToNewList(() => add)} />
           </div>
         </PopoverContent>
       </Popover>
-      {createListOpen && (
+      {addToNewList && (
         <CreateListDialog
-          open={createListOpen}
-          onOpenChange={setCreateListOpen}
-          onCreated={(list) => actionsRef.current?.addItemToNewList(list)}
+          open
+          onOpenChange={(open) => {
+            if (!open) setAddToNewList(undefined);
+          }}
+          onCreated={addToNewList}
         />
       )}
     </div>

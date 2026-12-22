@@ -50,7 +50,13 @@ import {
 import { useMediaPrimaryPlayback } from '@/hooks/use-media-primary-playback';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { usePointerIdle } from '@/hooks/use-pointer-idle';
-import { api, type MediaItem, WATCH_STATUS_LABELS, type WatchStatus } from '@/lib/api';
+import {
+  api,
+  type MediaDetails,
+  type MediaItem,
+  WATCH_STATUS_LABELS,
+  type WatchStatus,
+} from '@/lib/api';
 import { pendingDetailsPrefetch, prefetchDetailsOnOpen } from '@/lib/details-prefetch';
 import {
   buildDetailsRoute,
@@ -58,27 +64,26 @@ import {
   type PlayerRouteMediaType,
 } from '@/lib/player-navigation';
 import { usePlayerSession } from '@/lib/player-session';
-import { warmDetailsChunk, warmPlayerChunk } from '@/lib/route-chunks';
+import {
+  panelChunks,
+  warmDetailsChunk,
+  warmPlayerChunk,
+  warmSaveToCollectionChunk,
+} from '@/lib/route-chunks';
 import { searchGenrePath } from '@/lib/search-page-state';
 import {
   boundedMapSet,
   clearTimer,
   cn,
   isHttpUrl,
+  mediaIdentityKey,
   mediaTypeLabel,
   prefersReducedMotion,
   primaryGenrePills,
   subscribeReducedMotion,
 } from '@/lib/utils';
 
-const loadSaveToCollectionPanel = () => import('@/components/list/save-to-collection');
-const SaveToCollectionPanel = lazy(() =>
-  loadSaveToCollectionPanel().then((module) => ({ default: module.SaveToCollectionPanel })),
-);
-
-function warmSaveToCollectionPanel() {
-  void loadSaveToCollectionPanel().catch(() => undefined);
-}
+const SaveToCollectionPanel = lazy(panelChunks.saveToCollection);
 
 const loadCreateListDialog = () => import('@/components/list/list-editor-dialog');
 const CreateListDialog = lazy(() =>
@@ -146,7 +151,7 @@ const CARD_INACTIVE_ICON_BUTTON_CLASS_NAME =
 type CardPanel = 'details' | 'menu' | 'lists';
 
 // Shared rail callbacks for plain MediaCard rows — stable identities keep HorizontalMediaRail's memo from re-running.
-export const mediaCardRailKey = (item: MediaItem) => `${item.type}:${item.id}`;
+export const mediaCardRailKey = (item: MediaItem) => mediaIdentityKey(item.type, item.id);
 export const renderMediaCardRailItem = (item: MediaItem) => <MediaCard item={item} />;
 
 type PopoverAlign = 'left' | 'center' | 'right';
@@ -522,8 +527,6 @@ function useMediaCardActions(
   }: MediaCardActionOptions,
   loadHoverData: boolean,
 ) {
-  // Where the user opened the surface — read once at mount so it holds no location subscription.
-  const [from] = useState(currentPathWithSearch);
   const detailsPath = buildDetailsRoute(detailsRouteType, item.id);
 
   const historyQuery = useMediaResumeEntry(item.id, item.type, {
@@ -541,7 +544,6 @@ function useMediaCardActions(
   });
   const { toggleLibrary } = collectionActions;
   const primaryPlayback = useMediaPrimaryPlayback({
-    from,
     historyEntry: historyQuery.data,
     item,
     launchOwnerMountedRef,
@@ -589,7 +591,6 @@ function useMediaCardActions(
   return {
     collectionActions,
     detailsPath,
-    from,
     handlePrimaryAction,
     handleToggleLibrary,
     isInLibrary,
@@ -619,6 +620,77 @@ interface MediaCardOverlayProps extends MediaCardActionOptions {
   prefetchDetails: () => void;
   progress?: number;
   removeFrom: string;
+}
+
+function useCardTrailer(
+  titleKey: string,
+  trailers: MediaDetails['trailers'],
+  trailersEnabled: boolean,
+) {
+  const [trailerIndex, setTrailerIndex] = useState(0);
+  const skipTrailer = useCallback(() => setTrailerIndex((index) => index + 1), []);
+  // Snapshot on open so recording a success cannot reorder the active preview.
+  const [successfulTrailer] = useState(() => successfulHoverTrailers.get(titleKey));
+  const candidates = trailers?.slice(0, MAX_TRAILER_ATTEMPTS) ?? [];
+  const candidateKey = candidates.map((trailer) => trailer.id).join(':');
+  const firstTrailerId = candidates[0]?.id;
+  if (successfulTrailer?.candidates === candidateKey) {
+    const previousIndex = candidates.findIndex(
+      (trailer) => trailer.id === successfulTrailer.videoId,
+    );
+    if (previousIndex > 0) candidates.unshift(...candidates.splice(previousIndex, 1));
+  }
+  const trailerVideoId = candidates[trailerIndex]?.id;
+  const [trailerShowing, setTrailerShowing] = useState(false);
+  const onTrailerReveal = useCallback(
+    (revealed: boolean) => {
+      setTrailerShowing(revealed);
+      if (revealed && trailerVideoId) {
+        if (trailerVideoId === firstTrailerId) {
+          successfulHoverTrailers.delete(titleKey);
+        } else {
+          boundedMapSet(
+            successfulHoverTrailers,
+            titleKey,
+            { candidates: candidateKey, videoId: trailerVideoId },
+            128,
+          );
+        }
+      }
+    },
+    [candidateKey, firstTrailerId, titleKey, trailerVideoId],
+  );
+
+  // A second dwell avoids mounting expensive embeds during quick card hops.
+  const [armedVideoId, setArmedVideoId] = useState<string>();
+  useEffect(() => {
+    setArmedVideoId(undefined);
+    setTrailerShowing(false);
+    if (!trailerVideoId || !trailersEnabled) return;
+    let timer = 0;
+    const syncVisibility = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) {
+        setArmedVideoId(undefined);
+        setTrailerShowing(false);
+      } else {
+        timer = window.setTimeout(() => setArmedVideoId(trailerVideoId), TRAILER_ARM_MS);
+      }
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, [trailerVideoId, trailersEnabled]);
+
+  return {
+    trailerVideoId: trailersEnabled && armedVideoId === trailerVideoId ? trailerVideoId : undefined,
+    skipTrailer,
+    trailerShowing,
+    onTrailerReveal,
+  };
 }
 
 // Expanded-only surface — resting cards stay free of the details/lists/history observers and playback hook chain.
@@ -654,7 +726,6 @@ function MediaCardOverlay({
   const {
     collectionActions,
     detailsPath,
-    from,
     handlePrimaryAction,
     handleToggleLibrary,
     isInLibrary,
@@ -675,7 +746,6 @@ function MediaCardOverlay({
       cardDetailsOptions.queryFn!(context),
     enabled: loadHoverData && !!item.id.trim(),
   });
-  const popoutRef = useRef<HTMLDivElement>(null);
   const artworkRef = useRef<HTMLDivElement>(null);
 
   const { data: lists } = useListSummaries(item.id, {
@@ -683,53 +753,26 @@ function MediaCardOverlay({
   });
 
   const ratingScore = details?.ratingPercent;
+  // Hold the opening title width until the popout closes, even if details arrive unrated.
+  const [reserveRatingSpace] = useState(isDetailsPending && !!item.id.trim());
   const runtime = details?.runtime;
   const genrePills = primaryGenrePills(item.genres, details?.genres);
   const synopsis = details?.description || item.description;
   // Catalog genres paint with the card; details-sourced ones arrive late like the rating badge.
   const lateGenrePills = genrePills.length > 0 && !item.genres?.length;
 
-  const [trailerIndex, setTrailerIndex] = useState(0);
-  const skipTrailer = useCallback(() => setTrailerIndex((index) => index + 1), []);
-  const titleKey = `${item.type}:${item.id}`;
-  // Snapshot on open so recording a success cannot reorder the active preview.
-  const [successfulTrailer] = useState(() => successfulHoverTrailers.get(titleKey));
-  const candidates = details?.trailers?.slice(0, MAX_TRAILER_ATTEMPTS) ?? [];
-  const candidateKey = candidates.map((trailer) => trailer.id).join(':');
-  const firstTrailerId = candidates[0]?.id;
-  if (successfulTrailer?.candidates === candidateKey) {
-    const previousIndex = candidates.findIndex(
-      (trailer) => trailer.id === successfulTrailer.videoId,
-    );
-    if (previousIndex > 0) candidates.unshift(...candidates.splice(previousIndex, 1));
-  }
-  const trailerVideoId = candidates[trailerIndex]?.id;
   // Reduced-motion CSS cannot stop playback inside an iframe.
   const { session } = usePlayerSession();
   const reducedMotion = useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion);
   const trailersEnabled =
     useTrailerPreviews() && !session && !reducedMotion && !exiting && panel === 'details';
 
-  // A still pointer over a playing trailer fades the remaining artwork chrome.
-  const [trailerShowing, setTrailerShowing] = useState(false);
-  const onTrailerReveal = useCallback(
-    (revealed: boolean) => {
-      setTrailerShowing(revealed);
-      if (revealed && trailerVideoId) {
-        if (trailerVideoId === firstTrailerId) {
-          successfulHoverTrailers.delete(titleKey);
-        } else {
-          boundedMapSet(
-            successfulHoverTrailers,
-            titleKey,
-            { candidates: candidateKey, videoId: trailerVideoId },
-            128,
-          );
-        }
-      }
-    },
-    [candidateKey, firstTrailerId, titleKey, trailerVideoId],
+  const { trailerVideoId, skipTrailer, trailerShowing, onTrailerReveal } = useCardTrailer(
+    mediaCardRailKey(item),
+    details?.trailers,
+    trailersEnabled,
   );
+  // A still pointer over a playing trailer fades the remaining artwork chrome.
   const { idle: pointerIdle, wake: wakePointer } = usePointerIdle();
   const hideableTrailer = trailersEnabled && trailerShowing;
   useEffect(() => {
@@ -739,30 +782,6 @@ function MediaCardOverlay({
   const menu = useDelayedUnmount(panel === 'menu', INLINE_MENU_EXIT_MS);
   const closeMenu = () => onPanelChange('details');
   const hasResumeActions = !!(onPlayNext || onMarkWatched);
-
-  // A second dwell avoids mounting expensive embeds during quick card hops.
-  const [armedVideoId, setArmedVideoId] = useState<string>();
-  useEffect(() => {
-    setArmedVideoId(undefined);
-    setTrailerShowing(false);
-    if (!trailerVideoId || !trailersEnabled) return;
-    let timer = 0;
-    const syncVisibility = () => {
-      window.clearTimeout(timer);
-      if (document.hidden) {
-        setArmedVideoId(undefined);
-        setTrailerShowing(false);
-      } else {
-        timer = window.setTimeout(() => setArmedVideoId(trailerVideoId), TRAILER_ARM_MS);
-      }
-    };
-    syncVisibility();
-    document.addEventListener('visibilitychange', syncVisibility);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', syncVisibility);
-    };
-  }, [trailerVideoId, trailersEnabled]);
 
   // Show catalog poster immediately when no catalog backdrop exists, then crossfade details backdrop over it.
   const hasCatalogBackdrop = isHttpUrl(item.backdrop);
@@ -783,14 +802,14 @@ function MediaCardOverlay({
       detailsPath,
       {
         state: {
-          from,
+          from: currentPathWithSearch(),
           previewItem: {
             ...item,
             backdrop: backdropLayers[backdropLayers.length - 1] ?? item.backdrop,
           },
         },
       },
-      popoutRef.current ?? artworkRef.current,
+      artworkRef.current,
       prefetchDetails,
     );
 
@@ -800,7 +819,6 @@ function MediaCardOverlay({
     <>
       {/* Center without transforming the text layer. */}
       <div
-        ref={popoutRef}
         id={expandedContentId}
         role='group'
         aria-label={`Actions for ${item.title}`}
@@ -844,7 +862,7 @@ function MediaCardOverlay({
               }
             />
           ))}
-          {trailerVideoId && armedVideoId === trailerVideoId && trailersEnabled && (
+          {trailerVideoId && (
             <HoverTrailerPreview
               key={trailerVideoId}
               videoId={trailerVideoId}
@@ -970,8 +988,7 @@ function MediaCardOverlay({
                         {item.title}
                       </a>
                     </h3>
-                    {/* Reserve the score width while metadata loads so titles don't rewrap, without leaving dead space when unrated. */}
-                    {(ratingScore !== undefined || (isDetailsPending && !!item.id.trim())) && (
+                    {(ratingScore !== undefined || reserveRatingSpace) && (
                       <div className='flex w-12 shrink-0 justify-end pt-0.5'>
                         {ratingScore !== undefined && (
                           <span
@@ -1098,8 +1115,8 @@ function MediaCardOverlay({
                       )}
                       aria-label='Add to List'
                       aria-pressed={isInAnyList}
-                      onPointerEnter={warmSaveToCollectionPanel}
-                      onFocus={warmSaveToCollectionPanel}
+                      onPointerEnter={warmSaveToCollectionChunk}
+                      onFocus={warmSaveToCollectionChunk}
                       onClick={onToggleListPicker}
                     >
                       <Bookmark
@@ -1157,7 +1174,7 @@ function MediaCardOverlay({
                       label: 'Add to list',
                       icon: Bookmark,
                       keepOpen: true,
-                      onWarm: warmSaveToCollectionPanel,
+                      onWarm: warmSaveToCollectionChunk,
                       onSelect: onToggleListPicker,
                     },
                     onRemoveFromContinue && {
@@ -1224,10 +1241,15 @@ export const MediaCard = memo(function MediaCard({
   const cardRef = useRef<HTMLElement>(null);
   const launchOwnerMountedRef = useMountedRef();
   const expandTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopWaitingForHoverScroll = useRef<(() => void) | null>(null);
   const restoringFocusRef = useRef(false);
   const hoverFocusRef = useRef(false);
 
-  const clearExpandTimer = useCallback(() => clearTimer(expandTimer), []);
+  const clearExpandTimer = useCallback(() => {
+    clearTimer(expandTimer);
+    stopWaitingForHoverScroll.current?.();
+    stopWaitingForHoverScroll.current = null;
+  }, []);
 
   const hasLockedCardInteraction = () =>
     panelRef.current !== 'details' || createListOpenRef.current;
@@ -1310,7 +1332,7 @@ export const MediaCard = memo(function MediaCard({
     setExpanded(true);
   };
 
-  const scheduleExpand = () => {
+  const scheduleExpand = (fromPointer: boolean) => {
     // Escape restores poster focus without immediately reopening the card.
     if (selectionMode || expanded || restoringFocusRef.current) return;
     // Hover focus can inherit an earlier keyboard ring; track its owner here.
@@ -1321,6 +1343,23 @@ export const MediaCard = memo(function MediaCard({
         ? HOVER_CHAIN_DELAY_MS
         : HOVER_EXPAND_DELAY_MS;
     expandTimer.current = setTimeout(expandCard, delay);
+    if (!fromPointer || !hoverFocusRef.current) return;
+
+    // A stationary pointer crosses cards as their scroll container moves underneath it.
+    const deferUntilStill = (event: Event) => {
+      const card = cardRef.current;
+      const scroller = event.target;
+      if (
+        scroller !== document &&
+        !(card && scroller instanceof Element && scroller !== card && scroller.contains(card))
+      )
+        return;
+      clearTimer(expandTimer);
+      expandTimer.current = setTimeout(expandCard, HOVER_EXPAND_DELAY_MS);
+    };
+    document.addEventListener('scroll', deferUntilStill, { capture: true, passive: true });
+    stopWaitingForHoverScroll.current = () =>
+      document.removeEventListener('scroll', deferUntilStill, true);
   };
 
   // Right-click and the menu keys morph the popout's info panel into actions instead of a detached menu.
@@ -1458,13 +1497,13 @@ export const MediaCard = memo(function MediaCard({
       className={cn('group/card relative', overlay.exiting ? 'z-20' : overlay.mounted && 'z-30')}
       aria-label={item.title}
       onPointerEnter={(event) => {
-        if (event.pointerType !== 'touch') scheduleExpand();
+        if (event.pointerType !== 'touch') scheduleExpand(true);
       }}
       onPointerLeave={handleMouseLeave}
       onPointerCancel={handleMouseLeave}
       onFocus={(event) => {
         if (event.target instanceof HTMLElement && event.target.matches(':focus-visible'))
-          scheduleExpand();
+          scheduleExpand(false);
       }}
       onBlur={handleBlur}
       onKeyDownCapture={() => {

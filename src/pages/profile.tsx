@@ -77,7 +77,6 @@ import {
   getWatchStatusErrorMessage,
   type LibraryFilters,
   type MediaItem,
-  type ProfileLibrary,
   type WatchProgress,
   WATCH_STATUS_LABELS,
   WATCH_STATUSES,
@@ -200,20 +199,16 @@ export function Profile() {
   });
   const historyQuery = useWatchHistory({ enabled: activeTab === 'history' });
   // A filter switch without placeholder rows keeps the last library total.
-  const [heldLibrary, setHeldLibrary] = useState<Pick<ProfileLibrary, 'allIds'>>();
-  const currentLibrary = activeTab === 'library' ? profileLibraryQuery.data : undefined;
-  const tabLibrary = activeTab === 'library' ? (currentLibrary ?? heldLibrary) : undefined;
-  if (currentLibrary && currentLibrary.allIds !== heldLibrary?.allIds) {
-    setHeldLibrary({ allIds: currentLibrary.allIds });
-  } else if (activeTab !== 'library' && heldLibrary) {
-    setHeldLibrary(undefined);
-  }
+  const [heldIds, setHeldIds] = useState<string[]>();
+  const libraryIds =
+    activeTab === 'library' ? (profileLibraryQuery.data?.allIds ?? heldIds) : undefined;
+  if (libraryIds !== heldIds) setHeldIds(libraryIds);
   const libraryTabRef = useRef<HTMLButtonElement>(null);
   const activeTabIndex = PROFILE_TABS.findIndex((tab) => tab.id === activeTab);
   const historyCount =
     (activeTab === 'history' ? historyQuery.data?.length : undefined) ??
     dataStats?.history_title_count;
-  const libraryCount = tabLibrary?.allIds.length ?? dataStats?.library_count;
+  const libraryCount = libraryIds?.length ?? dataStats?.library_count;
   const listsCount = dataStats?.lists_count ?? 0;
   // Per-tab counters for the pill labels — 0/loading reads as no badge.
   const tabCounts: Partial<Record<ProfileTabId, number>> = {
@@ -336,7 +331,7 @@ export function Profile() {
               <ProfileLibraryTab
                 filters={libraryFilters}
                 profileLibraryQuery={profileLibraryQuery}
-                libraryIds={tabLibrary?.allIds}
+                libraryIds={libraryIds}
                 viewMode={viewMode}
                 onViewModeChange={handleViewModeChange}
                 libraryTabRef={libraryTabRef}
@@ -767,7 +762,8 @@ function ProfileHistoryTab({
   const bulkRemoveHistory = useBulkRemoveFromWatchHistory();
   const [confirmHistoryRemoveOpen, setConfirmHistoryRemoveOpen] = useState(false);
   const historySelectionIds = (history ?? EMPTY_HISTORY_ITEMS).map(watchTitleKey);
-  const filteredHistoryIds = visibleHistory.map(watchTitleKey);
+  const filteredHistoryIds =
+    visibleHistory === history ? historySelectionIds : visibleHistory.map(watchTitleKey);
   const selectAllDisabled = historySearchPending || historySearchError || historyFetching;
   const { triggerRef: historySelectionTriggerRef, ...historySelection } = useCollectionSelection(
     historySelectionIds,

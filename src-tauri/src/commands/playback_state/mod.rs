@@ -231,7 +231,9 @@ impl PlaybackStateService {
         std::fs::create_dir_all(&app_dir)
             .map_err(|error| format!("Failed to create app data directory: {}", error))?;
 
-        ResumeStore::open_or_quarantine(&app_dir.join(PLAYBACK_RESUME_STORE_FILE))
+        let mut store = ResumeStore::open_or_quarantine(&app_dir.join(PLAYBACK_RESUME_STORE_FILE))?;
+        store.rekey_legacy_episode_aliases()?;
+        Ok(store)
     }
 
     /// Drops saves superseded by clear/remove/import — re-checks the generation under
@@ -482,20 +484,20 @@ fn prune_index_to_cap(
     if overflow == 0 {
         return HashSet::new();
     }
-    let scored: Vec<(String, u64, usize)> = index
+    let scored: Vec<(u64, usize)> = index
         .iter()
         .enumerate()
-        .map(|(ordinal, key)| (key.clone(), updated_at(store, key), ordinal))
+        .map(|(ordinal, key)| (updated_at(store, key), ordinal))
         .collect();
     evict_least_active(store, index, scored, overflow, item_key)
 }
 
 /// Drop the `overflow` lowest-scored keys from `index`, deleting their store
-/// items, and return them. `scored` is `(key, recency, ordinal)` tuples over index members.
+/// items, and return them. `scored` is `(recency, ordinal)` tuples over index members.
 fn evict_least_active(
     store: &DurableStore,
     index: &mut Vec<String>,
-    mut scored: Vec<(String, u64, usize)>,
+    mut scored: Vec<(u64, usize)>,
     overflow: usize,
     item_key: impl Fn(&str) -> String,
 ) -> HashSet<String> {
@@ -503,17 +505,12 @@ fn evict_least_active(
         return HashSet::new();
     }
     if overflow < scored.len() {
-        scored.select_nth_unstable_by(
-            overflow,
-            |(_, left_score, left_ordinal), (_, right_score, right_ordinal)| {
-                (left_score, left_ordinal).cmp(&(right_score, right_ordinal))
-            },
-        );
+        scored.select_nth_unstable(overflow);
     }
     let evicted: HashSet<String> = scored
         .into_iter()
         .take(overflow)
-        .map(|(key, _, _)| key)
+        .map(|(_, ordinal)| index[ordinal].clone())
         .collect();
     for key in &evicted {
         store.delete(item_key(key));

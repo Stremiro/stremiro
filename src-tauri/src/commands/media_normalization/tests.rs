@@ -110,6 +110,7 @@ fn normalize_media_details_normalizes_years_and_episodes() {
         ]),
         seasons: Some(vec![MediaSeason {
             number: 1,
+            start_index: 0,
             episode_count: 2,
         }]),
         ..test_details("tt123", "series")
@@ -368,6 +369,7 @@ fn normalize_media_details_bounds_lists_and_episode_fields() {
         episodes: Some((1..=2).map(episode).collect()),
         seasons: Some(vec![MediaSeason {
             number: 1,
+            start_index: 0,
             episode_count: 2,
         }]),
         ..test_details("tt123", "series")

@@ -1386,7 +1386,6 @@ export function ListsManager({ expectedCount }: { expectedCount?: number }) {
       {renameTarget && (
         <RenameListDialog
           list={renameTarget}
-          open
           onOpenChange={(open: boolean) => {
             if (!open) setRenameTarget(null);
           }}

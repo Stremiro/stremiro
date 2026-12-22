@@ -576,8 +576,8 @@ pub(crate) fn normalize_separators(text: &str) -> Cow<'_, str> {
 /// Batch text = strict batch regex, or a pack keyword beside a season marker
 /// ("Show S01 Complete") — the keyword alone appears in movie titles too.
 fn is_batch_text(text: &str, has_episode_range: bool) -> bool {
-    BATCH_REGEX.is_match(text)
-        || has_episode_range
+    has_episode_range
+        || BATCH_REGEX.is_match(text)
         || (PACK_KEYWORD_REGEX.is_match(text) && SEASON_MARKER_REGEX.is_match(text))
 }
 
@@ -927,11 +927,6 @@ impl StreamMatchText {
         self.season_claims[index].get_or_init(|| Box::new(SeasonClaims::of(text)))
     }
 
-    /// The field's episode-range listing — eager in `lower`, so this only ever reads.
-    fn field_episode_ranges(&self, index: usize) -> &[EpisodeRangeClaim] {
-        &self.episode_ranges[index]
-    }
-
     /// (ranges-blanked text, whether anything was stripped) — one `strip_episode_ranges`
     /// pass per field, ever; `None` in the cell means the text survived untouched (borrowed).
     fn field_stripped_ranges<'a>(&'a self, index: usize, text: &'a str) -> (&'a str, bool) {
@@ -945,41 +940,27 @@ impl StreamMatchText {
     }
 
     fn build_pack_coverage(&self) -> Option<StreamPackCoverage> {
-        let field_texts = self.field_texts();
-        // A pack's per-episode filename must not narrow its season-wide title.
-        let (index, text, has_range) = field_texts
+        let fields = self
+            .field_texts()
             .into_iter()
             .enumerate()
-            .find_map(|(index, text)| {
-                let text = text.filter(|_| self.batch[index])?;
-                let has_range = !self.episode_ranges[index].is_empty();
-                (has_range || !self.field_season_claims(index, text).ranges.is_empty())
-                    .then_some((index, text, has_range))
+            .filter_map(|(index, text)| Some((index, text?)));
+        let has_season = |&(index, text): &(usize, &str)| {
+            !self.field_season_claims(index, text).ranges.is_empty()
+        };
+        let first_season = || fields.clone().find(has_season);
+        // Prefer pack fields over a single-episode filename. A bare range can borrow its season.
+        let field @ (index, text) = fields
+            .clone()
+            .find(|&(i, text)| {
+                self.batch[i] && (!self.episode_ranges[i].is_empty() || has_season(&(i, text)))
             })
-            .or_else(|| {
-                field_texts
-                    .into_iter()
-                    .enumerate()
-                    .find_map(|(index, text)| {
-                        let text = text?;
-                        (!self.field_season_claims(index, text).ranges.is_empty()).then_some((
-                            index,
-                            text,
-                            !self.episode_ranges[index].is_empty(),
-                        ))
-                    })
-            })?;
-        let (season_index, season_text) =
-            if !self.field_season_claims(index, text).ranges.is_empty() {
-                (index, text)
-            } else {
-                field_texts
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, text)| Some((index, text?)))
-                    .find(|(index, text)| !self.field_season_claims(*index, text).ranges.is_empty())
-                    .unwrap_or((index, text))
-            };
+            .or_else(first_season)?;
+        let (season_index, season_text) = if has_season(&field) {
+            field
+        } else {
+            first_season().unwrap_or(field)
+        };
         let mut seasons = Vec::new();
         for &(start, end) in &self.field_season_claims(season_index, season_text).ranges {
             seasons.extend(start.min(end)..=start.max(end));
@@ -987,8 +968,8 @@ impl StreamMatchText {
         seasons.sort_unstable();
         seasons.dedup();
         let mut episode_ranges = Vec::new();
-        if has_range {
-            for &(claim_seasons, start, end) in self.field_episode_ranges(index) {
+        if !self.episode_ranges[index].is_empty() {
+            for &(claim_seasons, start, end) in &self.episode_ranges[index] {
                 if let Some((start_season, end_season)) = claim_seasons {
                     let first = (start_season, start).min((end_season, end));
                     let last = (start_season, start).max((end_season, end));
@@ -1113,7 +1094,7 @@ pub(crate) fn stream_episode_match_texts(
         ) {
             continue;
         }
-        let (standalone, changed) = if !texts.field_episode_ranges(index).is_empty() {
+        let (standalone, changed) = if !texts.episode_ranges[index].is_empty() {
             texts.field_stripped_ranges(index, text)
         } else {
             (*text, false)
@@ -1146,7 +1127,7 @@ pub(crate) fn stream_episode_match_texts(
     let mut matched_range = false;
     let mut range_claim_verified = false;
     for (index, field) in fields.iter().enumerate() {
-        let ranges = texts.field_episode_ranges(index);
+        let ranges = &texts.episode_ranges[index];
         let Some((_, season_context, _)) = field.filter(|_| !ranges.is_empty()) else {
             continue;
         };
@@ -1206,14 +1187,14 @@ fn episode_claim_profile(
 ) -> Option<EpisodeClaimProfile> {
     let has_range = !episode_ranges.is_empty();
     // A range claims both season and episode; dashless `S01E05E06` trips no `\b` token below.
-    let has_season_episode_range = episode_ranges
+    let has_season_episode = episode_ranges
         .iter()
-        .any(|(seasons, _, _)| seasons.is_some());
-    let has_season = has_season_episode_range
+        .any(|(seasons, _, _)| seasons.is_some())
+        || SEASON_EPISODE_TOKEN_REGEX.is_match(text)
+        || X_EPISODE_TOKEN_REGEX.is_match(text);
+    let has_season = has_season_episode
         || [
             &*SEASON_RANGE_REGEX,
-            &*SEASON_EPISODE_TOKEN_REGEX,
-            &*X_EPISODE_TOKEN_REGEX,
             &*SEASON_TOKEN_REGEX,
             &*BARE_SEASON_TOKEN_REGEX,
             &*ORDINAL_SEASON_DIGIT_REGEX,
@@ -1223,13 +1204,8 @@ fn episode_claim_profile(
         .iter()
         .any(|regex| regex.is_match(text));
     let has_episode = has_range
-        || [
-            &*SEASON_EPISODE_TOKEN_REGEX,
-            &*X_EPISODE_TOKEN_REGEX,
-            &*LOOSE_EPISODE_REGEX,
-        ]
-        .iter()
-        .any(|regex| regex.is_match(text))
+        || has_season_episode
+        || LOOSE_EPISODE_REGEX.is_match(text)
         || (has_season && BARE_E_EPISODE_REGEX.is_match(text))
         || absolute_episode_claims(text).next().is_some();
     if !has_season && !has_episode {
@@ -1253,7 +1229,7 @@ fn numeric_episode_claim_matches(
     if profile.has_season && season_context == Some(false) {
         return false;
     }
-    let episode_ranges = texts.field_episode_ranges(index);
+    let episode_ranges = &texts.episode_ranges[index];
     if !episode_ranges.is_empty() {
         // A standalone token beside a range still claims its episode.
         return episode_range_claims_cover(episode_ranges, season, episode, season_context)

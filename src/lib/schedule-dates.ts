@@ -11,18 +11,6 @@ export const SHORT_DATE_FORMATTER = new Intl.DateTimeFormat('en-US', {
 });
 const RELATIVE_TIME_FORMATTER = new Intl.RelativeTimeFormat('en-US', { numeric: 'auto' });
 
-export function toLocalDate(date: Date): Temporal.PlainDate {
-  return Temporal.PlainDate.from({
-    year: date.getFullYear(),
-    month: date.getMonth() + 1,
-    day: date.getDate(),
-  });
-}
-
-export function toLocalMidnight(date: Temporal.PlainDate): Date {
-  return new Date(date.toZonedDateTime(Temporal.Now.timeZoneId()).epochMilliseconds);
-}
-
 // Episode lists and the calendar re-parse the same release dates every render;
 // the PlainDate parse is the cost, so memoize on the day prefix (PlainDate is immutable).
 const scheduleDayCache = new Map<string, Temporal.PlainDate | null>();
@@ -44,17 +32,15 @@ export function parseScheduleDay(value?: string | null): Temporal.PlainDate | nu
   return day;
 }
 
-export function parseLocalScheduleDate(value?: string | null): Date | null {
-  const day = parseScheduleDay(value);
-  return day && toLocalMidnight(day);
-}
-
 /** Air-date line: absolute for aired ("Apr 7, 2013"), compact countdown ("in 3d") for unaired. */
-export function formatAirDate(value: string | null | undefined, today: Date): string | null {
+export function formatAirDate(
+  value: string | null | undefined,
+  today: Temporal.PlainDate,
+): string | null {
   const day = parseScheduleDay(value);
   if (!day) return null;
-  const daysAhead = toLocalDate(today).until(day).days;
-  if (daysAhead <= 0) return DATE_FORMATTER.format(day);
+  if (Temporal.PlainDate.compare(day, today) <= 0) return DATE_FORMATTER.format(day);
+  const daysAhead = today.until(day).days;
   if (daysAhead === 1) return 'Tomorrow';
   if (daysAhead < 14) return `in ${daysAhead}d`;
   if (daysAhead < 63) return `in ${Math.round(daysAhead / 7)}w`;

@@ -22,59 +22,21 @@ import type {
   WatchProgressSave,
 } from '@/lib/api';
 import {
-  buildStreamCacheKey,
   buildStreamRankingCacheKey,
   runBestStreamRequest,
   type StreamRankingOptions,
   trackWatchProgressEpochWrite,
   trackWatchProgressSave,
-  withStreamingCacheClear,
+  withBestStreamCacheClear,
 } from '@/lib/api-cache';
 import { cancelStreamRequest, safeInvoke, withIpcProgress } from '@/lib/api-core';
 import { trackNoncriticalAppWrite, trackPendingAppWrite } from '@/lib/pending-app-writes';
 import { nonBlank } from '@/lib/utils';
 
-// One fold for the four preferred-identity hints so cache key and IPC payload agree on "absent".
-function normalizePreferredStreamHints(hints: {
-  preferredStreamKey?: string;
-  preferredSourceId?: string;
-  preferredSourceName?: string;
-  preferredStreamFamily?: string;
-}) {
-  return {
-    preferredStreamKey: nonBlank(hints.preferredStreamKey),
-    preferredSourceId: nonBlank(hints.preferredSourceId),
-    preferredSourceName: nonBlank(hints.preferredSourceName),
-    preferredStreamFamily: nonBlank(hints.preferredStreamFamily),
-  };
-}
-
-// Single composer for best-stream keys: every input that can change the winner
-// must appear — coordinates, ranking options, all four preferred hints.
-function bestStreamCacheKey(
-  type: string,
-  id: string,
-  season?: number,
-  episode?: number,
-  absoluteEpisode?: number,
-  options?: ResolveBestStreamOptions,
-  hints = normalizePreferredStreamHints(options ?? {}),
-): string {
-  return JSON.stringify([
-    buildStreamCacheKey(type, id, season, episode, absoluteEpisode),
-    buildStreamRankingCacheKey(options),
-    hints.preferredStreamKey ?? null,
-    hints.preferredSourceId ?? null,
-    hints.preferredSourceName ?? null,
-    hints.preferredStreamFamily ?? null,
-  ]);
-}
-
 type StreamSelectorRowPayload = {
   sourceId: AddonStream['sourceId'];
   resolution: AddonStream['presentation']['resolution'];
   deliveryKind: AddonStream['presentation']['deliveryKind'];
-  isBatch: boolean;
   isPlayable: boolean;
   seeders: AddonStream['seeders'];
   sizeBytes: AddonStream['sizeBytes'];
@@ -96,7 +58,6 @@ function buildStreamSelectorRow(
     sourceId: stream.sourceId,
     resolution: stream.presentation.resolution,
     deliveryKind: stream.presentation.deliveryKind,
-    isBatch: stream.presentation.isBatch,
     isPlayable: stream.presentation.isInstantlyPlayable,
     seeders: stream.seeders,
     sizeBytes: stream.sizeBytes,
@@ -203,16 +164,21 @@ export const playbackApi = {
     options?: ResolveBestStreamOptions,
     signal?: AbortSignal,
   ) => {
-    const preferredHints = normalizePreferredStreamHints(options ?? {});
-    const cacheKey = bestStreamCacheKey(
-      type,
-      id,
+    const preferredHints = {
+      preferredStreamKey: nonBlank(options?.preferredStreamKey),
+      preferredSourceId: nonBlank(options?.preferredSourceId),
+      preferredSourceName: nonBlank(options?.preferredSourceName),
+      preferredStreamFamily: nonBlank(options?.preferredStreamFamily),
+    };
+    const cacheKey = JSON.stringify([
+      type.trim().toLowerCase(),
+      id.trim(),
       season,
       episode,
       absoluteEpisode,
-      options,
+      buildStreamRankingCacheKey(options),
       preferredHints,
-    );
+    ]);
     return runBestStreamRequest(
       cacheKey,
       (requestId) =>
@@ -241,7 +207,7 @@ export const playbackApi = {
     ...request
   }: RecoverPlaybackStreamOptions & { requestId: string }) => {
     // The backend re-ranked past the failure — drop cached entries so a later resolve can't re-serve the failed candidate.
-    return withStreamingCacheClear(
+    return withBestStreamCacheClear(
       safeInvoke<BestResolvedStream | null>('recover_playback_stream', {
         id,
         season,
@@ -253,7 +219,7 @@ export const playbackApi = {
   cancelStreamRequest,
   /** Sets one global language default; `undefined` clears it. */
   savePlaybackLanguagePreference: (preferenceKind: 'audio' | 'sub', language?: string) =>
-    withStreamingCacheClear(
+    withBestStreamCacheClear(
       safeInvoke<PlaybackLanguagePreferences>('save_playback_language_preference', {
         preferenceKind,
         language,
@@ -270,18 +236,20 @@ export const playbackApi = {
     tracks: TrackLanguageCandidate[],
     preferredLanguage?: string,
     selectedTrackId?: number,
+    includeAlternatives?: boolean,
   ) =>
     safeInvoke<TrackLanguageSelectionResolution>('resolve_preferred_track_selection', {
       tracks,
       preferredLanguage,
       selectedTrackId,
+      includeAlternatives,
     }),
   saveSelectedPlaybackLanguagePreference: (
     preferenceKind: 'audio' | 'sub',
     track?: TrackLanguageCandidate,
     options?: { subtitlesOff?: boolean; mediaType?: string; mediaId?: string },
   ) =>
-    withStreamingCacheClear(
+    withBestStreamCacheClear(
       safeInvoke<SavedPlaybackLanguagePreference>('save_selected_playback_language_preference', {
         preferenceKind,
         track,
@@ -299,7 +267,7 @@ export const playbackApi = {
   ) =>
     // Learned per-title picks feed ranking when no global default is set.
     trackNoncriticalAppWrite(
-      withStreamingCacheClear(
+      withBestStreamCacheClear(
         safeInvoke<void>('save_playback_language_preference_outcome_from_tracks', {
           mediaId,
           mediaType,
@@ -313,7 +281,7 @@ export const playbackApi = {
   // Cooldowns change on every report — drop cached rankings so the next fetch re-ranks.
   reportPlaybackStreamOutcome: (report: PlaybackStreamOutcomeReport) =>
     trackNoncriticalAppWrite(
-      withStreamingCacheClear(safeInvoke<void>('report_playback_stream_outcome', { ...report })),
+      withBestStreamCacheClear(safeInvoke<void>('report_playback_stream_outcome', { ...report })),
     ),
   saveWatchProgress: (progress: WatchProgressSave) =>
     trackWatchProgressSave(safeInvoke<void>('save_watch_progress', { progress })),
@@ -347,11 +315,6 @@ export const playbackApi = {
       season,
       episode,
     }),
-  // Delete returns removed rows for the Undo snapshot.
-  removeAllFromWatchHistory: (id: string, type: string) =>
-    trackWatchProgressEpochWrite(
-      safeInvoke<WatchProgress[]>('remove_all_from_watch_history', { id, type }),
-    ),
   // Hides the title from the home rail (false restores it); history rows stay.
   setContinueWatchingDismissed: (id: string, type: string, dismissed: boolean) =>
     trackPendingAppWrite(

@@ -1,4 +1,4 @@
-import type { Episode, TitleWatchProgress } from '@/lib/api';
+import type { Episode, EpisodeCoordinates, TitleWatchProgress } from '@/lib/api';
 import { episodeMatchesCoordinates } from '@/lib/episode-stream-target';
 import { episodeProgressKey } from '@/lib/history-playback';
 
@@ -12,9 +12,9 @@ interface DetailsEpisodeStateArgs {
   episodes?: readonly Episode[];
   selectedSeason: number | null;
   titleProgress?: TitleWatchProgress;
-  pendingWatchedMutation?: { episodes: readonly Episode[]; watched: boolean };
+  pendingWatchedMutation?: { episodes: readonly EpisodeCoordinates[]; watched: boolean };
   unairedEpisodeKeys?: ReadonlySet<string>;
-  nextUpEpisode: Pick<Episode, 'season' | 'episode'> | null;
+  nextUpEpisode: EpisodeCoordinates | null;
 }
 
 /** One progress lookup per episode feeds the season tabs, rail and bulk actions. */

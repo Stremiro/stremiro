@@ -6,8 +6,7 @@ use super::probe_pool::{
 };
 use super::stream_coordinator::{
     rank_stream_by_recommendation, sort_streams_by_recommendation, StreamMatchContext,
-    StreamRecommendationInputs, StreamRecommendationKey, StreamSignalCache,
-    DEFAULT_SOURCE_HEALTH_PRIORITY,
+    StreamRecommendationInputs, StreamSignalCache, DEFAULT_SOURCE_HEALTH_PRIORITY,
 };
 use super::streaming_helpers::{
     build_addon_source_priority_map, build_stream_query_ids, merge_unique_streams,
@@ -178,6 +177,7 @@ struct StreamResolutionCounts {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StreamSourceHealthSummary {
+    returned: usize,
     degraded: usize,
     offline: usize,
     pending: usize,
@@ -190,6 +190,7 @@ struct StreamSelectorStats {
     playable_count: usize,
     p2p_count: usize,
     cached_count: usize,
+    total_batch_count: usize,
     batch_count: usize,
     episode_like_count: usize,
     source_health: StreamSourceHealthSummary,
@@ -203,6 +204,7 @@ impl StreamSelectorStats {
         let mut stats = Self::default();
         for stream in streams {
             let presentation = &stream.presentation;
+            stats.total_batch_count += usize::from(presentation.is_batch);
             if !presentation.is_instantly_playable {
                 stats.p2p_count += 1;
                 continue;
@@ -223,6 +225,7 @@ impl StreamSelectorStats {
         }
         stats.episode_like_count = stats.playable_count - stats.batch_count;
         for source in sources {
+            stats.source_health.returned += usize::from(source.stream_count > 0);
             match source.status {
                 StreamSourceStatus::Degraded => stats.source_health.degraded += 1,
                 StreamSourceStatus::Offline => stats.source_health.offline += 1,
@@ -543,8 +546,25 @@ async fn fetch_prepared_streams_for_addon(
     let resolve = episode_eligibility.is_some_and(|eligibility| eligibility.resolve);
     let mut last_error: Option<String> = None;
     let mut any_succeeded = false;
-    let mut unprobeable_streams = Vec::new();
+    let mut unprobeable = None;
     let mut first_attempt = true;
+    let matches_episode = |stream: &AddonStream| {
+        episode_eligibility.is_none_or(|eligibility| {
+            let texts = stream.match_texts();
+            (!resolve
+                || !stream_conflicts_with_episode_targets(
+                    texts,
+                    eligibility.targets,
+                    eligibility.final_season,
+                ))
+                && !stream_conflicts_with_work_years(
+                    texts,
+                    eligibility.accepted_years,
+                    eligibility.reference_title,
+                    eligibility.targets,
+                )
+        })
+    };
 
     for (index, query_id) in query_ids.iter().enumerate() {
         let Some(request_type) =
@@ -592,45 +612,34 @@ async fn fetch_prepared_streams_for_addon(
         match attempt {
             Ok(Ok(cached)) => {
                 any_succeeded = true;
-                // Copy Link can match a later query ID without cloning earlier rows.
-                let mut prepared = match wanted_stream_key {
-                    Some(key) => cached
-                        .iter()
-                        .filter(|stream| stream.stream_key == key)
+                let matching = cached
+                    .iter()
+                    .filter(|stream| wanted_stream_key.is_none_or(|key| stream.stream_key == key));
+                if !resolve {
+                    let rows: Vec<_> = matching
+                        .filter(|stream| matches_episode(stream))
                         .cloned()
-                        .collect(),
-                    None => cached.to_vec(),
+                        .collect();
+                    if !rows.is_empty() {
+                        return Ok(rows);
+                    }
+                    continue;
+                }
+                let mut eligible: Vec<_> = matching.collect();
+                if let Some(exclusions) = episode_eligibility.and_then(|e| e.exclusions) {
+                    // Recovery learns request aliases before discarding wrong-episode rows.
+                    exclusions.retain(&mut eligible);
+                }
+                eligible.retain(|stream| matches_episode(stream));
+                let Some(&first) = eligible.first() else {
+                    continue;
                 };
-                if let Some(eligibility) = episode_eligibility {
-                    if let Some(exclusions) = eligibility.exclusions {
-                        exclusions.retain(&mut prepared);
-                    }
-                    prepared.retain(|stream| {
-                        (!resolve
-                            || !stream_conflicts_with_episode_targets(
-                                stream.match_texts(),
-                                eligibility.targets,
-                                eligibility.final_season,
-                            ))
-                            && !stream_conflicts_with_work_years(
-                                stream.match_texts(),
-                                eligibility.accepted_years,
-                                eligibility.reference_title,
-                                eligibility.targets,
-                            )
-                    });
+                eligible.retain(|stream| stream.presentation.is_instantly_playable);
+                if eligible.iter().any(|stream| is_probeable_stream(stream)) {
+                    return Ok(eligible.into_iter().cloned().collect());
                 }
-                if prepared.is_empty() {
-                    continue;
-                }
-                if resolve && !prepared.iter().any(is_probeable_stream) {
-                    if unprobeable_streams.is_empty() {
-                        unprobeable_streams = prepared;
-                    }
-                    continue;
-                }
-
-                return Ok(prepared);
+                // Keep one row to distinguish P2P-only results from an empty pool.
+                unprobeable.get_or_insert_with(|| first.clone());
             }
             Ok(Err(error)) => {
                 warn("addon-query-failed", field("error", &error));
@@ -657,7 +666,7 @@ async fn fetch_prepared_streams_for_addon(
 
     match last_error {
         Some(error) if !any_succeeded => Err(error),
-        _ => Ok(unprobeable_streams),
+        _ => Ok(unprobeable.into_iter().collect()),
     }
 }
 
@@ -770,6 +779,46 @@ fn episode_video_id_fallback(error: String) -> Option<String> {
         &error,
         None,
     )
+}
+
+async fn selector_episode_video_id(
+    client: &crate::providers::addon_resource::AddonResourceClient,
+    details: &crate::providers::MediaDetails,
+    ranking: &StreamRankingScope,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    use super::episode_navigation::{
+        additional_episode_video_id, build_source_episode_coordinates,
+    };
+    let (season, episode) = ranking.season.zip(ranking.episode)?;
+    let (index, ep) = details
+        .episodes
+        .as_deref()?
+        .iter()
+        .enumerate()
+        .find(|(_, ep)| ep.season == season && ep.episode == episode)?;
+    let artwork = if details.is_anime && season != 1 && ep.release_date.is_some() {
+        tokio::time::timeout_at(
+            deadline,
+            client
+                .cinemeta_artwork_for(details, super::media_normalization::normalize_media_details),
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let raw_id = artwork
+        .as_deref()
+        .and_then(|meta| crate::providers::addon_resource::cinemeta_video_id(details, meta, index))
+        .or(ep.alternate_video_id.as_deref())
+        .unwrap_or(&ep.id);
+    let source = build_source_episode_coordinates(
+        ep,
+        details.imdb_id.as_deref().unwrap_or(&ranking.media_id),
+    );
+    additional_episode_video_id(raw_id, &source)
 }
 
 async fn cached_episode_video_id(
@@ -942,8 +991,10 @@ impl SelectorFetchContext<'_> {
     fn recommendation_inputs<'a>(
         &'a self,
         stream_family_priorities: &'a HashMap<String, u8>,
+        resolve_only: bool,
     ) -> StreamRecommendationInputs<'a> {
         StreamRecommendationInputs {
+            resolve_only,
             addon_source_priorities: &self.addon_source_priorities,
             source_health_priorities: &self.source_health_priorities,
             stream_family_priorities,
@@ -1166,7 +1217,6 @@ pub(crate) async fn fetch_stream_selector_data(
         mut is_final_season,
         mut accepted_years,
     } = snapshot_selector_inputs(app, playback_state, ranking, &enabled_addons, deadline).await?;
-    let mut query_ids = query.query_ids(video_id.as_deref());
     if let Some(resolve) = resolve {
         resolve.apply_source_failure(
             &mut source_health_priorities,
@@ -1188,28 +1238,12 @@ pub(crate) async fn fetch_stream_selector_data(
                     &client,
                     &ranking.media_type,
                     &ranking.media_id,
+                    super::addon_registry::MetaPreference::FirstValid,
                 ),
             )
             .await
             {
-                let mut repaired = None;
-                if video_id.is_none()
-                    && details.is_anime
-                    && ranking.season.is_some_and(|season| season != 1)
-                    && crate::providers::addon_resource::needs_cinemeta_artwork(&details)
-                {
-                    let mut owned = (*details).clone();
-                    let _ = tokio::time::timeout_at(
-                        metadata_deadline,
-                        client.repair_episode_artwork(
-                            &mut owned,
-                            super::media_normalization::normalize_media_details,
-                        ),
-                    )
-                    .await;
-                    repaired = Some(owned);
-                }
-                let details = repaired.as_ref().unwrap_or(&details);
+                let details = details.as_ref();
                 accepted_years =
                     PlaybackStateService::accepted_work_years_from_details(details, ranking.season);
                 if !is_final_season {
@@ -1222,33 +1256,14 @@ pub(crate) async fn fetch_stream_selector_data(
                     reference_title = Some(details.title.clone());
                 }
                 if video_id.is_none() {
-                    if let Some((season, episode)) = ranking.season.zip(ranking.episode) {
-                        let fallback_lookup = details
-                            .imdb_id
-                            .as_deref()
-                            .unwrap_or(ranking.media_id.as_str());
-                        video_id = details
-                            .episodes
-                            .as_deref()
-                            .into_iter()
-                            .flatten()
-                            .find(|ep| ep.season == season && ep.episode == episode)
-                            .and_then(|ep| {
-                                let source =
-                                    super::episode_navigation::build_source_episode_coordinates(
-                                        ep,
-                                        fallback_lookup,
-                                    );
-                                super::episode_navigation::additional_episode_video_id(ep, &source)
-                            });
-                        if video_id.is_some() {
-                            query_ids = query.query_ids(video_id.as_deref());
-                        }
-                    }
+                    video_id =
+                        selector_episode_video_id(&client, details, ranking, metadata_deadline)
+                            .await;
                 }
             }
         }
     }
+    let query_ids = query.query_ids(video_id.as_deref());
     let stream_addons: Vec<(usize, &AddonConfig, u8)> = enabled_addons
         .iter()
         .enumerate()
@@ -1364,8 +1379,7 @@ async fn run_progressive_fetch(
     StreamSignalCache,
 ) {
     // Outcomes own the rows; preview ordering never changes their declaration ordinals.
-    let mut preview_rows: Vec<(StreamRecommendationKey, bool, usize, usize)> = Vec::new();
-    let mut preview_seen: HashSet<String> = HashSet::new();
+    let mut preview_rows = Vec::new();
     // Preview buffers exist only for channel callers — resolve/recovery passes no channel.
     let mut preview_summaries: BTreeMap<usize, StreamSourceSummary> = if progress.is_some() {
         stream_addons
@@ -1485,39 +1499,36 @@ async fn run_progressive_fetch(
             preview_summaries.insert(index, summarize_addon_outcome(outcome));
 
             if has_streams || rescore {
-                let inputs = ctx.recommendation_inputs(&stream_family_priorities);
+                let inputs = ctx.recommendation_inputs(&stream_family_priorities, false);
                 // Only a retry that filled earlier rows' family scores can change their order.
                 if rescore {
-                    for (key, _, index, row) in &mut preview_rows {
+                    for (key, index, row) in &mut preview_rows {
                         let stream = &mut outcomes
                             .get_mut(index)
                             .expect("preview addon outcome")
                             .streams[*row];
-                        *key = rank_stream_by_recommendation(stream, inputs, &mut signal_cache);
+                        *key = rank_stream_by_recommendation(stream, inputs, &mut signal_cache)
+                            .sort_key(stream.presentation.is_instantly_playable);
                     }
                 }
                 let outcome = outcomes.get_mut(&index).expect("arriving addon outcome");
                 for (row, stream) in outcome.streams.iter_mut().enumerate() {
-                    let key = &stream.stream_key;
-                    if !key.is_empty() && !preview_seen.contains(key) {
-                        preview_seen.insert(key.clone());
-                        let key = rank_stream_by_recommendation(stream, inputs, &mut signal_cache);
+                    if let Some(key) = signal_cache.rank_new_preview(stream, inputs) {
                         preview_rows.push((
-                            key,
-                            stream.presentation.is_instantly_playable,
+                            key.sort_key(stream.presentation.is_instantly_playable),
                             index,
                             row,
                         ));
                     }
                 }
-                preview_rows
-                    .sort_by_key(|(key, playable, ..)| (!playable, std::cmp::Reverse(*key)));
+                // Declaration and row ordinals break ties exactly as in the final merge.
+                preview_rows.sort_unstable();
             }
             send_selector_snapshot(
                 channel,
                 preview_rows
                     .iter()
-                    .map(|(_, _, index, row)| &outcomes[index].streams[*row])
+                    .map(|(_, index, row)| &outcomes[index].streams[*row])
                     .collect(),
                 preview_summaries.values().collect(),
             );
@@ -1597,38 +1608,42 @@ async fn merge_selector_outcomes(
 ) -> StreamSelectorData {
     let mut merged: Vec<AddonStream> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut source_summaries = Vec::with_capacity(stream_addons.len());
+    let mut source_summaries = Vec::new();
     let mut fatal_errors = Vec::new();
 
     for (index, addon, priority) in stream_addons {
         if *priority == ACTIVE_SOURCE_COOLDOWN_PRIORITY {
-            source_summaries.push(summarize_cooldown_skipped_addon(addon));
+            if !resolve_only {
+                source_summaries.push(summarize_cooldown_skipped_addon(addon));
+            }
             continue;
         }
 
         let Some(outcome) = outcomes.remove(index) else {
             let error_message = format!("{} did not respond in time.", addon.name);
             push_bounded_error(&mut fatal_errors, error_message.as_str());
-            source_summaries.push(summarize_unfetched_addon(
-                addon,
-                StreamSourceStatus::Offline,
-                Some(error_message),
-            ));
+            if !resolve_only {
+                source_summaries.push(summarize_unfetched_addon(
+                    addon,
+                    StreamSourceStatus::Offline,
+                    Some(error_message),
+                ));
+            }
             continue;
         };
 
-        let summary = summarize_addon_outcome(&outcome);
+        if !resolve_only {
+            source_summaries.push(summarize_addon_outcome(&outcome));
+        }
         if let Some(error_message) = outcome.error_message.as_deref() {
             push_bounded_error(&mut fatal_errors, error_message);
         }
 
         merge_unique_streams(&mut merged, &mut seen, outcome.streams);
-        source_summaries.push(summary);
     }
 
-    retain_rankable_streams(&mut merged, resolve_only);
-
-    if !merged.is_empty() {
+    drop(seen);
+    if retain_rankable_streams(&mut merged, resolve_only) {
         // Progressive-pass scores are reused; a non-channel caller finds them all
         // missing and pays the same store read. A wedged store costs the family
         // signal, not the pool — unscored families rank on the default.
@@ -1654,7 +1669,7 @@ async fn merge_selector_outcomes(
         }
         sort_streams_by_recommendation(
             &mut merged,
-            ctx.recommendation_inputs(&stream_family_priorities),
+            ctx.recommendation_inputs(&stream_family_priorities, resolve_only),
             &mut signal_cache,
         );
     }
@@ -1668,10 +1683,15 @@ async fn merge_selector_outcomes(
     }
 }
 
-fn retain_rankable_streams(streams: &mut Vec<AddonStream>, resolve_only: bool) {
-    if resolve_only && streams.iter().any(is_probeable_stream) {
-        streams.retain(is_probeable_stream);
+fn retain_rankable_streams(streams: &mut Vec<AddonStream>, resolve_only: bool) -> bool {
+    if !resolve_only {
+        return !streams.is_empty();
     }
+    if !streams.iter().any(is_probeable_stream) {
+        return false;
+    }
+    streams.retain(is_probeable_stream);
+    true
 }
 
 #[cfg(test)]

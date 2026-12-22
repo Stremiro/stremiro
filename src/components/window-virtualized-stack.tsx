@@ -15,15 +15,15 @@ const OVERSCAN_ROWS = 6;
 
 export function focusedRowRange(range: Range, focusedIndex: number): number[] {
   const indices = defaultRangeExtractor(range);
-  if (focusedIndex >= 0 && focusedIndex < range.count) {
-    const first = Math.max(0, focusedIndex - 1);
-    const last = Math.min(range.count - 1, focusedIndex + 1);
-    if (first >= (indices[0] ?? Infinity) && last <= (indices[indices.length - 1] ?? -Infinity))
-      return indices;
-    for (let index = first; index <= last; index += 1) {
-      if (!indices.includes(index)) indices.push(index);
-    }
-    indices.sort((left, right) => left - right);
+  if (focusedIndex < 0 || focusedIndex >= range.count) return indices;
+  const first = Math.max(0, focusedIndex - 1);
+  const last = Math.min(range.count - 1, focusedIndex + 1);
+  // The virtualizer already returns a contiguous sorted range. Extend only its edges.
+  for (let index = Math.min(last, (indices[0] ?? range.count) - 1); index >= first; index--) {
+    indices.unshift(index);
+  }
+  for (let index = Math.max(first, (indices.at(-1) ?? -1) + 1); index <= last; index++) {
+    indices.push(index);
   }
   return indices;
 }

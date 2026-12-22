@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { RemoteImage } from '@/components/remote-image';
 import { cn } from '@/lib/utils';
 
-export interface ActionToastOptions {
+interface ActionToastOptions {
   /** Secondary context rendered muted under the label (e.g. the title). */
   detail?: ReactNode;
   icon?: ReactNode;

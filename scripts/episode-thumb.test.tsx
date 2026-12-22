@@ -32,7 +32,6 @@ test('episode artwork uses series art for missing thumbnails and preserves overl
     <EpisodeThumb
       episode={4}
       fallbackSrc='https://images.example/backdrop.jpg'
-      fallbackLabel={4}
       progressPercent={42}
       isSpoiler
     >
@@ -41,7 +40,7 @@ test('episode artwork uses series art for missing thumbnails and preserves overl
   );
   expect(markup).toContain('src="https://images.example/backdrop.jpg"');
   expect(markup).toContain('blur-md');
-  expect(markup).toContain('>4</div>');
+  expect(markup).toContain('>E4</div>');
   expect(markup).toContain('Play next');
   expect(markup).toContain('42%');
 });

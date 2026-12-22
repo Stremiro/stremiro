@@ -109,14 +109,16 @@ pub(crate) fn build_resume_rail(
     continue_watching: Vec<WatchProgress>,
     mut up_next: Vec<UpNextCandidate>,
 ) -> Vec<ResumeRailEntry> {
-    let resumable: HashSet<(&str, &str)> = continue_watching
-        .iter()
-        .map(|row| (row.type_.as_str(), row.id.as_str()))
-        .collect();
-    up_next.retain(|candidate| {
-        !resumable.contains(&(candidate.row.type_.as_str(), candidate.row.id.as_str()))
-    });
-    up_next.sort_by_key(|candidate| std::cmp::Reverse(candidate.row.last_watched));
+    if !up_next.is_empty() {
+        let resumable: HashSet<_> = continue_watching
+            .iter()
+            .map(|row| (row.type_.as_str(), row.id.as_str()))
+            .collect();
+        up_next.retain(|candidate| {
+            !resumable.contains(&(candidate.row.type_.as_str(), candidate.row.id.as_str()))
+        });
+        up_next.sort_by_key(|candidate| std::cmp::Reverse(candidate.row.last_watched));
+    }
     let capacity = continue_watching.len() + up_next.len();
     let mut up_next = up_next.into_iter().peekable();
     let mut rail = Vec::with_capacity(capacity);
@@ -170,7 +172,7 @@ pub async fn get_resume_rail(
                 })
                 .map(|(id, _)| id.as_str())
                 .collect();
-            let mut rows = resume_rows(service.with_resume_store(app, |store| {
+            let rows = resume_rows(service.with_resume_store(app, |store| {
                 store.load_continue_watching_entries(&terminal_status_ids)
             })?);
             let continue_watching =
@@ -179,10 +181,13 @@ pub async fn get_resume_rail(
                 .iter()
                 .map(|row| (row.type_.as_str(), row.id.as_str()))
                 .collect();
-            rows.retain(|row| {
-                is_series_like_watch_progress(row)
-                    && !resumable.contains(&(row.type_.as_str(), row.id.as_str()))
-            });
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    is_series_like_watch_progress(row)
+                        && !resumable.contains(&(row.type_.as_str(), row.id.as_str()))
+                })
+                .collect();
             if rows.is_empty() {
                 return Ok((continue_watching, Vec::new()));
             }

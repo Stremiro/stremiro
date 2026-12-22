@@ -6,6 +6,20 @@ import { createObjectIdentity } from '@/lib/utils';
 export const ITEM_SEARCH_DEBOUNCE_MS = 180;
 const getItemListId = createObjectIdentity();
 
+// Clearing also resets the delayed value so immediate retyping cannot revive the old filter.
+export function useDebouncedItemSearch(query: string) {
+  return useDebounce(query, query ? ITEM_SEARCH_DEBOUNCE_MS : 0);
+}
+
+export function itemsAtIndices<T>(items: readonly T[], indices: readonly number[]): T[] {
+  const matches: T[] = [];
+  for (const index of indices) {
+    const item = items[index];
+    if (item !== undefined) matches.push(item);
+  }
+  return matches;
+}
+
 // `items` is identity-keyed by `getItemListId`, so a stable array re-submits an
 // identical title list per keystroke — cache the strip on the array itself.
 const searchedTitleLists = new WeakMap<readonly { title: string }[], string[]>();
@@ -25,8 +39,8 @@ function useItemSearch<T>(
   matchKey?: (item: T) => string,
 ) {
   const trimmedQuery = query.trim();
-  const debouncedQuery = useDebounce(trimmedQuery, ITEM_SEARCH_DEBOUNCE_MS);
-  const requestedSearch = enabled && trimmedQuery ? debouncedQuery : '';
+  const debouncedQuery = useDebouncedItemSearch(trimmedQuery);
+  const requestedSearch = enabled ? debouncedQuery : '';
   const listId = requestedSearch ? getItemListId(items) : 0;
   const { data, isError, isFetching, isPlaceholderData, refetch } = useQuery({
     queryKey: [searchKey, listId, requestedSearch],
@@ -34,7 +48,7 @@ function useItemSearch<T>(
       const indices = await searchIndices(items, requestedSearch);
       return {
         query: requestedSearch,
-        items: indices.map((index) => items[index]).filter((item): item is T => item !== undefined),
+        items: itemsAtIndices(items, indices),
       };
     },
     enabled: requestedSearch.length > 0,
@@ -51,7 +65,8 @@ function useItemSearch<T>(
     },
     structuralSharing: false,
     staleTime: Infinity,
-    gcTime: 60_000,
+    // A local match retains its entire input snapshot through the query function.
+    gcTime: 0,
     retry: false,
   });
   const applied = requestedSearch ? data : undefined;

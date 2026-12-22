@@ -1,11 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { type Episode, type MediaDetails, type TitleWatchProgress } from '@/lib/api';
-import {
-  buildEpisodeStreamTarget,
-  findEpisodeByCoordinates,
-  isEpisodeSpoiler,
-} from '@/lib/episode-stream-target';
+import { findEpisodeByCoordinates, isEpisodeSpoiler } from '@/lib/episode-stream-target';
 import {
   type DetailsHistoryRouteState,
   episodeProgressKey,
@@ -85,7 +81,6 @@ export function useDetailsStreamSelector({
   const openEpisodeStreamSelector = (episodeInput: Episode, startTime?: number): boolean => {
     if (!item?.id || !preferredStreamId) return false;
 
-    const target = buildEpisodeStreamTarget(preferredStreamId, episodeInput);
     const epProgress =
       titleProgress?.episodeProgress[
         episodeProgressKey(baseRouteId, episodeInput.season, episodeInput.episode)
@@ -99,11 +94,11 @@ export function useDetailsStreamSelector({
 
     setStreamTarget({
       ...buildBaseTarget(),
-      streamId: target.streamLookupId,
-      season: target.streamSeason,
-      episode: target.streamEpisode,
-      absoluteSeason: target.absoluteSeason,
-      absoluteEpisode: target.absoluteEpisode,
+      streamId: episodeInput.streamLookupId,
+      season: episodeInput.streamSeason,
+      episode: episodeInput.streamEpisode,
+      absoluteSeason: episodeInput.season,
+      absoluteEpisode: episodeInput.episode,
       episodeTitle: getEpisodeTitle(
         hideSpoiler ? undefined : episodeInput.title,
         episodeInput.episode,
@@ -140,7 +135,14 @@ export function useDetailsStreamSelector({
       }
 
       return openEpisodeStreamSelector(
-        findEpisodeByCoordinates(item.episodes, season, episode) ?? { id: '', season, episode },
+        findEpisodeByCoordinates(item.episodes, season, episode) ?? {
+          id: '',
+          season,
+          episode,
+          streamLookupId: preferredStreamId,
+          streamSeason: season,
+          streamEpisode: episode,
+        },
         startTime,
       );
     },

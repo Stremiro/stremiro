@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { BootstrapSnapshot } from '@/lib/api';
+import { canRestoreStartupRoute, warmRouteChunk } from '@/lib/route-chunks';
 
 async function waitForTrayStartup() {
   if (!isTauri() || !(await invoke<boolean>('is_start_hidden'))) return;
@@ -19,7 +20,17 @@ void waitForTrayStartup()
   .catch(() => undefined)
   .then(async () => {
     const snapshot = isTauri() ? invoke<BootstrapSnapshot>('get_bootstrap_snapshot') : undefined;
-    void snapshot?.catch(() => undefined);
+    const { pathname } = window.location;
+    if (snapshot && canRestoreStartupRoute()) {
+      // Start the chosen page's chunk while the main bundle is still loading.
+      const warmStartup = (data?: BootstrapSnapshot) => {
+        if (canRestoreStartupRoute()) warmRouteChunk(data?.startupRoute ?? pathname);
+      };
+      void snapshot.then(warmStartup, () => warmStartup());
+    } else {
+      void snapshot?.catch(() => undefined);
+      warmRouteChunk(pathname);
+    }
     const { startApp } = await import('./main');
     startApp(snapshot);
   })

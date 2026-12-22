@@ -34,6 +34,8 @@ const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_HEADERS: usize = 64;
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REWRITTEN_BYTES: usize = MAX_MANIFEST_BYTES * 2;
+const MAX_DASH_DEPTH: usize = 64;
 const MANIFEST_SNIFF_BYTES: usize = 512;
 const MAX_SESSION_RESOURCES: usize = 16_384;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -68,53 +70,30 @@ fn build_proxy_upstream_client() -> Result<Client, String> {
         .map_err(|_| "Could not initialize the media proxy HTTP client.".to_string())
 }
 
-#[derive(Clone)]
 struct RegisteredResource {
-    url: Url,
+    url: Arc<Url>,
     suffix: String,
     effective_base: Option<Url>,
 }
 
+#[derive(Default)]
 struct ResourceTable {
     next_id: u64,
     by_id: HashMap<u64, RegisteredResource>,
-    by_url: HashMap<String, (u64, String)>,
+    by_url: HashMap<Arc<Url>, u64>,
     eviction_order: VecDeque<u64>,
 }
 
 impl ResourceTable {
-    fn new(initial_url: Url) -> (Self, String) {
-        let suffix = safe_resource_suffix(&initial_url);
-        let mut by_id = HashMap::new();
-        let mut by_url = HashMap::new();
-        by_url.insert(initial_url.as_str().to_string(), (0, suffix.clone()));
-        by_id.insert(
-            0,
-            RegisteredResource {
-                url: initial_url,
-                suffix: suffix.clone(),
-                effective_base: None,
-            },
-        );
-        (
-            Self {
-                next_id: 1,
-                by_id,
-                by_url,
-                eviction_order: VecDeque::new(),
-            },
-            suffix,
-        )
-    }
-
     fn register(&mut self, url: Url) -> (u64, String) {
-        if let Some(existing) = self.by_url.get(url.as_str()) {
-            return existing.clone();
+        if let Some(&id) = self.by_url.get(&url) {
+            return (id, self.by_id[&id].suffix.clone());
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let suffix = safe_resource_suffix(&url);
-        let key = url.as_str().to_string();
+        let url = Arc::new(url);
+        self.by_url.insert(Arc::clone(&url), id);
         self.by_id.insert(
             id,
             RegisteredResource {
@@ -123,26 +102,35 @@ impl ResourceTable {
                 effective_base: None,
             },
         );
-        self.by_url.insert(key, (id, suffix.clone()));
-        self.eviction_order.push_back(id);
+        // Resource zero is the session root and must survive child eviction.
+        if id != 0 {
+            self.eviction_order.push_back(id);
+        }
         while self.by_id.len() > MAX_SESSION_RESOURCES {
             let Some(evicted_id) = self.eviction_order.pop_front() else {
                 break;
             };
             if let Some(entry) = self.by_id.remove(&evicted_id) {
-                self.by_url.remove(entry.url.as_str());
+                self.by_url.remove(&entry.url);
             }
         }
         (id, suffix)
     }
 
-    fn get(&self, id: u64) -> Option<RegisteredResource> {
-        self.by_id.get(&id).cloned()
+    fn target(&self, id: u64, tail: Option<&str>) -> Option<(Url, bool)> {
+        let entry = self.by_id.get(&id)?;
+        let direct = tail.is_none_or(|value| value == entry.suffix);
+        let base = if direct {
+            entry.url.as_ref()
+        } else {
+            entry.effective_base.as_ref().unwrap_or(&entry.url)
+        };
+        Some((base.clone(), direct))
     }
 
-    fn update_effective_base(&mut self, id: u64, base: Url) {
+    fn update_effective_base(&mut self, id: u64, base: &Url) {
         if let Some(entry) = self.by_id.get_mut(&id) {
-            entry.effective_base = Some(base);
+            entry.effective_base = (base != entry.url.as_ref()).then(|| base.clone());
         }
     }
 }
@@ -163,7 +151,8 @@ impl ProxySession {
             uuid::Uuid::new_v4().as_u128(),
             uuid::Uuid::new_v4().as_u128()
         );
-        let (table, suffix) = ResourceTable::new(initial_url.clone());
+        let mut table = ResourceTable::default();
+        let (_, suffix) = table.register(initial_url.clone());
         (
             Self {
                 token,
@@ -339,31 +328,30 @@ impl MediaProxy {
             return false;
         }
 
-        let Some(resource) = lock_or_recover(&session.resources).get(resource_id) else {
+        let Some((base, is_direct_resource)) =
+            lock_or_recover(&session.resources).target(resource_id, rest)
+        else {
             let _ = write_simple_response(stream, StatusCode::NOT_FOUND, !req.keep_alive).await;
             return req.keep_alive;
         };
 
-        let (target_url, is_direct_resource) = match rest {
-            None => (resource.url, true),
-            Some(tail) if tail == resource.suffix => (resource.url, true),
-            Some(tail) => {
-                let base = resource.effective_base.as_ref().unwrap_or(&resource.url);
-                let Ok(resolved) = resolve_redirect_url(base, tail) else {
-                    let _ = write_simple_response(stream, StatusCode::BAD_REQUEST, true).await;
-                    return false;
-                };
-                if !redirect_target_allowed(&session.initial_url, base, &resolved)
-                    || is_proxy_self_target(&resolved, self.port)
-                {
-                    let _ = write_simple_response(stream, StatusCode::FORBIDDEN, true).await;
-                    return false;
-                }
-                (resolved, false)
+        let target_url = if let Some(tail) = rest.filter(|_| !is_direct_resource) {
+            let Ok(resolved) = resolve_redirect_url(&base, tail) else {
+                let _ = write_simple_response(stream, StatusCode::BAD_REQUEST, true).await;
+                return false;
+            };
+            if !redirect_target_allowed(&session.initial_url, &base, &resolved)
+                || is_proxy_self_target(&resolved, self.port)
+            {
+                let _ = write_simple_response(stream, StatusCode::FORBIDDEN, true).await;
+                return false;
             }
+            resolved
+        } else {
+            base
         };
 
-        let (effective_url, response) = match self
+        let (effective_url, mut response) = match self
             .fetch_upstream(&session, method.clone(), target_url, &req.forward_headers)
             .await
         {
@@ -375,12 +363,12 @@ impl MediaProxy {
         };
 
         if is_direct_resource {
-            lock_or_recover(&session.resources)
-                .update_effective_base(resource_id, effective_url.clone());
+            lock_or_recover(&session.resources).update_effective_base(resource_id, &effective_url);
         }
 
         let status = response.status();
-        let headers = response.headers().clone();
+        let declared_len = response.content_length();
+        let mut headers = std::mem::take(response.headers_mut());
 
         if method == Method::HEAD
             || status == StatusCode::NO_CONTENT
@@ -405,7 +393,6 @@ impl MediaProxy {
                 && req.keep_alive;
         }
 
-        let declared_len = response.content_length();
         let content_type = headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -427,7 +414,7 @@ impl MediaProxy {
             if let Some(hint) = classify_manifest_hint(content_type, &effective_url) {
                 manifest_kind = Some(hint);
             } else {
-                // Buffer up to MANIFEST_SNIFF_BYTES so small initial TCP chunks still sniff cleanly.
+                // Keep waiting on split manifest prefixes, but release ordinary media immediately.
                 let mut sniff_buf = Vec::with_capacity(MANIFEST_SNIFF_BYTES);
                 while sniff_buf.len() < MANIFEST_SNIFF_BYTES {
                     match next_stream_chunk(&session, &mut body_stream).await {
@@ -439,7 +426,7 @@ impl MediaProxy {
                             sniff_buf.extend_from_slice(&chunk[..take]);
                             sniff_len = sniff_len.saturating_add(chunk.len());
                             sniff_chunks.push(chunk);
-                            if sniff_buf.len() >= MANIFEST_SNIFF_BYTES {
+                            if !could_start_manifest(&sniff_buf) {
                                 break;
                             }
                         }
@@ -502,49 +489,27 @@ impl MediaProxy {
                 }
             }
 
-            let Ok(text) = std::str::from_utf8(&body) else {
-                // Not valid UTF-8: stream verbatim instead of corrupting binary data.
-                return stream_buffered_body(
-                    &session,
-                    stream,
-                    status,
-                    &headers,
-                    &body,
-                    req.keep_alive,
-                )
-                .await;
-            };
-
-            let rewritten = match kind {
-                ManifestKind::Hls => {
-                    if !looks_like_hls_text(text) {
-                        return stream_buffered_body(
-                            &session,
-                            stream,
-                            status,
-                            &headers,
-                            &body,
-                            req.keep_alive,
-                        )
-                        .await;
-                    }
+            let rewritten = match (kind, std::str::from_utf8(&body)) {
+                (ManifestKind::Hls, Ok(text)) if looks_like_hls_text(text) => {
                     rewrite_hls_playlist(text, &effective_url, &session, self.port)
                 }
-                ManifestKind::Dash => {
-                    if !looks_like_dash_text(text) {
-                        return stream_buffered_body(
-                            &session,
-                            stream,
-                            status,
-                            &headers,
-                            &body,
-                            req.keep_alive,
-                        )
-                        .await;
-                    }
+                (ManifestKind::Dash, Ok(text)) if looks_like_dash_text(text) => {
                     rewrite_dash_mpd(text, &effective_url, &session, self.port)
                 }
+                // A misleading extension or MIME type must not corrupt ordinary media.
+                _ => {
+                    return stream_buffered_body(
+                        &session,
+                        stream,
+                        status,
+                        &headers,
+                        &body,
+                        req.keep_alive,
+                    )
+                    .await
+                }
             };
+            drop(body);
 
             let rewritten = match rewritten {
                 Ok(text) => text,
@@ -555,17 +520,16 @@ impl MediaProxy {
             };
 
             let rewritten_bytes = rewritten.as_bytes();
-            let mut response_headers = headers;
             let response_status = if is_full_partial_manifest {
                 if let Some(end) = rewritten_bytes.len().checked_sub(1) {
                     if let Ok(value) =
                         HeaderValue::from_str(&format!("bytes 0-{end}/{}", rewritten_bytes.len()))
                     {
-                        response_headers.insert(reqwest::header::CONTENT_RANGE, value);
+                        headers.insert(reqwest::header::CONTENT_RANGE, value);
                     }
                     StatusCode::PARTIAL_CONTENT
                 } else {
-                    response_headers.remove(reqwest::header::CONTENT_RANGE);
+                    headers.remove(reqwest::header::CONTENT_RANGE);
                     StatusCode::OK
                 }
             } else {
@@ -576,7 +540,7 @@ impl MediaProxy {
                 &session,
                 stream,
                 response_status,
-                &response_headers,
+                &headers,
                 rewritten_bytes,
                 req.keep_alive,
             )
@@ -689,6 +653,9 @@ impl MediaProxy {
                 .ok_or(StatusCode::BAD_GATEWAY)?;
             let next =
                 resolve_redirect_url(&current, location).map_err(|_| StatusCode::BAD_GATEWAY)?;
+            if next.as_str().len() > MAX_REQUEST_HEADER_BYTES {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
             if !redirect_target_allowed(&session.initial_url, &current, &next)
                 || is_proxy_self_target(&next, self.port)
             {
@@ -780,37 +747,48 @@ enum ManifestKind {
 }
 
 fn classify_manifest_hint(content_type: &str, url: &Url) -> Option<ManifestKind> {
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if matches!(
-        media_type.as_str(),
-        "application/vnd.apple.mpegurl"
-            | "application/x-mpegurl"
-            | "audio/mpegurl"
-            | "audio/x-mpegurl"
-    ) {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if [
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+    ]
+    .iter()
+    .any(|kind| media_type.eq_ignore_ascii_case(kind))
+    {
         return Some(ManifestKind::Hls);
     }
-    if media_type == "application/dash+xml" {
+    if media_type.eq_ignore_ascii_case("application/dash+xml") {
         return Some(ManifestKind::Dash);
     }
-    let path = url.path().to_ascii_lowercase();
-    if path.ends_with(".m3u8") || path.ends_with(".m3u") {
+    let (_, ext) = url.path().rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("m3u8") || ext.eq_ignore_ascii_case("m3u") {
         return Some(ManifestKind::Hls);
     }
-    if path.ends_with(".mpd") {
-        return Some(ManifestKind::Dash);
+    ext.eq_ignore_ascii_case("mpd")
+        .then_some(ManifestKind::Dash)
+}
+
+fn could_start_manifest(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            let start = manifest_text_start(text);
+            start.is_empty() || start.starts_with(['#', '<'])
+        }
+        Err(error) => error.error_len().is_none(),
     }
-    None
 }
 
 fn sniff_manifest_bytes(bytes: &[u8]) -> Option<ManifestKind> {
-    let prefix = &bytes[..bytes.len().min(512)];
-    let text = std::str::from_utf8(prefix).ok()?;
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // The sniff window may end inside a character. The full body is checked before rewriting.
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
     if looks_like_hls_text(text) {
         return Some(ManifestKind::Hls);
     }
@@ -820,16 +798,19 @@ fn sniff_manifest_bytes(bytes: &[u8]) -> Option<ManifestKind> {
     None
 }
 
+fn manifest_text_start(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}').trim_start()
+}
+
 fn looks_like_hls_text(text: &str) -> bool {
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    trimmed
+    manifest_text_start(text)
         .lines()
         .next()
         .is_some_and(|line| line.trim_end() == "#EXTM3U")
 }
 
 fn looks_like_dash_text(text: &str) -> bool {
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let trimmed = manifest_text_start(text);
     if !(trimmed.starts_with('<')) {
         return false;
     }
@@ -872,6 +853,9 @@ fn resolve_and_validate_child(
 ) -> Result<Url, StatusCode> {
     let resolved =
         resolve_redirect_url(playlist_url, raw_uri.trim()).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if resolved.as_str().len() > MAX_REQUEST_HEADER_BYTES {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
     if !redirect_target_allowed(&session.initial_url, playlist_url, &resolved)
         || is_proxy_self_target(&resolved, port)
     {
@@ -889,15 +873,13 @@ fn rewrite_hls_playlist(
     let content = playlist.trim_start_matches('\u{feff}');
     let mut output = String::with_capacity(content.len() + 256);
 
-    for raw_line in content.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             output.push_str(line);
         } else if trimmed.starts_with('#') {
             if trimmed.starts_with("#EXT-X-") && line.contains("URI=\"") {
-                let rewritten = rewrite_hls_uri_attributes(line, playlist_url, session, port)?;
-                output.push_str(&rewritten);
+                rewrite_hls_uri_attributes(line, playlist_url, session, port, &mut output)?;
             } else {
                 output.push_str(line);
             }
@@ -906,6 +888,9 @@ fn rewrite_hls_playlist(
             output.push_str(&session.register_child(child, port, false));
         }
         output.push('\n');
+        if output.len() > MAX_REWRITTEN_BYTES {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
     }
     if !content.ends_with('\n') && output.ends_with('\n') {
         output.pop();
@@ -918,8 +903,8 @@ fn rewrite_hls_uri_attributes(
     playlist_url: &Url,
     session: &ProxySession,
     port: u16,
-) -> Result<String, StatusCode> {
-    let mut output = String::with_capacity(line.len() + 64);
+    output: &mut String,
+) -> Result<(), StatusCode> {
     let mut cursor = 0usize;
     let bytes = line.as_bytes();
 
@@ -942,12 +927,15 @@ fn rewrite_hls_uri_attributes(
         let proxied = session.register_child(child, port, false);
         output.push_str(&line[cursor..value_start]);
         output.push_str(&proxied);
+        if output.len() > MAX_REWRITTEN_BYTES {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         output.push('"');
         cursor = value_end + 1;
     }
 
     output.push_str(&line[cursor..]);
-    Ok(output)
+    Ok(())
 }
 
 fn rewrite_dash_mpd(
@@ -961,6 +949,9 @@ fn rewrite_dash_mpd(
     let mut scope_bases: Vec<(&str, Url, Option<Url>)> = vec![("", mpd_url.clone(), None)];
 
     while let Some(rel_lt) = xml[cursor..].find('<') {
+        if output.len() > MAX_REWRITTEN_BYTES {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         let tag_start = cursor + rel_lt;
         let rest = &xml[tag_start..];
         if rest.starts_with("<!--") {
@@ -1018,27 +1009,28 @@ fn rewrite_dash_mpd(
 
         if local_name == "BaseURL" && !self_closing {
             let close_tag = format!("</{raw_name}>");
-            if let Some(close_rel) = xml[tag_end..].find(&close_tag) {
-                let value_end = tag_end + close_rel;
-                let raw = unescape_xml_entities(xml[tag_end..value_end].trim());
-                output.push_str(&xml[cursor..tag_end]);
-                if !raw.is_empty() {
-                    let inherited = scope_bases.last().map_or(mpd_url, |(_, url, _)| url);
-                    let child = resolve_and_validate_child(session, inherited, &raw, port)?;
-                    if let Some((_, _, active_base)) = scope_bases.last_mut() {
-                        active_base.get_or_insert_with(|| child.clone());
-                    }
-                    let proxied = if child.path().ends_with('/') {
-                        session.register_base_dir(child, port)
-                    } else {
-                        session.register_child(child, port, true)
-                    };
-                    output.push_str(&proxied);
+            let close_rel = xml[tag_end..]
+                .find(&close_tag)
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            let value_end = tag_end + close_rel;
+            let raw = unescape_xml_entities(xml[tag_end..value_end].trim());
+            output.push_str(&xml[cursor..tag_end]);
+            if !raw.is_empty() {
+                let inherited = scope_bases.last().map_or(mpd_url, |(_, url, _)| url);
+                let child = resolve_and_validate_child(session, inherited, &raw, port)?;
+                if let Some((_, _, active_base)) = scope_bases.last_mut() {
+                    active_base.get_or_insert_with(|| child.clone());
                 }
-                output.push_str(&close_tag);
-                cursor = value_end + close_tag.len();
-                continue;
+                let proxied = if child.path().ends_with('/') {
+                    session.register_base_dir(child, port)
+                } else {
+                    session.register_child(child, port, true)
+                };
+                output.push_str(&proxied);
             }
+            output.push_str(&close_tag);
+            cursor = value_end + close_tag.len();
+            continue;
         }
 
         let base = scope_bases.last().map_or(mpd_url, |(_, inherited, own)| {
@@ -1047,12 +1039,18 @@ fn rewrite_dash_mpd(
         output.push_str(&xml[cursor..tag_start]);
         rewrite_dash_url_attributes(&xml[tag_start..tag_end], base, session, port, &mut output)?;
         if !self_closing && !raw_name.is_empty() {
+            if scope_bases.len() > MAX_DASH_DEPTH {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
             scope_bases.push((raw_name, base.clone(), None));
         }
         cursor = tag_end;
     }
 
     output.push_str(&xml[cursor..]);
+    if output.len() > MAX_REWRITTEN_BYTES {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
     Ok(output)
 }
 
@@ -1114,18 +1112,25 @@ fn rewrite_dash_url_attributes(
             output.push_str(&session.register_child(child, port, true));
         }
         cursor = value.end();
+        if output.len() > MAX_REWRITTEN_BYTES {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
     }
     output.push_str(&tag[cursor..]);
     Ok(())
 }
 
-fn unescape_xml_entities(input: &str) -> String {
+fn unescape_xml_entities(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('&') {
+        return input.into();
+    }
     input
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .into()
 }
 
 fn escape_xml_attr(input: &str) -> String {

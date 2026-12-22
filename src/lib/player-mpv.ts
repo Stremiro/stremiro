@@ -141,7 +141,7 @@ export async function readPlaybackPositionProbe(
   checkEof = false,
 ): Promise<PlaybackPositionProbe> {
   try {
-    const { seekFailureWindowSecs, ...probe } = await invoke<
+    const probe = await invoke<
       Omit<PlaybackPositionProbe, 'seekFailed'> & { seekFailureWindowSecs: number | null }
     >('player_mpv_get_playback_position', {
       durationSecs,
@@ -150,11 +150,14 @@ export async function readPlaybackPositionProbe(
     });
     const seekFailed =
       seekTarget !== null &&
-      seekFailureWindowSecs !== null &&
+      probe.seekFailureWindowSecs !== null &&
       (seekTarget.failed === true ||
-        performance.now() - seekTarget.startedAt < seekFailureWindowSecs * 1000);
+        performance.now() - seekTarget.startedAt < probe.seekFailureWindowSecs * 1000);
     return {
-      ...probe,
+      timePos: probe.timePos,
+      bufferedAhead: probe.bufferedAhead,
+      prematureEof: probe.prematureEof,
+      eofReached: probe.eofReached,
       seekFailed,
       nearCompletion: !seekFailed && probe.nearCompletion,
       nextEpisodePrefetchDue: !seekFailed && probe.nextEpisodePrefetchDue,

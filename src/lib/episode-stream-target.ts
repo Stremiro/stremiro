@@ -1,10 +1,21 @@
-import type { Episode, TitleWatchProgress, WatchProgress } from '@/lib/api';
-import { nonBlank } from '@/lib/utils';
-
-type EpisodeCoordinates = Pick<
+import type {
   Episode,
-  'season' | 'episode' | 'streamLookupId' | 'streamSeason' | 'streamEpisode'
->;
+  EpisodeCoordinates,
+  MediaDetails,
+  TitleWatchProgress,
+  WatchProgress,
+} from '@/lib/api';
+
+export function episodesInSeason(
+  episodes: Episode[],
+  seasons: NonNullable<MediaDetails['seasons']>,
+  season: number | null,
+): Episode[] {
+  const range = seasons.find((entry) => entry.number === season);
+  if (!range) return [];
+  if (range.episodeCount === episodes.length) return episodes;
+  return episodes.slice(range.startIndex, range.startIndex + range.episodeCount);
+}
 
 export interface NextEpisodeStreamCoordinates {
   streamLookupId: string;
@@ -14,14 +25,11 @@ export interface NextEpisodeStreamCoordinates {
   absoluteEpisode: number;
 }
 
-export function buildEpisodeStreamTarget(
-  fallbackStreamId: string,
-  episode: EpisodeCoordinates,
-): NextEpisodeStreamCoordinates {
+export function buildEpisodeStreamTarget(episode: Episode): NextEpisodeStreamCoordinates {
   return {
-    streamLookupId: nonBlank(episode.streamLookupId) ?? fallbackStreamId,
-    streamSeason: episode.streamSeason ?? episode.season,
-    streamEpisode: episode.streamEpisode ?? episode.episode,
+    streamLookupId: episode.streamLookupId,
+    streamSeason: episode.streamSeason,
+    streamEpisode: episode.streamEpisode,
     absoluteSeason: episode.season,
     absoluteEpisode: episode.episode,
   };
@@ -29,7 +37,7 @@ export function buildEpisodeStreamTarget(
 
 /** Canonical `season`+`episode` match; undefined coordinates never match (episode numbers collide across seasons). */
 export function episodeMatchesCoordinates(
-  candidate: Pick<Episode, 'season' | 'episode'>,
+  candidate: EpisodeCoordinates,
   season: number | undefined,
   episode: number | undefined,
 ): boolean {

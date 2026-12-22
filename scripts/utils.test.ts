@@ -1,10 +1,11 @@
 import { expect, mock, test } from 'bun:test';
+import { focusedRowRange } from '../src/components/window-virtualized-stack';
 import type { KeyboardEvent } from 'react';
 import type { BootstrapSnapshot, MediaItem, UserList } from '../src/lib/api';
 import { api } from '../src/lib/api';
 import { handlePreviewInvoke as previewInvoke } from '../src/test/fixtures/preview-invoke';
-import { handleRovingGroupKeyDown } from '../src/lib/dom';
-import { resolvePlayerRouteMediaType } from '../src/lib/player-navigation';
+import { handleRovingGroupKeyDown, rovingListTarget } from '../src/lib/dom';
+import { buildDetailsRoute, resolvePlayerRouteMediaType } from '../src/lib/player-navigation';
 import { mediaTypeLabel, orderByIds } from '../src/lib/utils';
 
 test('orderByIds preserves row identity and duplicate, unknown, and omitted ID behavior', () => {
@@ -51,6 +52,7 @@ test('mediaTypeLabel titlecases addon-declared types', () => {
 });
 
 test('resolvePlayerRouteMediaType passes addon-declared types through', () => {
+  expect(buildDetailsRoute('Live/TV?#', 'a:b')).toBe('/details/live%2Ftv%3F%23/a%3Ab');
   expect(resolvePlayerRouteMediaType('Channel')).toBe('channel');
   expect(resolvePlayerRouteMediaType('movie')).toBe('movie');
   expect(resolvePlayerRouteMediaType('anime')).toBe('anime');
@@ -120,6 +122,26 @@ test('preview reports desktop-only actions as unavailable', async () => {
       (command) => expect(previewInvoke(command)).rejects.toThrow('unavailable in browser preview'),
     ),
   );
+});
+
+test('Virtual list navigation reaches unmounted ends and counts only focusable rows', () => {
+  const headers = new Set([0, 5]);
+  const target = (key: string, index: number) =>
+    rovingListTarget(
+      { key, nativeEvent: {}, preventDefault() {}, stopPropagation() {} } as KeyboardEvent,
+      index,
+      2_000,
+      (row) => !headers.has(row),
+    );
+  expect(target('End', 1)).toBe(1999);
+  expect(target('Home', 1999)).toBe(1);
+  expect(target('ArrowUp', 6)).toBe(4);
+  expect(target('PageDown', 1)).toBe(10);
+  expect(target('PageUp', 4)).toBe(1);
+  const range = { startIndex: 8, endIndex: 9, overscan: 1, count: 20 };
+  expect(focusedRowRange(range, 0)).toEqual([0, 1, 7, 8, 9, 10]);
+  expect(focusedRowRange(range, 10)).toEqual([7, 8, 9, 10, 11]);
+  expect(focusedRowRange(range, 19)).toEqual([7, 8, 9, 10, 18, 19]);
 });
 
 for (const role of ['radio', 'tab'] as const) {

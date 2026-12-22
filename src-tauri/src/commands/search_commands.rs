@@ -1,7 +1,8 @@
 use super::{
     addon_registry::{
         catalog_dedup_key, catalog_page_hash, collect_with_deadline, interleave_catalog_items,
-        BrowseCursorClaims, CatalogFetchPage, SearchSourceCursor, CATALOG_STRAGGLER_GRACE,
+        BrowseCursorClaims, CatalogFetchPage, CatalogFetchWindow, SearchSourceCursor,
+        CATALOG_STRAGGLER_GRACE,
     },
     config_store::AddonConfig,
     normalize_non_empty, normalize_query,
@@ -354,6 +355,14 @@ fn build_search_criteria(request: SearchCatalogRequest) -> Result<SearchCatalogC
 }
 
 pub(crate) fn normalize_search_text(value: &str) -> String {
+    let value = value.trim();
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+        && !value.contains("  ")
+    {
+        return value.to_ascii_lowercase();
+    }
     let mut normalized = String::with_capacity(value.len());
     let mut separator_pending = false;
     // NFD splits marks such as kana voicing off their letters; they must not split words.
@@ -411,23 +420,18 @@ const LOW_QUALITY_MARKERS: [&str; 8] = [
 /// later, 3 and 2 the same ending mid-word ("up" in "Upgrade"). A trailing plural
 /// or possessive "s" still counts as whole ("Aliens", "It's").
 fn phrase_tier(title: &str, phrase: &str) -> u8 {
-    std::iter::once(0)
-        .chain(title.match_indices(' ').map(|(index, _)| index + 1))
-        .filter_map(|start| {
-            let rest = title[start..].strip_prefix(phrase)?;
-            let whole = matches!(
-                rest.strip_prefix('s').unwrap_or(rest).chars().next(),
-                None | Some(' ')
-            );
-            Some(match (start == 0, whole) {
-                (true, true) => 5,
-                (false, true) => WHOLE_WORD_TIER,
-                (true, false) => 3,
-                (false, false) => 2,
-            })
-        })
-        .max()
-        .unwrap_or(0)
+    let mut partial = 0;
+    for start in std::iter::once(0).chain(title.match_indices(' ').map(|(index, _)| index + 1)) {
+        let Some(rest) = title[start..].strip_prefix(phrase) else {
+            continue;
+        };
+        let rest = rest.strip_prefix('s').unwrap_or(rest);
+        if rest.is_empty() || rest.starts_with(' ') {
+            return if start == 0 { 5 } else { WHOLE_WORD_TIER };
+        }
+        partial = partial.max(if start == 0 { 3 } else { 2 });
+    }
+    partial
 }
 
 fn search_tier(title: &str, title_without_article: &str, query: &str) -> u8 {
@@ -438,8 +442,10 @@ fn search_tier(title: &str, title_without_article: &str, query: &str) -> u8 {
     if title == query || title_without_article == query_without_article {
         return EXACT_TIER;
     }
-    let mut tier =
-        phrase_tier(title, query).max(phrase_tier(title_without_article, query_without_article));
+    let mut tier = phrase_tier(title, query);
+    if title.len() != title_without_article.len() || query.len() != query_without_article.len() {
+        tier = tier.max(phrase_tier(title_without_article, query_without_article));
+    }
     if tier < 2
         && query_without_article
             .split_whitespace()
@@ -510,10 +516,15 @@ fn rank_search_results(query: &str, items: Vec<MediaItem>) -> (Vec<MediaItem>, b
             normalize_search_text(&item.title)
         };
         let tier = relevance_tier(&title, item.primary_year);
-        let title_allowed = !LOW_QUALITY_MARKERS
-            .into_iter()
-            .zip(check_markers)
-            .any(|(marker, check)| check && phrase_tier(&title, marker) >= WHOLE_WORD_TIER);
+        let title_allowed =
+            !LOW_QUALITY_MARKERS
+                .into_iter()
+                .zip(check_markers)
+                .any(|(marker, check)| {
+                    check
+                        && title.contains(marker)
+                        && phrase_tier(&title, marker) >= WHOLE_WORD_TIER
+                });
         match positions.entry(catalog_dedup_key(&item.type_, &item.id)) {
             Entry::Occupied(entry) => {
                 // Keep source order, but retain the best-matching row and missing previews.
@@ -545,6 +556,7 @@ fn rank_search_results(query: &str, items: Vec<MediaItem>) -> (Vec<MediaItem>, b
             }
         }
     }
+    drop(positions);
     if normalized_query.is_empty() {
         return (unique.into_iter().map(|(item, ..)| item).collect(), false);
     }
@@ -576,7 +588,7 @@ fn rank_search_results(query: &str, items: Vec<MediaItem>) -> (Vec<MediaItem>, b
     if has_match {
         ranked.retain(is_match);
     }
-    ranked.sort_by_key(|(item, tier, provider_rank)| {
+    ranked.sort_by_cached_key(|(item, tier, provider_rank)| {
         (
             std::cmp::Reverse(item.matches_search_credit),
             std::cmp::Reverse(*tier),
@@ -693,13 +705,14 @@ async fn fetch_query_results_from_snapshot(
         }
         let needs_genres =
             !criteria.genres.is_empty() || criteria.media_type == Some(SearchMediaType::Anime);
-        if needs_genres && items.iter().any(|item| item.genres.is_none()) {
+        let missing_genres = needs_genres && items.iter().any(|item| item.genres.is_none());
+        if missing_genres {
             reuse_search_catalog_genres(&mut items, &criteria);
         }
         if criteria.year_range.is_active() {
             items.retain(|item| criteria.year_range.matches(item.primary_year));
         }
-        let unverified = if needs_genres && items.iter().any(|item| item.genres.is_none()) {
+        let unverified = if missing_genres {
             resolve_search_genres_for_query(
                 snapshot,
                 client,
@@ -779,6 +792,9 @@ fn reuse_search_catalog_genres(items: &mut [MediaItem], criteria: &SearchCatalog
                 .or_insert(index);
         }
     }
+    if known.is_empty() {
+        return;
+    }
     for index in 0..items.len() {
         let item = &items[index];
         if item.genres.is_none() && criteria.year_range.matches(item.primary_year) {
@@ -809,6 +825,9 @@ async fn resolve_search_genres_for_query(
     let needs_genres = |item: &MediaItem| {
         item.genres.is_none() && media_type.is_none_or(|type_| type_.matches_type(&item.type_))
     };
+    if !items.iter().any(needs_genres) {
+        return false;
+    }
     let normalized_query = query.map(normalize_search_text).filter(|q| !q.is_empty());
     let year_query = normalized_query
         .as_deref()
@@ -841,6 +860,7 @@ async fn resolve_search_genres_for_query(
         }
         groups[*position].2.push(&mut item.genres);
     }
+    drop(positions);
     if normalized_query.is_some() {
         groups.sort_by_key(|(priority, ..)| std::cmp::Reverse(*priority));
     }
@@ -853,7 +873,7 @@ async fn resolve_search_genres_for_query(
                 snapshot,
                 type_,
                 id,
-                Some(deadline),
+                super::addon_registry::MetaPreference::GenresBy(deadline),
             )
             .await
             {
@@ -936,20 +956,19 @@ async fn fetch_registry_browse_pages(
     media_type: SearchMediaType,
     catalog_id: &str,
     genres: &[Option<&str>],
-    skips: &[u32],
-    deadline: Option<tokio::time::Instant>,
+    skip: u32,
+    window: Option<&CatalogFetchWindow>,
 ) -> Vec<Result<CatalogFetchPage, String>> {
     let media_type = media_type.catalog_type();
-    let groups = skips
+    let groups = genres
         .iter()
-        .flat_map(|skip| genres.iter().map(move |genre| (*skip, *genre)))
-        .map(|(skip, genre)| {
-            let extras = catalog_browse_extras(genre, skip);
+        .map(|genre| {
+            let extras = catalog_browse_extras(*genre, skip);
             super::addon_registry::select_catalog_targets(snapshot, media_type, catalog_id, &extras)
-                .map(|targets| (targets, extras))
+                .map(|targets| (targets, skip))
         })
         .collect();
-    super::addon_registry::fetch_catalog_pages_for_target_groups(client, groups, deadline).await
+    super::addon_registry::fetch_catalog_pages_for_target_groups(client, groups, window).await
 }
 
 /// One first page per seed genre, sharing the captured registry and one fetch pool.
@@ -980,7 +999,7 @@ pub(super) async fn fetch_genre_catalog_pages(
         media_type,
         SearchFeed::Popular.cinemeta_catalog(),
         &genres,
-        &[0],
+        0,
         None,
     )
     .await
@@ -1002,15 +1021,15 @@ pub(super) async fn fetch_genre_catalog_pages(
     .collect())
 }
 
-async fn fetch_registry_browse_batches(
+async fn fetch_registry_browse_offset(
     snapshot: &[AddonConfig],
     client: &AddonResourceClient,
     media_type: SearchMediaType,
     catalog_id: &str,
     genres: &[String],
-    skips: &[u32],
-    deadline: Option<tokio::time::Instant>,
-) -> Vec<Result<CatalogFetchPage, String>> {
+    skip: u32,
+    window: Option<&CatalogFetchWindow>,
+) -> Result<CatalogFetchPage, String> {
     let genre_groups: Vec<_> = genres
         .iter()
         .map(|genre| Some(genre.as_str()))
@@ -1022,23 +1041,16 @@ async fn fetch_registry_browse_batches(
         media_type,
         catalog_id,
         &genre_groups,
-        skips,
-        deadline,
+        skip,
+        window,
     )
     .await;
-    let mut pages = pages.into_iter();
-    skips
-        .iter()
-        .map(|_| {
-            let pages: Vec<_> = pages.by_ref().take(genre_groups.len()).collect();
-            if deadline.is_some() {
-                if let Some(error) = pages.iter().find_map(|page| page.as_ref().err()) {
-                    return Err(error.clone());
-                }
-            }
-            super::addon_registry::merge_catalog_pages(pages, "Failed to load catalog.")
-        })
-        .collect()
+    if window.is_some() {
+        if let Some(error) = pages.iter().find_map(|page| page.as_ref().err()) {
+            return Err(error.clone());
+        }
+    }
+    super::addon_registry::merge_catalog_pages(pages, "Failed to load catalog.")
 }
 
 async fn fetch_browse_page(
@@ -1092,7 +1104,7 @@ async fn fetch_browse_page(
     let mut claims = HashMap::new();
     let mut next_skip = Some(skip);
     let mut skips = vec![skip];
-    let mut deadline = None;
+    let mut window = None;
     let mut stride = 0;
     let mut partial = false;
     let filtered = filter_type == SearchMediaType::Anime
@@ -1101,21 +1113,31 @@ async fn fetch_browse_page(
 
     'scan: loop {
         fetches += skips.len();
-        let pages = fetch_registry_browse_batches(
-            snapshot,
-            client,
-            media_type,
-            catalog_id,
-            catalog_genres,
-            &skips,
-            deadline,
-        )
-        .await;
-        for (skip, result) in skips.into_iter().zip(pages) {
+        let scan = window.as_ref();
+        let mut pages = Box::pin(
+            stream::iter(skips.iter().copied())
+                .map(|skip| async move {
+                    fetch_registry_browse_offset(
+                        snapshot,
+                        client,
+                        media_type,
+                        catalog_id,
+                        catalog_genres,
+                        skip,
+                        scan,
+                    )
+                    .await
+                })
+                .buffered(skips.len()),
+        );
+        for &skip in &skips {
             // Speculative offsets are consumed only along the confirmed cursor chain.
             if next_skip != Some(skip) {
                 break;
             }
+            let Some(result) = pages.next().await else {
+                break;
+            };
             let page = match result {
                 Ok(page) => page,
                 // Keep the catalog's cursor space on failure: fail an empty
@@ -1164,9 +1186,10 @@ async fn fetch_browse_page(
                 break 'scan;
             }
         }
-        let deadline =
-            *deadline.get_or_insert_with(|| tokio::time::Instant::now() + BROWSE_SCAN_BUDGET);
-        if fetches >= MAX_BROWSE_SOURCE_FETCHES || tokio::time::Instant::now() >= deadline {
+        // Drop speculative offsets when the provider's cursor diverges from the plan.
+        drop(pages);
+        let scan = window.get_or_insert_with(|| CatalogFetchWindow::new(BROWSE_SCAN_BUDGET));
+        if fetches >= MAX_BROWSE_SOURCE_FETCHES || scan.expired() {
             break;
         }
         let Some(next) = next_skip else { break };
@@ -1210,7 +1233,7 @@ async fn fetch_addon_browse_page(
             let extras = catalog_browse_extras(Some(genre), skip);
             let targets =
                 super::addon_registry::select_addon_catalog_targets(snapshot, &extras).ok()?;
-            Some(Ok((targets, extras)))
+            Some(Ok((targets, skip)))
         })
         .collect();
     // An empty source space is deterministic, not transient — exhaust the

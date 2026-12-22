@@ -1,5 +1,6 @@
 use super::history_helpers::{
-    WATCH_PROGRESS_FUTURE_SKEW_MS, WATCH_PROGRESS_MAX_RESUME_PROGRESS_RATIO,
+    build_history_key, history_storage_key, WATCH_PROGRESS_FUTURE_SKEW_MS,
+    WATCH_PROGRESS_MAX_RESUME_PROGRESS_RATIO,
 };
 use super::streaming_helpers::is_persistable_stream_key;
 use crate::commands::WatchProgress;
@@ -345,12 +346,49 @@ impl ResumeStore {
     }
 
     pub(crate) fn load_entries(&mut self) -> Result<Vec<(String, WatchProgress)>, String> {
-        query_progress_rows(
-            &self.connection,
-            "ORDER BY last_watched DESC, history_key DESC",
+        query_progress_rows(&self.connection, "", [], "")
+    }
+
+    /// Move old raw-key aliases before the first live write can overwrite them.
+    pub(super) fn rekey_legacy_episode_aliases(&mut self) -> Result<(), String> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let aliases = query_progress_rows(
+            &transaction,
+            "WHERE media_type IN ('series', 'anime') AND history_key GLOB 'series:*'
+               AND (COALESCE(absolute_season, season) IS NOT season
+                    OR COALESCE(absolute_episode, episode) IS NOT episode)",
             [],
-            "",
-        )
+            " episode alias",
+        )?;
+        for (old_key, row) in aliases {
+            if old_key != build_history_key(&row.type_, &row.id, row.season, row.episode) {
+                continue;
+            }
+            let key = history_storage_key(&row);
+            if key == old_key {
+                continue;
+            }
+            let moved = transaction
+                .execute(
+                    "UPDATE OR IGNORE watch_progress SET history_key = ?2 WHERE history_key = ?1",
+                    params![old_key, key],
+                )
+                .map_err(|error| format!("Failed to rekey playback episode: {error}"))?;
+            if moved == 0 {
+                // A previous app version can write the same alias again after a downgrade.
+                upsert_progress_tx(&transaction, &key, &row)?;
+                transaction
+                    .execute(
+                        "DELETE FROM watch_progress WHERE history_key = ?1",
+                        [&old_key],
+                    )
+                    .map_err(|error| format!("Failed to remove duplicate episode key: {error}"))?;
+            }
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     pub(crate) fn load_continue_watching_dismissals(
@@ -403,8 +441,7 @@ impl ResumeStore {
                     SELECT 1 FROM hidden
                     WHERE hidden.media_type = watch_progress.media_type
                       AND hidden.media_id = watch_progress.media_id
-                 )
-                 ORDER BY last_watched DESC, history_key DESC"
+                 )"
             ),
             params![terminal_status_ids],
             "",
@@ -685,15 +722,14 @@ impl ResumeStore {
                 .map_err(|error| format!("Failed to encode playback resume media ids: {error}"))?;
             return query_progress_rows(
                 &self.connection,
-                "WHERE media_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY last_watched DESC, history_key DESC",
+                "WHERE media_id IN (SELECT value FROM json_each(?1))",
                 params![ids],
                 " media-id",
             );
         };
         query_progress_rows(
             &self.connection,
-            "WHERE media_id = ?1 ORDER BY last_watched DESC, history_key DESC",
+            "WHERE media_id = ?1",
             params![media_id],
             " media-id",
         )
@@ -706,7 +742,7 @@ impl ResumeStore {
     ) -> Result<Vec<(String, WatchProgress)>, String> {
         query_progress_rows(
             &self.connection,
-            "WHERE media_type = ?1 AND media_id = ?2 ORDER BY last_watched DESC, history_key DESC",
+            "WHERE media_type = ?1 AND media_id = ?2",
             params![media_type, media_id],
             " title",
         )
@@ -725,8 +761,7 @@ impl ResumeStore {
             &self.connection,
             "WHERE media_type = ?1 AND media_id = ?2
                AND (season = ?3 OR absolute_season = ?3)
-               AND (episode = ?4 OR absolute_episode = ?4)
-             ORDER BY last_watched DESC, history_key DESC",
+               AND (episode = ?4 OR absolute_episode = ?4)",
             params![media_type, media_id, season, episode],
             " episode",
         )
@@ -1047,15 +1082,17 @@ fn upsert_progress_tx(
     Ok(upsert_progress_stmt(&mut statement, key, progress)? > 0)
 }
 
-/// Shared prepare+collect for `WATCH_PROGRESS_SELECT` reads; `op` is spliced into error messages.
+/// Preserve the tie order used by resume and donor selection across all row reads.
 fn query_progress_rows(
     connection: &Connection,
-    sql: &str,
+    filter: &str,
     params: impl rusqlite::Params,
     op: &str,
 ) -> Result<Vec<(String, WatchProgress)>, String> {
     let mut statement = connection
-        .prepare_cached(&format!("{WATCH_PROGRESS_SELECT} {sql}"))
+        .prepare_cached(&format!(
+            "{WATCH_PROGRESS_SELECT} {filter} ORDER BY last_watched DESC, history_key DESC"
+        ))
         .map_err(|error| format!("Failed to prepare playback resume{op} read: {}", error))?;
 
     let mut rows = statement

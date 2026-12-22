@@ -362,11 +362,11 @@ impl ReleaseNotesCacheEntry {
         }
     }
 
-    fn result(&self) -> Result<Option<AppUpdateMetadata>, String> {
+    fn into_result(self) -> Result<Option<AppUpdateMetadata>, String> {
         match self {
-            Self::Found(metadata) => Ok(Some(metadata.clone())),
+            Self::Found(metadata) => Ok(Some(metadata)),
             Self::Missing => Ok(None),
-            Self::Failed { message, .. } => Err((*message).to_string()),
+            Self::Failed { message, .. } => Err(message.to_string()),
         }
     }
 
@@ -517,20 +517,18 @@ pub async fn get_app_release_notes(version: String) -> Result<Option<AppUpdateMe
         return Err("Invalid application release version.".to_string());
     }
 
+    if let Some(entry) = RELEASE_NOTES_CACHE.get(&version) {
+        return entry.into_result();
+    }
     let key_lock = RELEASE_NOTES_IN_FLIGHT.claim(&version);
     let _fetch_permit = key_lock.lock().await;
-    if let Some(result) = RELEASE_NOTES_CACHE
-        .get(&version)
-        .as_ref()
-        .map(ReleaseNotesCacheEntry::result)
-    {
-        result
-    } else {
-        let entry = fetch_app_release_notes(&version).await;
-        let result = entry.result();
-        RELEASE_NOTES_CACHE.put_for(&version, entry.clone(), entry.ttl(), || true);
-        result
+    // A concurrent miss may have filled the cache while we waited.
+    if let Some(entry) = RELEASE_NOTES_CACHE.get(&version) {
+        return entry.into_result();
     }
+    let entry = fetch_app_release_notes(&version).await;
+    RELEASE_NOTES_CACHE.put_for(&version, entry.clone(), entry.ttl(), || true);
+    entry.into_result()
 }
 
 #[command]

@@ -8,7 +8,8 @@ use super::config_store::{
     save_profile_preferences_to_store, save_stream_selector_preferences_to_store, AddonConfig,
     AppUiPreferences, ProfilePreferences, StreamSelectorPreferences,
 };
-use super::history_helpers::{build_history_key, resume_rows, sanitize_watch_progress};
+use super::history_helpers::{history_storage_key, resume_rows, sanitize_watch_progress};
+use super::language::normalize_language_token;
 use super::library_commands::MAX_LIBRARY_ITEMS;
 use super::list_helpers::{
     list_item_store_key, list_meta_key, load_list, load_lists_order, normalize_list_icon,
@@ -16,8 +17,7 @@ use super::list_helpers::{
     MAX_LISTS, MAX_LIST_ITEMS,
 };
 use super::playback_preferences_commands::{
-    read_playback_language_preferences_from_store, sanitize_language_pref,
-    write_playback_language_preferences,
+    read_playback_language_preferences_from_store, write_playback_language_preferences,
 };
 use super::playback_state::{PlaybackLanguagePreferencesSnapshot, PlaybackStateService};
 use super::resume_store::{
@@ -170,7 +170,14 @@ impl std::io::Write for BackupWriter {
 
 fn serialize_backup(export: &impl Serialize) -> Result<Vec<u8>, BackupError> {
     let mut writer = BackupWriter::default();
-    if let Err(error) = serde_json::to_writer_pretty(&mut writer, export) {
+    let mut result = serde_json::to_writer_pretty(&mut writer, export);
+    if writer.len > MAX_IMPORT_BYTES {
+        // Reuse the bounded buffer when indentation alone may exceed the import limit.
+        writer.bytes.clear();
+        writer.len = 0;
+        result = serde_json::to_writer(&mut writer, export);
+    }
+    if let Err(error) = result {
         validate_backup_size(writer.len)?;
         return Err(error.to_string().into());
     }
@@ -432,11 +439,11 @@ fn import_settings(
         write_playback_language_preferences(
             &store,
             &PlaybackLanguagePreferences {
-                preferred_audio_language: sanitize_language_pref(
+                preferred_audio_language: normalize_language_token(
                     preferences.preferred_audio_language.as_deref(),
                     false,
                 ),
-                preferred_subtitle_language: sanitize_language_pref(
+                preferred_subtitle_language: normalize_language_token(
                     preferences.preferred_subtitle_language.as_deref(),
                     true,
                 ),
@@ -462,7 +469,7 @@ fn import_settings(
     Ok((addons_imported, restored || titles_imported > 0))
 }
 
-/// Serialises all persisted user data to pretty-printed JSON for a file download.
+/// Serialises all persisted user data to JSON for a file download.
 /// Internal helper — only the file-path command wrappers call it; not IPC surface.
 async fn export_app_data(
     app: AppHandle,
@@ -712,12 +719,7 @@ fn import_app_data_entries(
             continue;
         };
         remap_imported_history_source(&mut sanitized, &addons.source_ids);
-        let key = build_history_key(
-            &sanitized.type_,
-            &sanitized.id,
-            sanitized.season,
-            sanitized.episode,
-        );
+        let key = history_storage_key(&sanitized);
         history_entries.push((key, sanitized));
     }
     let dismissals = export
@@ -1078,6 +1080,17 @@ mod tests {
         let expected = validate_backup_size(MAX_IMPORT_BYTES + 1).unwrap_err();
         assert_eq!(error.kind, expected.kind);
         assert_eq!(error.message, expected.message);
+    }
+
+    #[test]
+    fn backup_at_byte_limit_round_trips_without_indentation() {
+        let mut value = json!({"version": 1, "library": [{"title": ""}]});
+        let padding = MAX_IMPORT_BYTES - serde_json::to_vec(&value).unwrap().len();
+        value["library"][0]["title"] = "a".repeat(padding).into();
+        let bytes = serialize_backup(&value).unwrap();
+        assert_eq!(bytes.len(), MAX_IMPORT_BYTES);
+        let parsed = parse_backup_payload(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(parsed.library[0], value["library"][0]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { toLocalDate } from '@/lib/schedule-dates';
+import { useQuery } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
+import { useEpisodeArtwork } from '@/hooks/use-episode-artwork';
 import {
   lazy,
   Suspense,
@@ -29,14 +29,11 @@ import {
   CHROME_EXIT_TIMING_CLASS,
 } from '@/components/player-chrome-styles';
 import { PlayerOsdOverlay } from '@/components/player-osd-overlay';
+import { StreamSelector } from '@/components/stream-selector';
 import { PlayerEdgeProgress, PlayerProgressBar } from '@/components/player-progress-bar';
 import { PlayerPipChrome } from '@/components/player-pip-chrome';
 import { AudioTrackSelector, SubtitleTrackSelector } from '@/components/player-track-selectors';
-import {
-  panelChunks,
-  warmPlayerEpisodesPanelChunk,
-  warmStreamSelectorChunk,
-} from '@/lib/route-chunks';
+import { panelChunks, warmPlayerEpisodesPanelChunk } from '@/lib/route-chunks';
 import {
   PlayerEndCard,
   PlayerErrorOverlay,
@@ -131,7 +128,7 @@ import {
   shouldIgnorePlayerSurfaceInteraction,
 } from '@/lib/player-dom';
 import { mpvCommand, setMpvProperty } from '@/lib/player-mpv';
-import { isNearMediaEnd, SKIP_SEGMENT_LABELS } from '@/lib/player-skip';
+import { findSkipSegment, isNearMediaEnd, SKIP_SEGMENT_LABELS } from '@/lib/player-skip';
 import {
   clearPlayerLoading,
   expandedSessionState,
@@ -142,7 +139,6 @@ import {
 import { trackDisplayLabel } from '@/lib/player-track-utils';
 import {
   detailsQueryKey,
-  invalidatePlaybackHistoryQueries,
   DETAILS_GC_TIME_MS,
   placeholderWhileKeyPrefixMatches,
   SKIP_TIMES_EMPTY_STALE_TIME_MS,
@@ -244,7 +240,6 @@ function ExpandHeroSplash({
 const NEXT_EPISODE_AUTO_RESOLVE_TIMEOUT_MS = 12_000;
 // Remaining seconds that count as credits when SkipDB has no tail segment.
 const CREDITS_NEXT_EPISODE_LEAD_SECS = 30;
-const LazyStreamSelector = lazy(panelChunks.streamSelector);
 const LazyPlayerEpisodesPanel = lazy(panelChunks.playerEpisodesPanel);
 
 // An estimated intro skip is offered only over the opening stretch, never auto-applied.
@@ -354,7 +349,6 @@ export function Player() {
   const {
     activeStreamUrl,
     activeStreamKey,
-    setActiveStreamUrl,
     activeStreamSourceIdRef,
     activeStreamSourceNameRef,
     activeStreamFamilyRef,
@@ -370,7 +364,26 @@ export function Player() {
     useAppUiPreferences(selectPlayerPreferences);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [duration, setDuration] = useState(0);
+  const [timeline, setTimeline] = useState<{
+    key: string;
+    duration: number;
+    skipSecs: number;
+  } | null>(null);
+  const currentTimeline = timeline?.key === activeStreamLoadKey ? timeline : null;
+  const duration = currentTimeline?.duration ?? 0;
+  // Keep the first whole-second SkipDB lookup stable as mpv refines this load's duration.
+  const setDuration = (seconds: number) => {
+    setTimeline((previous) => {
+      if (seconds <= 0) return null;
+      const sameLoad = previous?.key === activeStreamLoadKey;
+      if (sameLoad && previous.duration === seconds) return previous;
+      return {
+        key: activeStreamLoadKey,
+        duration: seconds,
+        skipSecs: (sameLoad && previous.skipSecs) || Math.round(seconds),
+      };
+    });
+  };
   const [showControls, setShowControls] = useState(false);
   const [openSettingsMenu, setOpenSettingsMenu] = useState<'audio' | 'subtitles' | 'speed' | null>(
     null,
@@ -467,7 +480,6 @@ export function Player() {
   const autoResolveGenRef = useRef(0);
   /** True when the selector paused live playback — a dismiss resumes it. */
   const resumeAfterSelectorDismissRef = useRef(false);
-  const selectorCommittedReloadRef = useRef<{ state: unknown; url: string } | null>(null);
   const manualSelectionGenerationRef = useRef<number | null>(null);
   const errorRef = useRef<string | null>(error);
   const recoverableStreamErrorRef = useRef<string | null>(null);
@@ -613,7 +625,7 @@ export function Player() {
     null;
 
   const isSeriesLike = isSeriesLikeMediaType(effectiveResolveMediaType);
-  const localToday = toLocalDate(useLocalDay()).toString();
+  const localToday = useLocalDay().date.toString();
   const episodeNavigationScopeKey = [
     ...detailsQueryKey(effectiveResolveMediaType, id),
     'episode-navigation',
@@ -637,11 +649,6 @@ export function Player() {
   });
   const previousEpisode = episodeNavigation?.previous;
   const nextEpisode = episodeNavigation?.next;
-
-  const currentEpisodeStream =
-    currentEpisode && type && id
-      ? buildEpisodeStreamTarget(routeStreamLookupId || details?.imdbId || id, currentEpisode)
-      : null;
 
   // -- Skip Times --
   // SkipDB keys on IMDb id; anime-history `kitsu:` ids carry no anchor and return no segments.
@@ -672,23 +679,10 @@ export function Player() {
   };
   const resolvedAbsoluteSeason = currentEpisode?.season ?? routeAbsoluteSeason;
   const resolvedAbsoluteEpisode = currentEpisode?.episode ?? routeAbsoluteEpisode;
-  const resolvedStreamSeason =
-    routeStreamSeason ?? currentEpisodeStream?.streamSeason ?? routeSeason;
-  const resolvedStreamEpisode =
-    routeStreamEpisode ?? currentEpisodeStream?.streamEpisode ?? routeEpisode;
-  // Latch the first duration per stream — mpv refines it mid-play and each new second would refetch skip times.
-  const [skipDurationLatch, setSkipDurationLatch] = useState<{
-    url: string | undefined;
-    secs: number;
-  } | null>(null);
-  if (duration <= 0) {
-    if (skipDurationLatch) setSkipDurationLatch(null);
-  } else if (!skipDurationLatch) {
-    setSkipDurationLatch({ url: activeStreamUrl, secs: Math.round(duration) });
-  }
-  const skipTimesDurationSecs =
-    skipDurationLatch?.url === activeStreamUrl ? skipDurationLatch?.secs : undefined;
-  const skipTimesStreamLookupId = routeStreamLookupId || currentEpisodeStream?.streamLookupId;
+  const resolvedStreamSeason = routeStreamSeason ?? currentEpisode?.streamSeason ?? routeSeason;
+  const resolvedStreamEpisode = routeStreamEpisode ?? currentEpisode?.streamEpisode ?? routeEpisode;
+  const skipTimesDurationSecs = currentTimeline?.skipSecs || undefined;
+  const episodeStreamLookupId = routeStreamLookupId || currentEpisode?.streamLookupId;
   const skipTimesEnabled =
     !!type &&
     !!id &&
@@ -700,7 +694,7 @@ export function Player() {
         resolvedAbsoluteSeason !== undefined &&
         resolvedAbsoluteEpisode !== undefined));
 
-  const { data: skipTimes } = useQuery<SkipTimesResult>({
+  const { data: skipTimesData } = useQuery<SkipTimesResult>({
     // SkipDB shifts segments to fit the reported duration, so the key buckets by it.
     queryKey: [
       'skip-times',
@@ -711,7 +705,7 @@ export function Player() {
       resolvedStreamSeason,
       resolvedStreamEpisode,
       details?.imdbId ?? '',
-      skipTimesStreamLookupId ?? '',
+      episodeStreamLookupId ?? '',
       skipTimesDurationSecs ?? 0,
     ],
     queryFn: () =>
@@ -719,7 +713,7 @@ export function Player() {
         mediaType: effectiveResolveMediaType,
         id: id!,
         imdbId: details?.imdbId,
-        streamLookupId: skipTimesStreamLookupId,
+        streamLookupId: episodeStreamLookupId,
         season: resolvedAbsoluteSeason,
         episode: resolvedAbsoluteEpisode,
         streamSeason: resolvedStreamSeason,
@@ -733,6 +727,7 @@ export function Player() {
     retry: 1,
   });
 
+  const skipTimes = skipTimesEnabled ? skipTimesData : undefined;
   const skipSegments = skipTimes?.segments ?? EMPTY_SKIP_SEGMENTS;
 
   // -- Derived State --
@@ -758,8 +753,7 @@ export function Player() {
       : (seasons.find((s) => s.number === resolvedAbsoluteSeason)?.episodeCount ?? 0);
 
   const detailsImdbId = details?.imdbId;
-  const streamLookupId =
-    routeStreamLookupId || currentEpisodeStream?.streamLookupId || detailsImdbId || id;
+  const streamLookupId = episodeStreamLookupId || detailsImdbId || id;
   // A `kitsu:` seed resolving to `tt` must save the richer id — the backend rejects non-`tt` anchors.
   useEffect(() => {
     streamLookupIdRef.current = streamLookupId;
@@ -773,7 +767,7 @@ export function Player() {
       ((resolvedAbsoluteEpisode !== undefined || resolvedAbsoluteSeason !== undefined) &&
         routeStreamSeason === undefined &&
         routeStreamEpisode === undefined &&
-        !currentEpisodeStream));
+        !currentEpisode));
 
   const resumesFromStartTime = startTime !== undefined && startTime >= MIN_RESUME_POSITION_SECS;
   const openingSelectedStream = openingStreamName && activeStreamKey === routeSelectedStreamKey;
@@ -799,8 +793,7 @@ export function Player() {
     hasSkipSegments ? clock.subscribe : subscribeWhileHidden,
     () => {
       if (!hasSkipSegments) return null;
-      const time = clock.getSnapshot();
-      return skipSegments.find((seg) => time >= seg.start_time - 1 && time < seg.end_time) ?? null;
+      return findSkipSegment(skipSegments, clock.getSnapshot(), 1);
     },
   );
   const hasActiveSkipSegmentStarted = useSyncExternalStore(
@@ -858,7 +851,6 @@ export function Player() {
   );
   useDocumentTitle(`${title}${currentEpisodeLabel ? ` · ${currentEpisodeLabel}` : ''}`, isExpanded);
 
-  const queryClient = useQueryClient();
   const playbackLanguagePreferencesRef = useRef<PlaybackLanguagePreferences>({});
   const saveProgressRef = useRef<
     ReturnType<typeof usePlaybackProgressPersistence>['saveProgress'] | undefined
@@ -943,25 +935,19 @@ export function Player() {
     saveProgressRef.current = saveProgress;
   }, [playbackLanguagePreferences, saveProgress]);
 
-  // Invalidate after the save so Continue Watching refetches the final position;
-  // overlapping flushes dedupe in the save queue. Capped at 2s — a slow save still lands after.
-  const flushPlaybackBeforeNavigation = useCallback(async () => {
-    const flush = Promise.resolve(saveProgressRef.current?.()).then(() =>
-      invalidatePlaybackHistoryQueries(queryClient, id),
-    );
-    // A slow save must still invalidate after it lands.
-    await withTimeout(flush, 2000, () => undefined);
-  }, [id, queryClient]);
+  const flushPlaybackBeforeNavigation = useCallback(() => {
+    void saveProgressRef.current?.({ refreshCollections: true });
+  }, []);
 
-  const navigationGuardEnabled = !!type && !!id && !!activeStreamUrl;
+  const navigationGuardEnabled = !!type && !!activeStreamUrl;
 
   // Single exit flush for session close, remount, and stream teardown — reads the latest save via ref.
   useEffect(() => {
-    if (!navigationGuardEnabled) return;
+    if (!id || !navigationGuardEnabled) return;
     return () => {
-      void flushPlaybackBeforeNavigation();
+      flushPlaybackBeforeNavigation();
     };
-  }, [navigationGuardEnabled, flushPlaybackBeforeNavigation]);
+  }, [id, navigationGuardEnabled, flushPlaybackBeforeNavigation]);
 
   const handleUserSeek = () => {
     seekRetryAttemptedRef.current = false;
@@ -1145,8 +1131,6 @@ export function Player() {
   };
 
   const openPreparedStreamSelector = (nextTarget: SelectedEpisodeStreamTarget | null) => {
-    warmStreamSelectorChunk();
-    selectorCommittedReloadRef.current = null;
     selectorOpenRequestIdRef.current += 1;
     clearNextEpisodeRequest();
     setStreamSelectorState({
@@ -1268,28 +1252,17 @@ export function Player() {
     }
   }, [hasEnded, isResolving, isPlaying]);
 
-  useEffect(() => {
-    const committed = selectorCommittedReloadRef.current;
-    if (!committed || committed.state === session?.state) return;
-    selectorCommittedReloadRef.current = null;
-    // A changed route seed already drops the native URL; a retained one (same stream picked) must reload.
-    if (activeStreamUrl === committed.url) setActiveStreamUrl(undefined);
-  }, [activeStreamUrl, session?.state, setActiveStreamUrl]);
-
   const prepareForPlayerNavigation = (flushProgress = true) => {
     resumeAfterSelectorDismissRef.current = false;
     prepareForInternalPlayerNavigation();
     setShowControls(true);
     setShowEpisodes(false);
     // Synchronous progress snapshot; also covers same-session stream picks that skip the exit guard.
-    if (flushProgress) void flushPlaybackBeforeNavigation();
+    if (flushProgress) flushPlaybackBeforeNavigation();
   };
 
   const prepareForSelectorNavigation = () => {
     trayPause.publish(false);
-    selectorCommittedReloadRef.current = activeStreamUrl
-      ? { state: session?.state, url: activeStreamUrl }
-      : null;
     prepareForPlayerNavigation();
   };
 
@@ -1373,7 +1346,7 @@ export function Player() {
         selectorOpenRequestIdRef.current += 1;
         clearNextEpisodeRequest();
       }
-      void flushPlaybackBeforeNavigation();
+      flushPlaybackBeforeNavigation();
     }
   }, [clearNextEpisodeRequest, flushPlaybackBeforeNavigation, isExpanded]);
 
@@ -1384,7 +1357,7 @@ export function Player() {
     void saveProgressRef.current?.({ completed: ended });
     if (!ended) return;
     setIsPlaying(false);
-    void flushPlaybackBeforeNavigation();
+    flushPlaybackBeforeNavigation();
     // Pin chrome for the EOF card — isPlayingRef can read stale-true here, so drive controls directly.
     clearControlsAutoHide();
     setShowControls(true);
@@ -1552,6 +1525,13 @@ export function Player() {
     return isTerminalEof() ? restartPlayback() : mpvCommand({ kind: 'togglePause' });
   };
 
+  const currentCoordinates = {
+    absoluteSeason: resolvedAbsoluteSeason,
+    absoluteEpisode: resolvedAbsoluteEpisode,
+    streamSeason: resolvedStreamSeason,
+    streamEpisode: resolvedStreamEpisode,
+  };
+
   const openStreamSelectorForEpisode = (
     selectedEpisode: Episode,
     options?: {
@@ -1572,15 +1552,10 @@ export function Player() {
       setIsPlaying(false);
     }
 
-    const target = buildEpisodeStreamTarget(streamLookupId || id, selectedEpisode);
+    const target = buildEpisodeStreamTarget(selectedEpisode);
 
     // The resume lookup is advisory for a different episode only — a same-episode pick reads the live clock.
-    const targetsCurrentEpisode = sameEpisodeCoordinates(target, {
-      absoluteSeason: resolvedAbsoluteSeason,
-      absoluteEpisode: resolvedAbsoluteEpisode,
-      streamSeason: resolvedStreamSeason,
-      streamEpisode: resolvedStreamEpisode,
-    });
+    const targetsCurrentEpisode = sameEpisodeCoordinates(target, currentCoordinates);
 
     // Open immediately — the advisory lookup fills startTime behind the dialog before any pick.
     openPreparedStreamSelector(target);
@@ -1628,15 +1603,11 @@ export function Player() {
   // Prefetch and advance share the same source hints and cache key.
   const resolveEpisodeStream = useCallback(
     (ep: Episode, mediaId: string, signal?: AbortSignal) => {
-      const target = buildEpisodeStreamTarget(streamLookupId || mediaId, ep);
+      const target = buildEpisodeStreamTarget(ep);
       const request: PlayerStreamRequest = {
         mediaType: effectiveResolveMediaType,
         mediaId,
-        streamLookupId: target.streamLookupId,
-        streamSeason: target.streamSeason,
-        streamEpisode: target.streamEpisode,
-        absoluteSeason: target.absoluteSeason,
-        absoluteEpisode: target.absoluteEpisode,
+        ...target,
         title: rankingTitle,
       };
       return {
@@ -1660,7 +1631,6 @@ export function Player() {
       activeStreamSourceNameRef,
       effectiveResolveMediaType,
       rankingTitle,
-      streamLookupId,
     ],
   );
 
@@ -1738,6 +1708,10 @@ export function Player() {
   const eofCardOpen = eofGate && !panelsOwnSurface;
   const showUpNextCard = eofCardOpen && !!nextEpisode;
   const showEndCard = eofCardOpen && !nextEpisode;
+  const episodeArtwork = useEpisodeArtwork(
+    details,
+    isExpanded && (showEpisodes || showUpNextCard || showEndCard),
+  );
   useEffect(() => {
     setEofAutoPlayCancelled(false);
   }, [
@@ -2312,27 +2286,6 @@ export function Player() {
   };
 
   // -- Render Logic --
-  const selectorAbsoluteSeason =
-    selectedEpisodeStreamTarget?.absoluteSeason ?? resolvedAbsoluteSeason;
-  const selectorAbsoluteEpisode =
-    selectedEpisodeStreamTarget?.absoluteEpisode ?? resolvedAbsoluteEpisode;
-  const selectorStreamLookupId = selectedEpisodeStreamTarget?.streamLookupId ?? streamLookupId;
-  const selectorStreamSeason = selectedEpisodeStreamTarget?.streamSeason ?? resolvedStreamSeason;
-  const selectorStreamEpisode = selectedEpisodeStreamTarget?.streamEpisode ?? resolvedStreamEpisode;
-  const isSelectorForCurrentEpisode = sameEpisodeCoordinates(
-    {
-      absoluteSeason: selectorAbsoluteSeason,
-      absoluteEpisode: selectorAbsoluteEpisode,
-      streamSeason: selectorStreamSeason,
-      streamEpisode: selectorStreamEpisode,
-    },
-    {
-      absoluteSeason: resolvedAbsoluteSeason,
-      absoluteEpisode: resolvedAbsoluteEpisode,
-      streamSeason: resolvedStreamSeason,
-      streamEpisode: resolvedStreamEpisode,
-    },
-  );
   // At EOF a resume press would just re-hit EOF; only subscribe while paused in expanded mode.
   const canCheckEndOfStream = !isPlaying && isExpanded && !isPip && duration > 0;
   const atEndOfStream = useSyncExternalStore(
@@ -2348,23 +2301,6 @@ export function Player() {
     !idleOverlayVisible &&
     playbackIntact &&
     !panelsOwnSurface;
-  const selectorEpisode = findEpisodeByCoordinates(
-    details?.episodes,
-    selectorAbsoluteSeason,
-    selectorAbsoluteEpisode,
-  );
-  const hideSelectorSpoiler = Boolean(
-    selectorEpisode &&
-    isEpisodeSpoiler(
-      selectorEpisode,
-      appUiPreferences.spoilerProtection,
-      titleWatchProgress?.watchedEpisodeCeiling,
-      id
-        ? episodeProgress?.[episodeProgressKey(id, selectorEpisode.season, selectorEpisode.episode)]
-        : undefined,
-      isSelectorForCurrentEpisode,
-    ),
-  );
   // Held a beat past the flag so the loading card dissolves out.
   const startupLoading = isLoading || isResolving || (isBuffering && !hasPlaybackAdvanced);
   const [loadingProgress, setLoadingProgress] = useState({
@@ -2453,56 +2389,73 @@ export function Player() {
     150,
   );
   const centerStatusVisible = loadingOverlay.mounted || bufferingOverlay.mounted || !!error;
-  const selectorTarget: StreamSelectorTarget = {
-    type: effectiveResolveMediaType,
-    // The render gate below refuses to mount without a truthy id.
-    id: id ?? '',
-    streamId: selectorStreamLookupId,
-    season: selectorStreamSeason,
-    episode: selectorStreamEpisode,
-    absoluteSeason: selectorAbsoluteSeason,
-    absoluteEpisode: selectorAbsoluteEpisode,
-    title: rankingTitle,
-    episodeTitle: selectorEpisode
-      ? getEpisodeTitle(
-          hideSelectorSpoiler ? undefined : selectorEpisode.title,
-          selectorEpisode.episode,
-        )
-      : undefined,
-    targetMasked: hideSelectorSpoiler,
-    overview: hideSelectorSpoiler
-      ? details?.description
-      : selectorEpisode?.overview || details?.description,
-    poster,
-    backdrop,
-    logo,
-    episodes: details?.episodes,
-    from,
-    originFrom,
-  };
+  // Keep the selector mounted through its exit animation on either surface.
+  let streamSelectorNode = null;
+  if (streamSelectorState.mounted && type && id) {
+    const coordinates = selectedEpisodeStreamTarget ?? currentCoordinates;
+    const isSelectorForCurrentEpisode = sameEpisodeCoordinates(coordinates, currentCoordinates);
+    const selectorEpisode = findEpisodeByCoordinates(
+      details?.episodes,
+      coordinates.absoluteSeason,
+      coordinates.absoluteEpisode,
+    );
+    const hideSelectorSpoiler = Boolean(
+      selectorEpisode &&
+      isEpisodeSpoiler(
+        selectorEpisode,
+        appUiPreferences.spoilerProtection,
+        titleWatchProgress?.watchedEpisodeCeiling,
+        episodeProgress?.[episodeProgressKey(id, selectorEpisode.season, selectorEpisode.episode)],
+        isSelectorForCurrentEpisode,
+      ),
+    );
+    const selectorTarget: StreamSelectorTarget = {
+      type: effectiveResolveMediaType,
+      id,
+      streamId: selectedEpisodeStreamTarget?.streamLookupId ?? streamLookupId,
+      season: coordinates.streamSeason,
+      episode: coordinates.streamEpisode,
+      absoluteSeason: coordinates.absoluteSeason,
+      absoluteEpisode: coordinates.absoluteEpisode,
+      title: rankingTitle,
+      episodeTitle: selectorEpisode
+        ? getEpisodeTitle(
+            hideSelectorSpoiler ? undefined : selectorEpisode.title,
+            selectorEpisode.episode,
+          )
+        : undefined,
+      targetMasked: hideSelectorSpoiler,
+      overview: hideSelectorSpoiler
+        ? details?.description
+        : selectorEpisode?.overview || details?.description,
+      poster,
+      backdrop,
+      logo,
+      episodes: details?.episodes,
+      from,
+      originFrom,
+    };
 
-  // The selector portals over either surface; `mounted` (not `open`) gates the tree so the exit animation plays.
-  const streamSelectorNode =
-    streamSelectorState.mounted && type && id ? (
-      <Suspense fallback={null}>
-        <LazyStreamSelector
-          open={showStreamSelector}
-          onClose={closeStreamSelector}
-          onClosed={handleStreamSelectorClosed}
-          onBeforePlayerNavigation={prepareForSelectorNavigation}
-          target={selectorTarget}
-          getStartTime={() =>
-            isSelectorForCurrentEpisode
-              ? playableResumePosition(
-                  observedPositionRef.current === null ? undefined : clock.getSnapshot(),
-                  startTime,
-                )
-              : (selectedEpisodeStreamTarget?.startTime ?? 0)
-          }
-          currentStreamKey={activeStreamKey}
-        />
-      </Suspense>
-    ) : null;
+    streamSelectorNode = (
+      <StreamSelector
+        open={showStreamSelector}
+        onClose={closeStreamSelector}
+        onClosed={handleStreamSelectorClosed}
+        onBeforePlayerNavigation={prepareForSelectorNavigation}
+        target={selectorTarget}
+        artworkDetails={details}
+        getStartTime={() =>
+          isSelectorForCurrentEpisode
+            ? playableResumePosition(
+                observedPositionRef.current === null ? undefined : clock.getSnapshot(),
+                startTime,
+              )
+            : (selectedEpisodeStreamTarget?.startTime ?? 0)
+        }
+        currentStreamKey={activeStreamKey}
+      />
+    );
+  }
 
   const canGoPrevious = !!previousEpisode && !isResolving;
   const canGoNext = !!nextEpisode && !isResolving;
@@ -2816,7 +2769,7 @@ export function Player() {
               {showUpNextCard && nextEpisode && (
                 <PlayerUpNextCard
                   episode={nextEpisode}
-                  thumbnail={nextEpisode.thumbnail}
+                  thumbnail={episodeArtwork?.get(nextEpisode) ?? nextEpisode.thumbnail}
                   fallbackThumbnail={backdrop ?? poster}
                   hideSpoiler={hideNextEpisodeSpoiler}
                   autoPlayCountdown={autoPlayCountdown}
@@ -2828,7 +2781,11 @@ export function Player() {
               {showEndCard && (
                 <PlayerEndCard
                   title={currentEpisodeHeading || title}
-                  thumbnail={currentEpisode?.thumbnail}
+                  thumbnail={
+                    currentEpisode
+                      ? (episodeArtwork?.get(currentEpisode) ?? currentEpisode.thumbnail)
+                      : undefined
+                  }
                   fallbackThumbnail={backdrop ?? poster}
                   onReplay={replayFromStart}
                   onBackToTitle={backToTitle}
@@ -2944,6 +2901,7 @@ export function Player() {
             selectedSeason={selectedSeason}
             onSeasonChange={setSelectedSeason}
             episodes={episodes ?? EMPTY_EPISODES}
+            episodeArtwork={episodeArtwork}
             currentSeason={resolvedAbsoluteSeason}
             currentEpisode={resolvedAbsoluteEpisode}
             backdrop={backdrop}

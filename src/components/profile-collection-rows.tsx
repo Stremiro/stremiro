@@ -7,6 +7,7 @@ import { SelectionCheck, WatchStatusIcon } from '@/components/watch-status-icon'
 import { CollectionRowActions } from '@/components/collection-row-actions';
 import { WindowVirtualizedStack } from '@/components/window-virtualized-stack';
 import { useHistoryPlayback } from '@/hooks/use-history-playback';
+import { useLocalDay } from '@/hooks/use-local-day';
 import {
   getOwnWatchStatus,
   useRemoveFromWatchHistory,
@@ -166,16 +167,21 @@ function LibraryListRow({
   );
 }
 
-const DAY_MS = 86_400_000;
-
-/** Recency bucket for the list's section headings; rows without a timestamp join the previous group. */
-function historyGroupLabel(lastWatched: number, startOfToday: number): string | null {
-  if (lastWatched <= 0) return null;
-  if (lastWatched >= startOfToday) return 'Today';
-  if (lastWatched >= startOfToday - DAY_MS) return 'Yesterday';
-  if (lastWatched >= startOfToday - 6 * DAY_MS) return 'Last 7 days';
-  if (lastWatched >= startOfToday - 29 * DAY_MS) return 'Last 30 days';
-  return 'Earlier';
+function historyGroupLabel({ date, timeZone, midnightMs }: ReturnType<typeof useLocalDay>) {
+  // A local day can be 23 or 25 hours. Resolve its boundary once for all visible rows.
+  const start = (days: number) =>
+    date.subtract({ days }).toZonedDateTime(timeZone).epochMilliseconds;
+  const yesterday = start(1);
+  const week = start(6);
+  const month = start(29);
+  return (lastWatched: number) => {
+    if (lastWatched <= 0) return null;
+    if (lastWatched >= midnightMs) return 'Today';
+    if (lastWatched >= yesterday) return 'Yesterday';
+    if (lastWatched >= week) return 'Last 7 days';
+    if (lastWatched >= month) return 'Last 30 days';
+    return 'Earlier';
+  };
 }
 
 export function HistoryListView({
@@ -191,21 +197,17 @@ export function HistoryListView({
   selectedIds?: ReadonlySet<string>;
   onToggleSelect?: (item: WatchProgress, shiftKey?: boolean) => void;
 }) {
-  const today = new Date();
-  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const groupLabel = historyGroupLabel(useLocalDay());
   return (
     <WindowVirtualizedStack
       items={items}
       getItemKey={watchProgressItemKey}
       estimatedRowHeight={80}
       renderItem={(item, index) => {
-        const label = historyGroupLabel(item.last_watched, startOfToday);
+        const label = groupLabel(item.last_watched);
         const previous = index > 0 ? items[index - 1] : undefined;
         const heading =
-          label !== null &&
-          label !== (previous ? historyGroupLabel(previous.last_watched, startOfToday) : null)
-            ? label
-            : null;
+          label && (!previous || label !== groupLabel(previous.last_watched)) ? label : null;
         return (
           <>
             {heading && (

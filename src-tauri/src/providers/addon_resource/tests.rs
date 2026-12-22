@@ -44,9 +44,66 @@ fn parse_meta_item(value: serde_json::Value) -> Option<MediaDetails> {
 }
 
 #[tokio::test]
+async fn deferred_series_artwork_uses_cinemeta_first_without_changing_episode_rows() {
+    use crate::providers::enrichment::{EnrichmentClient, Source};
+
+    let client = AddonResourceClient::new();
+    let episode = Episode {
+        title: Some("A regular episode".into()),
+        release_date: Some("2025-01-01".into()),
+        ..test_episode("canonical:1:1", 1, 1)
+    };
+    let thumbnail = "https://episodes.metahub.space/tt1/1/4/w780.jpg";
+    let details = MediaDetails {
+        episodes: Some(vec![episode.clone()]),
+        ..test_details("tt1", "series")
+    };
+    let url = build_resource_url(
+        "https://cinemeta-live.strem.io",
+        "meta",
+        "series",
+        "tt1",
+        &[],
+    )
+    .unwrap();
+    meta_cached(
+        &client,
+        &url,
+        MediaDetails {
+            episodes: Some(vec![Episode {
+                thumbnail: Some(thumbnail.into()),
+                ..episode
+            }]),
+            ..test_details("tt1", "series")
+        },
+    );
+    let trap = TestHttpServer::new(vec![]);
+    let mut enrichment = EnrichmentClient::new(None);
+    enrichment.set_base_url(Source::Tvmaze, trap.url.clone());
+    let plan = episode_artwork_plan(&details, &[]).unwrap();
+    let result = EpisodeArtworkRequest {
+        plan,
+        is_anime: false,
+        episodes: vec![EpisodeArtworkInput {
+            season: 1,
+            title: Some("A regular episode".into()),
+            release_date: Some("2025-01-01".into()),
+        }],
+    }
+    .fetch(&client, &enrichment, |_| {
+        panic!("provider cache should supply artwork")
+    })
+    .await;
+    assert_eq!(result.unwrap(), [(0, thumbnail.to_string())]);
+    assert!(details.episodes.unwrap()[0].thumbnail.is_none());
+    assert!(trap.finish().is_empty());
+}
+
+#[tokio::test]
 async fn tvmaze_episode_artwork_compacts_large_responses_and_replays_gaps() {
     use crate::providers::enrichment::{EnrichmentClient, Source};
 
+    assert!(compact_tvmaze_episodes(b"[] trailing".to_vec()).is_err());
     for padding in [0, 150_000] {
         let row = |name: &str, date: &str, special: bool| {
             serde_json::json!({
@@ -106,7 +163,29 @@ async fn tvmaze_episode_artwork_compacts_large_responses_and_replays_gaps() {
             ],
         );
         let mut repaired = details.clone();
-        enrich_missing_episode_artwork(&client, &mut repaired, &[]).await;
+        let request = EpisodeArtworkRequest {
+            plan: episode_artwork_plan(&details, &[]).unwrap(),
+            is_anime: true,
+            episodes: details
+                .episodes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|episode| EpisodeArtworkInput {
+                    season: episode.season,
+                    title: episode.title.clone(),
+                    release_date: episode.release_date.clone(),
+                })
+                .collect(),
+        };
+        assert!(repaired.episodes.as_ref().unwrap()[1].thumbnail.is_none());
+        let patches = request
+            .fetch(&AddonResourceClient::new(), &client, |details| details)
+            .await
+            .unwrap();
+        for (index, url) in patches {
+            repaired.episodes.as_mut().unwrap()[index].thumbnail = Some(url);
+        }
         let episodes = repaired.episodes.as_ref().unwrap();
         for (index, suffix) in [
             "2004-06-20-false",
@@ -186,7 +265,16 @@ fn cinemeta_one_piece_matches_titles_dates_and_special_buckets_without_changing_
         ]),
         ..test_details("tt0388629", "series")
     };
-    assert!(needs_cinemeta_artwork(&details));
+    assert!(cinemeta_artwork_anchor(&details).is_some());
+    assert_eq!(
+        cinemeta_video_id(&details, &artwork, 0),
+        Some("tt0388629:7:196")
+    );
+    assert_eq!(
+        cinemeta_video_id(&details, &artwork, 1),
+        Some("tt0388629:21:1086")
+    );
+    assert_eq!(cinemeta_video_id(&details, &artwork, 2), None);
     assert_eq!(
         merge_cinemeta_artwork(&mut details, &artwork),
         [true, true, false]
@@ -216,7 +304,7 @@ fn cinemeta_one_piece_matches_titles_dates_and_special_buckets_without_changing_
         }]),
         ..test_details("provider:1", "series")
     };
-    assert!(needs_cinemeta_artwork(&series));
+    assert!(cinemeta_artwork_anchor(&series).is_some());
     merge_cinemeta_artwork(&mut series, &artwork);
     assert!(series.episodes.as_ref().unwrap()[0].thumbnail.is_some());
     assert!(series.episodes.as_ref().unwrap()[0]
@@ -327,6 +415,7 @@ fn cinemeta_artwork_rejects_ambiguous_identity_and_preserves_other_artwork() {
     let corrected = "https://episodes.metahub.space/tt123/1/9/w780.jpg";
     let day = Some("2024-01-01");
     let mut details = MediaDetails {
+        is_anime: true,
         episodes: Some(vec![
             episode("target-duplicate", Some("Target duplicate"), day, original),
             episode(
@@ -366,7 +455,16 @@ fn cinemeta_artwork_rejects_ambiguous_identity_and_preserves_other_artwork() {
         ..test_details("tt123", "series")
     };
     let before = serde_json::to_value(&details).unwrap();
+    let selected: Vec<_> = (0..details.episodes.as_ref().unwrap().len())
+        .map(|index| cinemeta_video_id(&details, &artwork, index))
+        .collect();
     merge_cinemeta_artwork(&mut details, &artwork);
+    assert!(details
+        .episodes
+        .iter()
+        .flatten()
+        .map(|ep| ep.alternate_video_id.as_deref())
+        .eq(selected));
     assert_eq!(serde_json::to_value(&details).unwrap(), before);
 }
 
@@ -376,12 +474,18 @@ async fn cinemeta_artwork_failure_and_metadata_only_shapes_preserve_original_det
         is_anime: true,
         ..test_details("tt0388629", "series")
     };
-    assert!(!needs_cinemeta_artwork(&details));
+    assert!(cinemeta_artwork_anchor(&details).is_none());
     details.episodes = Some(vec![Episode {
         thumbnail: Some("https://episodes.metahub.space/tt0388629/2/1/w780.jpg".into()),
         ..test_episode("tt0388629:2:1", 2, 1)
     }]);
-    assert!(needs_cinemeta_artwork(&details));
+    assert!(cinemeta_artwork_anchor(&details).is_none());
+    assert!(episode_artwork_plan(&details, &[]).is_none());
+    let row = &mut details.episodes.as_mut().unwrap()[0];
+    row.title = Some("A long enough title".into());
+    assert!(episode_artwork_plan(&details, &[]).is_some());
+    details.episodes.as_mut().unwrap()[0].release_date = Some("2000-01-12".into());
+    assert!(cinemeta_artwork_anchor(&details).is_some());
     for (id, kind, anime) in [
         ("kitsu:1", "series", true),
         ("tt0388629", "movie", true),
@@ -391,7 +495,7 @@ async fn cinemeta_artwork_failure_and_metadata_only_shapes_preserve_original_det
         rejected.id = id.into();
         rejected.type_ = kind.into();
         rejected.is_anime = anime;
-        assert!(!needs_cinemeta_artwork(&rejected));
+        assert!(cinemeta_artwork_anchor(&rejected).is_none());
     }
     let client = AddonResourceClient::new();
     let url = build_resource_url(
@@ -730,9 +834,11 @@ fn build_resource_url_encodes_genre_and_skip_catalog_extras() {
 fn snapshot_rejects_undeclared_search_extra() {
     let snapshot = cinemeta_manifest();
     let extras = [extra("search", "dune")];
-    snapshot_supports_catalog(&snapshot, "movie", "top", &extras).expect("top allows search");
-    let error = snapshot_supports_catalog(&snapshot, "movie", "imdbRating", &extras)
-        .expect_err("featured does not declare search");
+    let top = declared_catalog(&snapshot, "movie", "top").unwrap();
+    validate_catalog_extras(top, &extras).expect("top allows search");
+    let featured = declared_catalog(&snapshot, "movie", "imdbRating").unwrap();
+    let error =
+        validate_catalog_extras(featured, &extras).expect_err("featured does not declare search");
     assert!(error.contains("does not declare extra search"));
 }
 
@@ -857,10 +963,10 @@ fn resource_item_envelopes_keep_missing_and_invalid_field_behavior() {
         );
         assert_eq!(catalog.source_item_count, 0);
         assert!(catalog.items.is_empty());
-        assert!(parse_subtitle_items(
-            serde_json::from_slice::<SubtitleResponse<'_>>(bytes).unwrap()
-        )
-        .is_empty());
+        assert!(serde_json::from_slice::<SubtitleResponse>(bytes)
+            .unwrap()
+            .subtitles
+            .is_empty());
     }
     for field in ["metas", "subtitles"] {
         for value in ["null", "{}", "42", "\"invalid\""] {
@@ -868,7 +974,7 @@ fn resource_item_envelopes_keep_missing_and_invalid_field_behavior() {
             if field == "metas" {
                 assert!(serde_json::from_str::<CatalogResponse<'_>>(&bytes).is_err());
             } else {
-                assert!(serde_json::from_str::<SubtitleResponse<'_>>(&bytes).is_err());
+                assert!(serde_json::from_str::<SubtitleResponse>(&bytes).is_err());
             }
         }
     }
@@ -887,7 +993,7 @@ fn parse_subtitles_skips_malformed_siblings_and_keeps_label_coercions() {
         ]}"#,
     )
     .unwrap();
-    let subtitles = parse_subtitle_items(response);
+    let SubtitleResponse { subtitles } = response;
     assert_eq!(subtitles.len(), 2);
     assert_eq!(subtitles[0].id, "first");
     assert_eq!(subtitles[0].label.as_deref(), Some("42"));
@@ -924,12 +1030,18 @@ fn parse_subtitles_caps_first_valid_rows_in_source_order() {
         })
         .collect();
     let bytes = serde_json::to_vec(&serde_json::json!({"subtitles": subtitles})).unwrap();
-    let decoded = parse_subtitle_items(serde_json::from_slice(&bytes).unwrap());
+    let decoded = serde_json::from_slice::<SubtitleResponse>(&bytes)
+        .unwrap()
+        .subtitles;
     assert_eq!(decoded.len(), MAX_SUBTITLES_PER_ADDON);
     for (index, subtitle) in decoded.iter().enumerate() {
         assert_eq!(subtitle.id, format!("sub-{index}"));
         assert_eq!(subtitle.url, format!("https://subs.test/{index}.srt"));
     }
+    let mut broken = bytes;
+    broken.truncate(broken.len() - 2);
+    broken.extend_from_slice(b",invalid]}");
+    assert!(serde_json::from_slice::<SubtitleResponse>(&broken).is_err());
 }
 
 #[test]
@@ -1118,7 +1230,7 @@ fn meta_decode_caps_valid_episodes_before_sorting_and_rejects_invalid_tail_json(
     assert_eq!(seasons.len(), 1);
     assert_eq!(
         (seasons[0].number, seasons[0].episode_count),
-        (1, MAX_EPISODES as u32)
+        (1, MAX_EPISODES)
     );
     let invalid = String::from_utf8(bytes)
         .unwrap()
@@ -1240,9 +1352,9 @@ fn parse_meta_orders_episodes_by_season_episode_with_stable_duplicates() {
     assert_eq!(
         seasons
             .iter()
-            .map(|season| (season.number, season.episode_count))
+            .map(|season| (season.number, season.start_index, season.episode_count))
             .collect::<Vec<_>>(),
-        [(0, 2), (1, 3), (2, 1)]
+        [(0, 0, 2), (1, 2, 3), (2, 5, 1)]
     );
 }
 
@@ -1269,7 +1381,7 @@ fn meta_card_shape_drops_episodes_and_seasons_only() {
     // The parse-derived season summary rides the full shape only.
     assert_eq!(
         serde_json::to_value(&full.seasons).expect("serialize seasons"),
-        serde_json::json!([{ "number": 1, "episodeCount": 2 }])
+        serde_json::json!([{ "number": 1, "startIndex": 0, "episodeCount": 2 }])
     );
 
     // Card shaping drops episodes, keeping all other fields.
@@ -1549,7 +1661,8 @@ fn catalog_routing_requires_search_and_required_extras_but_not_advisory_extras()
         ("movie", "gated", vec![extra("genre", "Action")], true),
     ] {
         assert_eq!(
-            snapshot_supports_catalog(&snapshot, media_type, catalog, &extras).is_ok(),
+            declared_catalog(&snapshot, media_type, catalog)
+                .is_some_and(|catalog| validate_catalog_extras(catalog, &extras).is_ok()),
             allowed,
             "{media_type}/{catalog} {extras:?}"
         );

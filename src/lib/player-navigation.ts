@@ -47,20 +47,12 @@ export interface PlayerRouteState {
 export function resolvePlayerRouteMediaType(
   mediaType: string | null | undefined,
 ): PlayerRouteMediaType {
-  // Route segments carry the canonical type — `kitsu:` ids map to anime in Rust's history/resume paths.
-  const normalizedType = normalizeRouteText(mediaType)?.toLowerCase();
-
-  if (normalizedType === 'anime') {
-    return 'anime';
-  }
-
-  // Addon-declared types pass through so details/meta/streams route to the right addon catalogs.
-  return normalizedType === 'movie' ? 'movie' : (normalizedType ?? 'series');
+  return normalizeRouteText(mediaType)?.toLowerCase() ?? 'series';
 }
 
 /** Details path for an opaque addon id — encoded so `/`/`?`/`#` stay inside the segment (RR decodes params). */
 export function buildDetailsRoute(mediaType: string | null | undefined, mediaId: string): string {
-  return `/details/${resolvePlayerRouteMediaType(mediaType)}/${encodeURIComponent(mediaId)}`;
+  return `/details/${encodeURIComponent(resolvePlayerRouteMediaType(mediaType))}/${encodeURIComponent(mediaId)}`;
 }
 
 /// Details navigation with the caller's path as `from` — one shape so
@@ -239,7 +231,7 @@ export function launchResolvedStream(
   state.resolvedLaunchId = stageResolvedPlayerLaunch(resolved);
   const season = state.absoluteSeason ?? state.streamSeason;
   const episode = state.absoluteEpisode ?? state.streamEpisode;
-  const base = `/player/${request.mediaType}/${encodeURIComponent(request.mediaId)}`;
+  const base = `/player/${encodeURIComponent(request.mediaType)}/${encodeURIComponent(request.mediaId)}`;
   void navigate(
     season !== undefined && episode !== undefined ? `${base}/${season}/${episode}` : base,
     { state, replace: isPlayerRoutePath(window.location.pathname) },

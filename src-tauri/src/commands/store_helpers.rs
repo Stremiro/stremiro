@@ -1,4 +1,5 @@
-use super::media_normalization::{build_display_year, normalize_media_item};
+use super::media_normalization::normalize_media_item;
+use super::resume_store::ResumeTitleIdentity;
 use super::{
     normalize_media_id, normalize_watch_progress_type, DurableStore, LIBRARY_INDEX_KEY,
     LIBRARY_ITEM_PREFIX, LIBRARY_STATUS_ADDED_KEY, WATCH_STATUS_INDEX_KEY,
@@ -15,23 +16,17 @@ pub(super) fn normalize_bulk_ids(ids: Vec<String>) -> Result<Vec<String>, String
         return Err(format!("Too many titles. Maximum is {MAX_BULK_ITEMS}."));
     }
     let mut seen = HashSet::with_capacity(ids.len());
-    ids.into_iter()
-        .filter_map(|id| match normalize_media_id(&id) {
-            Some(id) if seen.insert(id.clone()) => Some(Ok(id)),
-            Some(_) => None,
-            None => Some(Err("Invalid media id.".to_string())),
-        })
+    ids.iter()
+        .filter(|id| seen.insert(id.trim()))
+        .map(|id| normalize_media_id(id).ok_or_else(|| "Invalid media id.".to_string()))
         .collect()
 }
 
 pub(super) fn normalize_library_item(mut item: MediaItem) -> Option<MediaItem> {
     // The id is a store key: reject rather than truncate so two hostile ids
     // can't collide onto one key.
-    let id = normalize_media_id(&item.id)?;
-
+    item.id = super::normalize_owned_media_id(item.id)?;
     item.type_ = normalize_watch_progress_type(&item.type_)?;
-
-    item.id = id;
     // Field bounds + year normalization live in the shared media normalizer;
     // the library adds one rule — a titleless item can't render a row.
     let item = normalize_media_item(item);
@@ -45,16 +40,13 @@ pub(super) fn merge_library_item(existing: Option<&MediaItem>, mut item: MediaIt
         item.logo = item.logo.or_else(|| existing.logo.clone());
         item.description = item.description.or_else(|| existing.description.clone());
         item.year = item.year.or_else(|| existing.year.clone());
-        item.primary_year = item.primary_year.or(existing.primary_year);
-        item.display_year = item.display_year.or_else(|| existing.display_year.clone());
         item.genres = item.genres.or_else(|| existing.genres.clone());
     }
-    item.primary_year = item
-        .primary_year
-        .or_else(|| extract_primary_year(item.year.as_deref()));
-    item.display_year = item
-        .display_year
-        .or_else(|| build_display_year(item.year.as_deref()));
+    // Derived fields must follow the chosen year, including a replacement such as "TBA".
+    if item.primary_year.is_none() {
+        item.primary_year = extract_primary_year(item.year.as_deref());
+        item.display_year = item.primary_year.map(|year| year.to_string());
+    }
     item
 }
 
@@ -275,28 +267,41 @@ pub(super) fn load_library_ids(store: &DurableStore) -> Result<Vec<String>, Stri
     let index = load_index(store, LIBRARY_LAYOUT.index_key)?;
     let count = index.len();
     let index = unique_sorted(index);
-    if index.len() != count {
+    if index.len() != count || index.iter().any(|id| library_identity(store, id).is_none()) {
         return Ok(load_library_map(store)?.into_keys().collect());
     }
-    Ok(load_library_item_identities(store, index)?
-        .into_iter()
-        .map(|item| item.id)
-        .collect())
+    Ok(index)
+}
+
+fn library_identity(store: &DurableStore, id: &str) -> Option<MediaItem> {
+    store
+        .get_typed::<super::list_helpers::ListItemIdentity>(library_item_key(id))?
+        .normalized_item()
+        .filter(|item| item.id == id)
+}
+
+impl From<MediaItem> for ResumeTitleIdentity {
+    fn from(item: MediaItem) -> Self {
+        Self {
+            id: item.id,
+            type_: item.type_,
+        }
+    }
 }
 
 pub(super) fn load_library_item_identities(
     store: &DurableStore,
     index: Vec<String>,
-) -> Result<Vec<MediaItem>, String> {
+) -> Result<Vec<ResumeTitleIdentity>, String> {
     let mut items = Vec::with_capacity(index.len());
     for id in index {
-        match store
-            .get_typed::<super::list_helpers::ListItemIdentity>(library_item_key(&id))
-            .and_then(|identity| identity.normalized_item())
-        {
-            Some(item) if item.id == id => items.push(item),
+        match library_identity(store, &id) {
+            Some(item) => items.push(item.into()),
             // Keep full snapshots and donor metadata intact when the index needs repair.
-            _ => return load_library_map(store).map(|items| items.into_values().collect()),
+            None => {
+                return load_library_map(store)
+                    .map(|items| items.into_values().map(Into::into).collect())
+            }
         }
     }
     Ok(items)
@@ -447,12 +452,15 @@ mod tests {
         let projected =
             load_library_item_identities(store, load_library_index(store).unwrap()).unwrap();
         assert_eq!(projected[0].id, "a");
-        assert!(projected[0].description.is_none());
+        assert_eq!(projected[0].type_, "movie");
         assert_eq!(load_index(store, LIBRARY_INDEX_KEY).unwrap(), ["a", "a"]);
         assert_eq!(load_library_ids(store).unwrap(), ["a"]);
         assert_eq!(load_index(store, LIBRARY_INDEX_KEY).unwrap(), ["a"]);
         assert_eq!(load_library_ids(store).unwrap(), ["a"]);
         assert_eq!(store.get(library_item_key("a")), Some(json!(item)));
+        store.set(LIBRARY_INDEX_KEY, json!(["a", "missing"]));
+        assert_eq!(load_library_ids(store).unwrap(), ["a"]);
+        assert_eq!(load_index(store, LIBRARY_INDEX_KEY).unwrap(), ["a"]);
     }
 
     #[test]
@@ -539,6 +547,13 @@ mod tests {
         assert_eq!(merged.display_year, existing.display_year);
         assert_eq!(merged.genres, existing.genres);
         assert_eq!(json!(existing), before);
+
+        let mut revised = test_media_item("a", "movie");
+        revised.year = Some("TBA".into());
+        let merged = merge_library_item(Some(&existing), normalize_library_item(revised).unwrap());
+        assert_eq!(merged.year.as_deref(), Some("TBA"));
+        assert_eq!(merged.primary_year, None);
+        assert_eq!(merged.display_year, None);
     }
 
     #[test]

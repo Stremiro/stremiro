@@ -1529,6 +1529,12 @@ fn pack_coverage_uses_existing_season_and_episode_claims() {
         serde_json::to_value(&stream.match_texts().pack_coverage).unwrap(),
         json!({"seasons": [1, 2]})
     );
+    let mut bare_range = named_stream("Show S02");
+    bare_range.title = Some("E03-E05".into());
+    assert_eq!(
+        serde_json::to_value(&bare_range.match_texts().pack_coverage).unwrap(),
+        json!({"seasons": [2], "episodeRanges": [{"start": 3, "end": 5}]})
+    );
 }
 
 #[test]

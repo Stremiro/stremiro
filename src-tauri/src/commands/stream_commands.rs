@@ -1,7 +1,6 @@
 use super::{
     config_store::{
-        StreamSelectorBatch, StreamSelectorPreferences, StreamSelectorQuality, StreamSelectorSort,
-        StreamSelectorSource,
+        StreamSelectorPreferences, StreamSelectorQuality, StreamSelectorSort, StreamSelectorSource,
     },
     js_trim, normalize_media_id, normalize_opaque_field, normalize_watch_progress_type,
     now_unix_millis,
@@ -197,35 +196,39 @@ pub fn get_stream_pack_rows(
     }) {
         return Err("Too many pack coverage claims.".to_string());
     }
-    let covered: Vec<(u32, Option<u32>)> = episodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, episode)| {
-            coverage
-                .as_ref()
-                .is_none_or(|coverage| {
-                    coverage.covers(
-                        episode.stream_season.or(episode.season),
-                        episode.stream_episode.or(episode.episode),
-                    ) || coverage.covers(episode.season, episode.episode)
-                })
-                .then_some((index as u32, episode.season))
-        })
-        .collect();
-    // Episodes arrive (season, episode)-sorted; headers mark each boundary only when seasons differ.
-    let multi_season = covered
-        .first()
-        .is_some_and(|(_, first)| covered.iter().any(|(_, season)| season != first));
-    let mut rows = Vec::with_capacity(covered.len());
+    let mut rows = Vec::new();
     let mut last_season = None;
-    for (index, season) in covered {
-        if multi_season && season != last_season {
+    let mut multi_season = false;
+    for (index, episode) in episodes.iter().enumerate() {
+        let season = episode.season;
+        if let Some(coverage) = &coverage {
+            let source = (
+                episode.stream_season.or(season),
+                episode.stream_episode.or(episode.episode),
+            );
+            if !coverage.covers(source.0, source.1)
+                && (source == (season, episode.episode)
+                    || !coverage.covers(season, episode.episode))
+            {
+                continue;
+            }
+        }
+        if !rows.is_empty() && season != last_season {
+            // Only the first boundary proves the initial season needs a header.
+            if !multi_season {
+                if let Some(season) = last_season {
+                    rows.insert(0, StreamPackRow::Header { season });
+                }
+                multi_season = true;
+            }
             if let Some(season) = season {
                 rows.push(StreamPackRow::Header { season });
             }
-            last_season = season;
         }
-        rows.push(StreamPackRow::Episode { index });
+        rows.push(StreamPackRow::Episode {
+            index: index as u32,
+        });
+        last_season = season;
     }
     Ok(rows)
 }
@@ -435,7 +438,6 @@ pub(crate) struct StreamSelectorRow {
     source_id: Option<String>,
     resolution: StreamSelectorQuality,
     delivery_kind: String,
-    is_batch: bool,
     is_playable: bool,
     seeders: Option<u32>,
     size_bytes: Option<f64>,
@@ -471,8 +473,6 @@ pub async fn get_stream_selector_indices(
             if (filters.quality != StreamSelectorQuality::All && row.resolution != filters.quality)
                 || (filters.source == StreamSelectorSource::Cached && row.delivery_kind != "cached")
                 || (filters.addon != "all" && row.source_id.as_deref() != Some(&filters.addon))
-                || (filters.batch == StreamSelectorBatch::Episodes && row.is_batch)
-                || (filters.batch == StreamSelectorBatch::Packs && !row.is_batch)
             {
                 return None;
             }
@@ -485,11 +485,7 @@ pub async fn get_stream_selector_indices(
                     });
                     search_text.push(' ');
                 }
-                if search_text.is_ascii() {
-                    search_text.make_ascii_lowercase();
-                } else {
-                    search_text = search_text.to_lowercase();
-                }
+                super::lowercase_search_text(&mut search_text);
                 if !terms.iter().all(|term| search_text.contains(term)) {
                     return None;
                 }
@@ -526,6 +522,9 @@ pub async fn get_stream_selector_indices(
         // Stable ties retain the submitted backend order within each partition.
         playable.sort_by(compare);
         p2p.sort_by(compare);
+    }
+    if playable.is_empty() {
+        return p2p;
     }
     playable.extend(p2p);
     playable
@@ -836,7 +835,9 @@ pub async fn recover_playback_stream(
                 );
             };
             loop {
-                let refresh_claim = if recovery_fetch.not_before.is_some() {
+                let mut started_requests = Vec::new();
+                let refreshing = recovery_fetch.not_before.is_some();
+                let refresh_claim = if refreshing {
                     let refresh_key = format!(
                         "{}|{}|{:?}|{:?}|{:?}",
                         normalized_media_type,
@@ -886,7 +887,7 @@ pub async fn recover_playback_stream(
                         failed_stream_url.as_deref(),
                         PreferredStreamHint::default(),
                         deadline,
-                        None,
+                        (!refreshing).then_some(&mut started_requests),
                     )
                     .await
                     {
@@ -895,12 +896,14 @@ pub async fn recover_playback_stream(
                     }
                 }
 
-                if recovery_fetch.not_before.is_some()
+                if refreshing
                     || matches!(normalized_outcome, PlaybackStreamOutcomeKind::Verified)
                     || Instant::now() >= deadline
                 {
                     return Ok(None);
                 }
+                // Skip failed requests before the refreshed addon batches settle on a query.
+                exclusions.exclude_probed(started_requests);
                 recovery_fetch.not_before = Some(recovery_started.into_std());
             }
         } => result.map_err(ResolveStreamError::from),

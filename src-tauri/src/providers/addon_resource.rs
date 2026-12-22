@@ -63,7 +63,7 @@ fn resource_cache_key(resource: &str, url: &str) -> String {
 const SUBTITLE_DISK_POLICY: super::DiskCachePolicy = super::DiskCachePolicy {
     gate: &SUBTITLE_DISK_GATE,
     max_file_bytes: SUBTITLE_DISK_MAX_BYTES,
-    max_body_bytes: SUBTITLE_DISK_MAX_BYTES,
+    max_body_bytes: SUBTITLE_MAX_BYTES,
     max_entries: SUBTITLE_CACHE_MAX_ENTRIES,
     max_ttl: RESOURCE_CACHE_TTL,
 };
@@ -72,8 +72,7 @@ fn read_subtitle_disk(path: &Path) -> Option<(Arc<[AddonSubtitle]>, SystemTime)>
     let (subtitles, expires_at) =
         super::read_disk_envelope(&SUBTITLE_DISK_POLICY, path, None, |raw| {
             // Disk is untrusted too: reapply the URL, item-count and field validation.
-            let response = serde_json::from_str(raw).ok()?;
-            let subtitles = parse_subtitle_items(response);
+            let SubtitleResponse { subtitles } = serde_json::from_str(raw).ok()?;
             (!subtitles.is_empty()).then_some(subtitles)
         })?;
     (SystemTime::now() < expires_at).then_some((subtitles, expires_at))
@@ -152,45 +151,53 @@ struct CatalogItems<'a> {
     source_item_count: usize,
 }
 
-impl<'de: 'a, 'a> Deserialize<'de> for CatalogItems<'a> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Items;
+// Stop collecting at each resource's limit, but still validate the remaining JSON.
+fn visit_raw_array<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    visit: impl FnMut(&'de RawValue) -> bool,
+) -> Result<(), D::Error> {
+    struct Rows<F>(F);
+    impl<'de, F: FnMut(&'de RawValue) -> bool> serde::de::Visitor<'de> for Rows<F> {
+        type Value = ();
 
-        impl<'de> serde::de::Visitor<'de> for Items {
-            type Value = CatalogItems<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a catalog array")
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut items = CatalogItems::default();
-                while items.rows.len() < MAX_CATALOG_ITEMS {
-                    let Some(raw) = sequence.next_element::<&RawValue>()? else {
-                        break;
-                    };
-                    items.source_item_count += 1;
-                    let json = raw.get();
-                    if !json.starts_with('{') && !json.starts_with('[') {
-                        continue;
-                    }
-                    if let Ok(value) = serde_json::from_str::<CatalogItemJson<'_>>(json) {
-                        let links = value.links;
-                        if let Some(item) = parse_catalog_item(value) {
-                            items.rows.push((item, links));
-                        }
-                    }
-                }
-                // Validate the tail without retaining a pointer for every discarded source row.
-                while sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(items)
-            }
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array")
         }
 
-        deserializer.deserialize_seq(Items)
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            mut self,
+            mut sequence: A,
+        ) -> Result<(), A::Error> {
+            while let Some(row) = sequence.next_element::<&RawValue>()? {
+                if !(self.0)(row) {
+                    while sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+    deserializer.deserialize_seq(Rows(visit))
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for CatalogItems<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut items = Self::default();
+        visit_raw_array(deserializer, |raw| {
+            items.source_item_count += 1;
+            let json = raw.get();
+            if !json.starts_with(['{', '[']) {
+                return true;
+            }
+            if let Ok(value) = serde_json::from_str::<CatalogItemJson<'_>>(json) {
+                let links = value.links;
+                if let Some(item) = parse_catalog_item(value) {
+                    items.rows.push((item, links));
+                }
+            }
+            items.rows.len() < MAX_CATALOG_ITEMS
+        })?;
+        Ok(items)
     }
 }
 
@@ -225,9 +232,9 @@ struct SubtitleItem {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct SubtitleResponse<'a> {
-    #[serde(borrow, default)]
-    subtitles: Vec<&'a RawValue>,
+struct SubtitleResponse {
+    #[serde(default, deserialize_with = "parse_subtitle_items")]
+    subtitles: Arc<[AddonSubtitle]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -313,6 +320,7 @@ pub(crate) fn meta_for_shape(details: &MediaDetails, include_episodes: bool) -> 
         is_anime: details.is_anime,
         trailers,
         episodes: None,
+        episode_artwork: None,
         seasons: None,
     }
 }
@@ -533,7 +541,7 @@ impl AddonResourceClient {
                     let what = format!("meta {type_}/{id}");
                     let bytes =
                         fetch_bounded_json(&self.client, &url, &what, META_MAX_BYTES).await?;
-                    tokio::task::spawn_blocking(move || {
+                    let details = tokio::task::spawn_blocking(move || {
                         let response: MetaResponse<'_> =
                             serde_json::from_slice(&bytes).map_err(|_| {
                                 FetchFailure::Fatal("Invalid metadata response format.".to_string())
@@ -548,7 +556,10 @@ impl AddonResourceClient {
                     .await
                     .map_err(|_| {
                         FetchFailure::Fatal("Metadata response processing task failed.".to_string())
-                    })?
+                    })??;
+                    // Invalid payloads belong in the short failure cache, never the shared success cache.
+                    validate_meta_identity(&details, type_, id)?;
+                    Ok(details)
                 },
             )
             .await
@@ -559,28 +570,41 @@ impl AddonResourceClient {
         details: &mut MediaDetails,
         normalize: fn(MediaDetails) -> MediaDetails,
     ) -> Vec<bool> {
-        let Some(imdb_id) = cinemeta_artwork_anchor(details) else {
+        let Some(artwork) = self.cinemeta_artwork_for(details, normalize).await else {
             return Vec::new();
         };
-        let Ok(Ok(artwork)) = tokio::time::timeout(
+        merge_cinemeta_artwork(details, &artwork)
+    }
+
+    pub(crate) async fn cinemeta_artwork_for(
+        &self,
+        details: &MediaDetails,
+        normalize: fn(MediaDetails) -> MediaDetails,
+    ) -> Option<Arc<MediaDetails>> {
+        let imdb_id = cinemeta_artwork_anchor(details)?;
+        self.load_cinemeta_episode_artwork(&imdb_id, normalize)
+            .await
+    }
+
+    async fn load_cinemeta_episode_artwork(
+        &self,
+        imdb_id: &str,
+        normalize: fn(MediaDetails) -> MediaDetails,
+    ) -> Option<Arc<MediaDetails>> {
+        let artwork = tokio::time::timeout(
             CINEMETA_ARTWORK_TIMEOUT,
             self.fetch_meta(
                 "https://cinemeta-live.strem.io",
                 "series",
-                &imdb_id,
+                imdb_id,
                 normalize,
             ),
         )
         .await
-        else {
-            return Vec::new();
-        };
-        if artwork.type_ == "series"
-            && canonical_imdb_anchor(&artwork).as_deref() == Some(imdb_id.as_str())
-        {
-            return merge_cinemeta_artwork(details, &artwork);
-        }
-        Vec::new()
+        .ok()?
+        .ok()?;
+        (artwork.type_ == "series" && canonical_imdb_anchor(&artwork).as_deref() == Some(imdb_id))
+            .then_some(artwork)
     }
 
     pub(crate) async fn fetch_subtitles(
@@ -632,11 +656,10 @@ impl AddonResourceClient {
                     let disk_path = disk_path.clone();
                     let cache_generation = self.generation.clone();
                     tokio::task::spawn_blocking(move || {
-                        let response: SubtitleResponse<'_> = serde_json::from_slice(&bytes)
+                        let SubtitleResponse { subtitles } = serde_json::from_slice(&bytes)
                             .map_err(|_| {
                                 FetchFailure::Fatal("Invalid subtitle response format.".to_string())
                             })?;
-                        let subtitles = parse_subtitle_items(response);
                         if !subtitles.is_empty() {
                             if let Some(path) = disk_path {
                                 let _ = write_subtitle_disk(
@@ -673,7 +696,7 @@ pub(crate) fn catalog_declares_extra(catalog: &AddonCatalogCapability, extra_nam
         .any(|extra| extra.name.eq_ignore_ascii_case(extra_name))
 }
 
-fn declared_catalog<'a>(
+pub(crate) fn declared_catalog<'a>(
     snapshot: &'a AddonManifest,
     type_: &str,
     catalog_id: &str,
@@ -691,15 +714,9 @@ fn declared_catalog<'a>(
 }
 
 pub(crate) fn catalog_request_extras(
-    snapshot: Option<&AddonManifest>,
-    type_: &str,
-    catalog_id: &str,
+    catalog: &AddonCatalogCapability,
     mut extras: Vec<CatalogExtra>,
 ) -> Vec<CatalogExtra> {
-    let Some(catalog) = snapshot.and_then(|snapshot| declared_catalog(snapshot, type_, catalog_id))
-    else {
-        return extras;
-    };
     extras.retain_mut(|extra| {
         if !extra.name.eq_ignore_ascii_case("genre") {
             return true;
@@ -740,16 +757,10 @@ pub(crate) fn catalog_request_extras(
     extras
 }
 
-pub(crate) fn snapshot_supports_catalog<'a>(
-    snapshot: &'a AddonManifest,
-    type_: &str,
-    catalog_id: &str,
+pub(crate) fn validate_catalog_extras(
+    catalog: &AddonCatalogCapability,
     extras: &[CatalogExtra],
-) -> Result<&'a AddonCatalogCapability, String> {
-    // `catalogs[]` is authoritative: a catalogs-only manifest may omit `resources`.
-    let catalog = declared_catalog(snapshot, type_, catalog_id)
-        .ok_or_else(|| format!("Addon does not declare catalog {catalog_id} for type {type_}."))?;
-
+) -> Result<(), String> {
     // `search` is a hard capability gate (an undeclaring catalog echoes bogus
     // rows); other extras are advisory — callers enforce unsupported filters locally.
     if extras
@@ -775,7 +786,7 @@ pub(crate) fn snapshot_supports_catalog<'a>(
         }
     }
 
-    Ok(catalog)
+    Ok(())
 }
 
 fn json_string(value: &Value) -> Option<String> {
@@ -808,9 +819,9 @@ fn json_string_list(value: Option<&Value>, max_items: usize) -> Option<Vec<Strin
     }
 }
 
-fn json_u32(value: Option<&Value>) -> Option<u32> {
+fn json_u32(value: &Value) -> Option<u32> {
     // Reject on overflow: a wrapping cast would corrupt season/episode mappings.
-    u32::try_from(super::json_u64(value)?).ok()
+    u32::try_from(super::json_u64(Some(value))?).ok()
 }
 
 fn meta_link_names(value: &Value, category: &str, max_items: usize) -> Option<Vec<String>> {
@@ -852,38 +863,41 @@ fn parse_catalog_page(
 }
 
 fn catalog_matches_search_credit(links: Option<&RawValue>, query: &str) -> bool {
-    let Some(links) =
-        links.and_then(|links| serde_json::from_str::<Vec<&RawValue>>(links.get()).ok())
-    else {
-        return false;
-    };
-    links.into_iter().take(MAX_SEARCH_CREDIT_LINKS).any(|link| {
-        let Some(link) = parse_object_fields(link, |key| matches!(key, "category" | "name")) else {
-            return false;
-        };
-        let is_credit = link
-            .get("category")
-            .and_then(Value::as_str)
-            .is_some_and(|category| {
-                category.trim().eq_ignore_ascii_case("Cast")
-                    || category.trim().eq_ignore_ascii_case("Directors")
-            });
-        is_credit
-            && link
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| {
-                    name.chars().take(MAX_STRING_CHARS + 1).count() <= MAX_STRING_CHARS
-                        && crate::commands::search_commands::normalize_search_text(name) == query
-                })
+    let Some(links) = links else { return false };
+    let mut remaining = MAX_SEARCH_CREDIT_LINKS;
+    let mut matched = false;
+    let mut decoder = serde_json::Deserializer::from_str(links.get());
+    visit_raw_array(&mut decoder, |link| {
+        remaining -= 1;
+        matched = matches_credit(link, query);
+        !matched && remaining > 0
     })
+    .is_ok()
+        && matched
 }
 
-fn parse_object_fields(raw: &RawValue, keep: fn(&str) -> bool) -> Option<Value> {
-    struct Fields(fn(&str) -> bool);
+fn matches_credit(link: &RawValue, query: &str) -> bool {
+    let Some([category, name]) = parse_object_fields(link, ["category", "name"]) else {
+        return false;
+    };
+    let Some(category) = category.as_str().map(str::trim) else {
+        return false;
+    };
+    (category.eq_ignore_ascii_case("Cast") || category.eq_ignore_ascii_case("Directors"))
+        && name.as_str().is_some_and(|name| {
+            name.chars().nth(MAX_STRING_CHARS).is_none()
+                && crate::commands::search_commands::normalize_search_text(name) == query
+        })
+}
 
-    impl<'de> serde::de::Visitor<'de> for Fields {
-        type Value = Value;
+// A few known fields per row. Missing and null are equivalent, and the last duplicate wins.
+fn parse_object_fields<const N: usize>(raw: &RawValue, keys: [&str; N]) -> Option<[Value; N]> {
+    #[derive(Deserialize)]
+    struct Key<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+    struct Fields<'a, const N: usize>([&'a str; N]);
+
+    impl<'de, const N: usize> serde::de::Visitor<'de> for Fields<'_, N> {
+        type Value = [Value; N];
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("an object")
@@ -893,21 +907,20 @@ fn parse_object_fields(raw: &RawValue, keep: fn(&str) -> bool) -> Option<Value> 
             self,
             mut fields: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut object = serde_json::Map::new();
-            // `Cow` keys stay borrowed until an escape needs unescaping.
-            while let Some(key) = fields.next_key::<std::borrow::Cow<'_, str>>()? {
-                if self.0(&key) {
-                    object.insert(key.into_owned(), fields.next_value()?);
+            let mut values = [const { Value::Null }; N];
+            while let Some(Key(key)) = fields.next_key()? {
+                if let Some(index) = self.0.iter().position(|&name| name == key) {
+                    values[index] = fields.next_value()?;
                 } else {
                     fields.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
-            Ok(Value::Object(object))
+            Ok(values)
         }
     }
 
     let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    serde::Deserializer::deserialize_map(&mut deserializer, Fields(keep)).ok()
+    serde::Deserializer::deserialize_map(&mut deserializer, Fields(keys)).ok()
 }
 
 fn parse_catalog_item(value: CatalogItemJson<'_>) -> Option<MediaItem> {
@@ -981,14 +994,12 @@ fn parse_meta_item(raw: &RawValue) -> Option<MediaDetails> {
     let title = json_string(value.get("name")?)?;
     let type_ = json_string(value.get("type")?)?;
     // `imdb_id` is a lookup id embedded in stream query paths — it shares `id`'s bound.
-    let imdb_id = if id.starts_with("tt") {
-        Some(id.clone())
-    } else {
+    let imdb_id = super::normalize_imdb_id(&id).or_else(|| {
         value
             .get("imdb_id")
             .and_then(json_media_id)
             .or_else(|| value.get("imdbId").and_then(json_media_id))
-    };
+    });
 
     // `seasons` is populated iff `episodes` is, so the lite shape drops both together.
     let episodes = parse_episodes(videos);
@@ -1023,17 +1034,24 @@ fn parse_meta_item(raw: &RawValue) -> Option<MediaDetails> {
         trailers: parse_trailers(value.get("trailers"), value.get("trailerStreams")),
         // Lite-shape trimming happens post-cache in `meta_for_shape`.
         episodes,
+        episode_artwork: None,
         seasons,
     })
 }
 
 /// One entry per contiguous season run; input must already be (season, episode)-sorted.
 fn media_seasons_from_episodes(episodes: &[Episode]) -> Vec<MediaSeason> {
+    let mut start_index = 0;
     episodes
         .chunk_by(|left, right| left.season == right.season)
-        .map(|run| MediaSeason {
-            number: run[0].season,
-            episode_count: u32::try_from(run.len()).unwrap_or(u32::MAX),
+        .map(|run| {
+            let season = MediaSeason {
+                number: run[0].season,
+                start_index,
+                episode_count: run.len(),
+            };
+            start_index += run.len();
+            season
         })
         .collect()
 }
@@ -1071,12 +1089,12 @@ pub(crate) fn sanitize_image_url(value: Option<&Value>) -> Option<String> {
 
 pub(crate) fn normalize_image_url(url: &str) -> Option<String> {
     let url = url.trim();
-    let raw_chars = url.chars().take(MAX_SERIALIZED_IMAGE_URL_CHARS + 1).count();
-    if raw_chars > MAX_SERIALIZED_IMAGE_URL_CHARS {
+    let exceeds = |limit| url.len() > limit && url.chars().nth(limit).is_some();
+    if exceeds(MAX_SERIALIZED_IMAGE_URL_CHARS) {
         return None;
     }
     let parsed = parse_fetchable_http_url(url)?;
-    (parsed.scheme() == "https" && (raw_chars <= MAX_STRING_CHARS || parsed.as_str() == url))
+    (parsed.scheme() == "https" && (!exceeds(MAX_STRING_CHARS) || parsed.as_str() == url))
         .then(|| parsed.into())
 }
 
@@ -1144,68 +1162,49 @@ fn parse_trailers(value: Option<&Value>, streams: Option<&Value>) -> Option<Vec<
 }
 
 fn parse_episodes(value: Option<&RawValue>) -> Option<Vec<Episode>> {
-    struct Episodes;
-
-    impl<'de> serde::de::Visitor<'de> for Episodes {
-        type Value = Vec<Episode>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an episode array")
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut episodes = Vec::new();
-            while episodes.len() < MAX_EPISODES {
-                let Some(raw) = sequence.next_element::<&RawValue>()? else {
-                    break;
-                };
-                let Some(item) = parse_object_fields(raw, |key| {
-                    matches!(
-                        key,
-                        "id" | "name"
-                            | "title"
-                            | "season"
-                            | "episode"
-                            | "number"
-                            | "released"
-                            | "overview"
-                            | "thumbnail"
-                    )
-                }) else {
-                    continue;
-                };
-                let Some(id) = item.get("id").and_then(json_media_id) else {
-                    continue;
-                };
-                episodes.push(Episode {
-                    id,
-                    title: json_string_field(&item, "name")
-                        .or_else(|| json_string_field(&item, "title")),
-                    season: json_u32(item.get("season")).unwrap_or(0),
-                    episode: json_u32(item.get("episode"))
-                        .or_else(|| json_u32(item.get("number")))
-                        .unwrap_or(0),
-                    released: json_string_field(&item, "released"),
-                    release_date: None,
-                    overview: json_string_field(&item, "overview"),
-                    thumbnail: sanitize_image_url(item.get("thumbnail")),
-                    stream_lookup_id: None,
-                    stream_season: None,
-                    stream_episode: None,
-                    alternate_video_id: None,
-                });
-            }
-            // Validate the rest without allocating discarded rows or a pointer per source entry.
-            while sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(episodes)
-        }
-    }
-
-    let mut deserializer = serde_json::Deserializer::from_str(value?.get());
-    let mut episodes = serde::Deserializer::deserialize_seq(&mut deserializer, Episodes).ok()?;
+    let mut episodes = Vec::new();
+    let mut decoder = serde_json::Deserializer::from_str(value?.get());
+    visit_raw_array(&mut decoder, |raw| {
+        let Some([id, name, title, season, episode, number, released, overview, thumbnail]) =
+            parse_object_fields(
+                raw,
+                [
+                    "id",
+                    "name",
+                    "title",
+                    "season",
+                    "episode",
+                    "number",
+                    "released",
+                    "overview",
+                    "thumbnail",
+                ],
+            )
+        else {
+            return true;
+        };
+        let Some(id) = json_media_id(&id) else {
+            return true;
+        };
+        episodes.push(Episode {
+            id,
+            title: json_string(&name).or_else(|| json_string(&title)),
+            season: json_u32(&season).unwrap_or(0),
+            episode: json_u32(&episode)
+                .or_else(|| json_u32(&number))
+                .unwrap_or(0),
+            released: json_string(&released),
+            release_date: None,
+            overview: json_string(&overview),
+            thumbnail: sanitize_image_url(Some(&thumbnail)),
+            stream_lookup_id: None,
+            stream_season: None,
+            stream_episode: None,
+            alternate_video_id: None,
+        });
+        episodes.len() < MAX_EPISODES
+    })
+    .ok()?;
 
     // Sort after the cap; ties keep addon order. Consumers read this cached order over IPC.
     episodes.sort_by_key(|episode| (episode.season, episode.episode));
@@ -1213,22 +1212,38 @@ fn parse_episodes(value: Option<&RawValue>) -> Option<Vec<Episode>> {
     (!episodes.is_empty()).then_some(episodes)
 }
 
-fn parse_subtitle_items(response: SubtitleResponse<'_>) -> Arc<[AddonSubtitle]> {
+fn parse_subtitle_items<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<[AddonSubtitle]>, D::Error> {
     let mut seen = HashSet::new();
-    response
-        .subtitles
-        .into_iter()
-        .filter_map(|value| serde_json::from_str::<SubtitleItem>(value.get()).ok())
-        .filter_map(parse_subtitle_item)
-        .filter(|item| {
-            let (id, url, lang) = item.dedup_identity();
-            seen.insert((id.to_owned(), url.to_owned(), lang))
-        })
-        .take(MAX_SUBTITLES_PER_ADDON)
-        .collect()
+    let mut subtitles = Vec::new();
+    visit_raw_array(deserializer, |raw| {
+        let Some(item) = serde_json::from_str(raw.get())
+            .ok()
+            .and_then(parse_subtitle_item)
+        else {
+            return true;
+        };
+        let (id, url, lang) = item.dedup_identity();
+        if seen.insert((id.to_owned(), url.to_owned(), lang)) {
+            subtitles.push(item);
+        }
+        subtitles.len() < MAX_SUBTITLES_PER_ADDON
+    })?;
+    Ok(subtitles.into())
 }
 
 fn parse_subtitle_item(parsed: SubtitleItem) -> Option<AddonSubtitle> {
+    let url = bound_optional(
+        parsed.url.filter(|url| {
+            url.len() <= MAX_STRING_CHARS || url.chars().nth(MAX_STRING_CHARS).is_none()
+        }),
+        MAX_STRING_CHARS,
+    )?;
+    if !is_fetchable_http_url(&url) {
+        return None;
+    }
+    let id = bound_optional(parsed.id, MAX_ID_CHARS).unwrap_or_else(|| url.clone());
     let label = [
         &parsed.label,
         &parsed.title,
@@ -1240,26 +1255,12 @@ fn parse_subtitle_item(parsed: SubtitleItem) -> Option<AddonSubtitle> {
         &parsed.filename,
     ]
     .into_iter()
-    .find_map(|value| value.as_ref().and_then(json_string))
-    .and_then(|text| trim_to_max(&text, MAX_SUBTITLE_LABEL_CHARS));
-    let url = bound_optional(
-        parsed
-            .url
-            .filter(|url| url.chars().nth(MAX_STRING_CHARS).is_none()),
-        MAX_STRING_CHARS,
-    )?;
-    let id = bound_optional(parsed.id, MAX_ID_CHARS).unwrap_or_else(|| url.clone());
-
-    // Keep subtitle URL admission aligned with the bounded player download path.
-    if !is_fetchable_http_url(&url) {
-        return None;
-    }
-
+    .find_map(|value| value.as_ref().and_then(json_string));
     Some(AddonSubtitle {
         id,
         url,
         lang: bound_optional(parsed.lang, MAX_EXTRA_NAME_CHARS),
-        label,
+        label: bound_optional(label, MAX_SUBTITLE_LABEL_CHARS),
     })
 }
 
@@ -1285,31 +1286,17 @@ pub(crate) fn parse_fetchable_http_url(url: &str) -> Option<reqwest::Url> {
     (parsed.has_host() && !super::fetch_policy::is_local_address(&parsed)).then_some(parsed)
 }
 
-fn encode_path_segment(value: &str, max_chars: usize) -> Result<String, String> {
+fn encode_path_segment(value: &str, max_chars: usize) -> Result<std::borrow::Cow<'_, str>, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err("Addon resource path is empty.".to_string());
     }
-    if matches!(trimmed, "." | "..") || trimmed.chars().nth(max_chars).is_some() {
+    if matches!(trimmed, "." | "..")
+        || (trimmed.len() > max_chars && trimmed.chars().nth(max_chars).is_some())
+    {
         return Err("Addon resource path is invalid.".to_string());
     }
-    Ok(encode_uri_component(trimmed).into_owned())
-}
-
-fn encode_extra(extra: &CatalogExtra) -> Result<String, String> {
-    let name = trim_to_max(&extra.name, MAX_EXTRA_NAME_CHARS)
-        .ok_or_else(|| "Catalog extra name is empty.".to_string())?;
-    let value = extra
-        .value
-        .trim()
-        .chars()
-        .take(MAX_EXTRA_VALUE_CHARS)
-        .collect::<String>();
-    Ok(format!(
-        "{}={}",
-        encode_uri_component(&name),
-        encode_uri_component(&value)
-    ))
+    Ok(encode_uri_component(trimmed))
 }
 
 pub(crate) fn build_resource_url(
@@ -1326,28 +1313,31 @@ pub(crate) fn build_resource_url(
     let resource = encode_path_segment(resource, MAX_ID_CHARS)?;
     let type_ = encode_path_segment(type_, MAX_ID_CHARS)?;
     let id = encode_path_segment(id, MAX_LOOKUP_ID_CHARS)?;
-    let extra_segment = if extras.is_empty() {
-        None
-    } else if extras.len() > MAX_EXTRAS {
+    if extras.len() > MAX_EXTRAS {
         return Err("Catalog extras exceed the per-request limit.".to_string());
-    } else {
-        let encoded = extras
-            .iter()
-            .map(encode_extra)
-            .collect::<Result<Vec<_>, _>>()?;
-        Some(encoded.join("&"))
-    };
-
-    let resource_path = match extra_segment {
-        Some(extras) => format!("{resource}/{type_}/{id}/{extras}"),
-        None => format!("{resource}/{type_}/{id}"),
-    };
-    let path = if base_path.is_empty() || base_path == "/" {
-        format!("/{resource_path}.json")
-    } else {
-        format!("{base_path}/{resource_path}.json")
-    };
-
+    }
+    let base_path = if base_path == "/" { "" } else { base_path };
+    let mut path =
+        String::with_capacity(base_path.len() + resource.len() + type_.len() + id.len() + 8);
+    path.push_str(base_path);
+    for segment in [resource, type_, id] {
+        path.push('/');
+        path.push_str(&segment);
+    }
+    for (index, extra) in extras.iter().enumerate() {
+        let name = trim_to_max(&extra.name, MAX_EXTRA_NAME_CHARS)
+            .ok_or_else(|| "Catalog extra name is empty.".to_string())?;
+        let value = extra.value.trim();
+        let end = value
+            .char_indices()
+            .nth(MAX_EXTRA_VALUE_CHARS)
+            .map_or(value.len(), |(i, _)| i);
+        path.push(if index == 0 { '/' } else { '&' });
+        path.push_str(&encode_uri_component(&name));
+        path.push('=');
+        path.push_str(&encode_uri_component(&value[..end]));
+    }
+    path.push_str(".json");
     parsed.set_path(&path);
     Ok(parsed.into())
 }
@@ -1358,29 +1348,51 @@ fn is_metahub_episode_thumbnail(url: &str) -> bool {
     })
 }
 
-fn canonical_imdb_anchor(details: &MediaDetails) -> Option<String> {
-    super::skip_times::resolve_imdb_id(&details.id, details.imdb_id.as_deref())
+fn validate_meta_identity(
+    details: &MediaDetails,
+    type_: &str,
+    id: &str,
+) -> Result<(), FetchFailure> {
+    use crate::commands::normalize_watch_progress_type;
+    if let Some(requested) = super::normalize_imdb_id(id) {
+        if canonical_imdb_anchor(details).is_some_and(|actual| actual != requested) {
+            return Err(FetchFailure::Fatal(
+                "Metadata IMDb ID does not match the requested title.".into(),
+            ));
+        }
+    }
+    let actual = normalize_watch_progress_type(&details.type_);
+    if actual.is_none() || actual != normalize_watch_progress_type(type_) {
+        return Err(FetchFailure::Fatal(
+            "Metadata type does not match the requested media type.".into(),
+        ));
+    }
+    Ok(())
 }
 
-pub(crate) fn needs_cinemeta_artwork(details: &MediaDetails) -> bool {
-    cinemeta_artwork_anchor(details).is_some()
+fn canonical_imdb_anchor(details: &MediaDetails) -> Option<String> {
+    super::resolve_imdb_id(&details.id, details.imdb_id.as_deref())
 }
 
 fn cinemeta_artwork_anchor(details: &MediaDetails) -> Option<String> {
-    if matches!(details.type_.as_str(), "series" | "anime")
-        && details.episodes.iter().flatten().any(|episode| {
-            episode.thumbnail.is_none()
-                || (details.is_anime
-                    && episode
-                        .thumbnail
-                        .as_deref()
-                        .is_some_and(is_metahub_episode_thumbnail))
-        })
-    {
-        canonical_imdb_anchor(details)
-    } else {
-        None
+    if !matches!(details.type_.as_str(), "series" | "anime") {
+        return None;
     }
+    let episodes = details.episodes.as_deref()?;
+    let needed = if details.is_anime {
+        // Anime also uses the matched IDs for playback.
+        episodes.iter().any(|ep| ep.release_date.is_some())
+            && episodes.iter().any(|ep| {
+                ep.thumbnail
+                    .as_deref()
+                    .is_none_or(is_metahub_episode_thumbnail)
+            })
+    } else {
+        episodes
+            .iter()
+            .any(|ep| ep.release_date.is_some() && ep.thumbnail.is_none())
+    };
+    needed.then(|| canonical_imdb_anchor(details)).flatten()
 }
 
 fn artwork_title(title: Option<&str>) -> Option<String> {
@@ -1420,7 +1432,7 @@ impl<'a> ArtworkIdentity<'a> {
                 Some(
                     self.title
                         .as_deref()
-                        .filter(|title| title.chars().count() >= 8)?,
+                        .filter(|title| title.chars().nth(7).is_some())?,
                 ),
                 None,
             ),
@@ -1436,8 +1448,12 @@ fn pair_episode_artwork<'k>(
     passes: usize,
 ) -> Vec<Option<usize>> {
     let mut pairs = vec![None; source.len()];
-    let mut used = HashSet::new();
+    let mut used = vec![false; target.len()];
+    let mut matched = 0;
     for pass in 0..passes {
+        if matched == source.len().min(target.len()) {
+            break;
+        }
         let unique = |rows: &'k [ArtworkIdentity<'_>]| {
             let mut keys = HashMap::new();
             for (index, row) in rows.iter().enumerate() {
@@ -1453,8 +1469,10 @@ fn pair_episode_artwork<'k>(
         let target_keys = unique(target);
         for (key, index) in source_keys {
             if let (Some(index), Some(Some(target))) = (index, target_keys.get(&key)) {
-                if pairs[index].is_none() && used.insert(*target) {
+                if pairs[index].is_none() && !used[*target] {
+                    used[*target] = true;
                     pairs[index] = Some(*target);
+                    matched += 1;
                 }
             }
         }
@@ -1462,7 +1480,45 @@ fn pair_episode_artwork<'k>(
     pairs
 }
 
-fn merge_cinemeta_artwork(details: &mut MediaDetails, artwork: &MediaDetails) -> Vec<bool> {
+pub(crate) fn cinemeta_video_id<'a>(
+    details: &MediaDetails,
+    artwork: &'a MediaDetails,
+    index: usize,
+) -> Option<&'a str> {
+    let episodes = details.episodes.as_deref()?;
+    let episode = episodes.get(index)?;
+    let day = episode.release_date.as_deref()?;
+    // Both Cinemeta passes require the same day. Keep every same-day sibling for ambiguity checks.
+    let same_day = |row: &&Episode| row.release_date.as_deref() == Some(day);
+    let targets: Vec<_> = artwork
+        .episodes
+        .as_deref()?
+        .iter()
+        .filter(same_day)
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let source_index = episodes[..index].iter().filter(same_day).count();
+    let sources: Vec<_> = episodes
+        .iter()
+        .filter(same_day)
+        .map(ArtworkIdentity::episode)
+        .collect();
+    let identities: Vec<_> = targets
+        .iter()
+        .copied()
+        .map(ArtworkIdentity::episode)
+        .collect();
+    let target = pair_episode_artwork(&sources, &identities, 2)[source_index]?;
+    let id = targets[target].id.as_str();
+    (!id.trim().is_empty() && id != episode.id).then_some(id)
+}
+
+pub(crate) fn merge_cinemeta_artwork(
+    details: &mut MediaDetails,
+    artwork: &MediaDetails,
+) -> Vec<bool> {
     let episodes = details.episodes.as_deref_mut().unwrap_or_default();
     let targets = artwork.episodes.as_deref().unwrap_or_default();
     let pairs = pair_episode_artwork(
@@ -1523,40 +1579,41 @@ struct RawTvmazeEpisode {
 }
 
 fn compact_tvmaze_episodes(body: Vec<u8>) -> Result<Vec<u8>, String> {
-    let rows: Vec<&RawValue> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let mut decoder = serde_json::Deserializer::from_slice(&body);
     let mut out = Vec::from(*b"[");
     let mut row_buf = Vec::new();
-    for row in rows
-        .into_iter()
-        .filter_map(|raw| {
-            // Typed deserialization skips huge `summary` HTML and `_links` without allocating them.
-            let row: RawTvmazeEpisode = serde_json::from_str(raw.get()).ok()?;
-            let image = ["original", "medium"]
-                .into_iter()
-                .find_map(|size| row.image[size].as_str().and_then(normalize_image_url));
-            Some(TvmazeEpisodeArtwork {
-                special: row.type_.as_str() != Some("regular") || row.number.is_null(),
-                airdate: json_string(&row.airdate).filter(|day| !day.is_empty()),
-                title: artwork_title(json_string(&row.name).as_deref()),
-                image,
-            })
-        })
-        .take(2_500)
-    {
+    let mut count = 0;
+    visit_raw_array(&mut decoder, |raw| {
+        let Ok(row) = serde_json::from_str::<RawTvmazeEpisode>(raw.get()) else {
+            return true;
+        };
+        let image = ["original", "medium"]
+            .into_iter()
+            .find_map(|size| row.image[size].as_str().and_then(normalize_image_url));
+        let row = TvmazeEpisodeArtwork {
+            special: row.type_.as_str() != Some("regular") || row.number.is_null(),
+            airdate: json_string(&row.airdate),
+            title: artwork_title(json_string(&row.name).as_deref()),
+            image,
+        };
         row_buf.clear();
         if serde_json::to_writer(&mut row_buf, &row).is_err() {
-            break;
+            return false;
         }
         let sep = usize::from(out.len() > 1);
         // Leave headroom below the shared 256 KiB enrichment cache envelope.
         if out.len() + sep + row_buf.len() + 1 > 200 * 1024 {
-            break;
+            return false;
         }
         if sep == 1 {
             out.push(b',');
         }
         out.extend_from_slice(&row_buf);
-    }
+        count += 1;
+        count < 2_500
+    })
+    .and_then(|()| decoder.end())
+    .map_err(|e| e.to_string())?;
     out.push(b']');
     Ok(out)
 }
@@ -1568,47 +1625,158 @@ fn decode_tvmaze_episodes(bytes: &[u8]) -> Result<(Vec<TvmazeEpisodeArtwork>, bo
     Ok((rows, empty))
 }
 
-pub(crate) async fn enrich_missing_episode_artwork(
-    enrichment: &super::enrichment::EnrichmentClient,
-    details: &mut MediaDetails,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EpisodeArtworkPlan {
+    imdb_id: String,
+    candidates: Vec<usize>,
+}
+
+pub(crate) fn episode_artwork_plan(
+    details: &MediaDetails,
     cinemeta_matched: &[bool],
-) {
-    use super::enrichment::Source;
+) -> Option<EpisodeArtworkPlan> {
     if !matches!(details.type_.as_str(), "series" | "anime") {
-        return;
+        return None;
     }
-    let is_anime = details.is_anime;
-    let needs_artwork = |index: usize, ep: &Episode| {
-        ep.thumbnail.is_none()
-            || (is_anime
-                && ep.season != 1
-                && !cinemeta_matched.get(index).copied().unwrap_or(false)
-                && ep
-                    .thumbnail
-                    .as_deref()
-                    .is_some_and(is_metahub_episode_thumbnail))
-    };
-    if !details
+    let imdb_id = canonical_imdb_anchor(details)?;
+    let candidates: Vec<_> = details
         .episodes
+        .as_deref()?
         .iter()
-        .flatten()
         .enumerate()
-        .any(|(index, ep)| needs_artwork(index, ep))
-    {
-        return;
+        .filter_map(|(index, ep)| {
+            let needs_artwork = ep.thumbnail.is_none()
+                || (details.is_anime
+                    && ep.season != 1
+                    && !cinemeta_matched.get(index).copied().unwrap_or(false)
+                    && ep
+                        .thumbnail
+                        .as_deref()
+                        .is_some_and(is_metahub_episode_thumbnail));
+            // Only TVmaze's anime pass can pair an undated episode by title.
+            (needs_artwork
+                && (ep.release_date.is_some()
+                    || (details.is_anime && ArtworkIdentity::episode(ep).key(2).is_some())))
+            .then_some(index)
+        })
+        .collect();
+    (!candidates.is_empty()).then_some(EpisodeArtworkPlan {
+        imdb_id,
+        candidates,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeArtworkInput {
+    season: u32,
+    title: Option<String>,
+    release_date: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EpisodeArtworkRequest {
+    plan: EpisodeArtworkPlan,
+    is_anime: bool,
+    episodes: Vec<EpisodeArtworkInput>,
+}
+
+impl EpisodeArtworkRequest {
+    pub(crate) async fn fetch(
+        self,
+        client: &AddonResourceClient,
+        enrichment: &super::enrichment::EnrichmentClient,
+        normalize: fn(MediaDetails) -> MediaDetails,
+    ) -> Result<Vec<(usize, String)>, String> {
+        let imdb_id = super::normalize_imdb_id(&self.plan.imdb_id)
+            .ok_or_else(|| "Invalid episode artwork title.".to_string())?;
+        if self.episodes.len() > MAX_EPISODES
+            || self.plan.candidates.len() > self.episodes.len()
+            || self
+                .plan
+                .candidates
+                .iter()
+                .any(|index| *index >= self.episodes.len())
+            || self.episodes.iter().any(|row| {
+                row.title
+                    .as_ref()
+                    .is_some_and(|title| title.len() > MAX_STRING_CHARS * 4)
+                    || row.release_date.as_ref().is_some_and(|day| day.len() > 10)
+            })
+        {
+            return Err("Invalid episode artwork rows.".to_string());
+        }
+        let mut candidates = self.plan.candidates;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source: Vec<_> = self
+            .episodes
+            .iter()
+            .map(|row| ArtworkIdentity {
+                special: row.season == 0,
+                title: artwork_title(row.title.as_deref()),
+                day: row.release_date.as_deref(),
+            })
+            .collect();
+        let mut artwork = Vec::new();
+        // Anime Cinemeta matches arrive with the playable coordinates.
+        if !self.is_anime {
+            if let Some(meta) = client
+                .load_cinemeta_episode_artwork(&imdb_id, normalize)
+                .await
+            {
+                let episodes = meta.episodes.as_deref().unwrap_or_default();
+                let targets: Vec<_> = episodes.iter().map(ArtworkIdentity::episode).collect();
+                let pairs = pair_episode_artwork(&source, &targets, 2);
+                candidates.retain(|&index| {
+                    let Some(thumbnail) =
+                        pairs[index].and_then(|target| episodes[target].thumbnail.as_ref())
+                    else {
+                        return true;
+                    };
+                    artwork.push((index, thumbnail.clone()));
+                    false
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            match fetch_tvmaze_episode_artwork(
+                enrichment,
+                &imdb_id,
+                &source,
+                &candidates,
+                self.is_anime,
+            )
+            .await
+            {
+                Ok(additional) => artwork.extend(additional),
+                Err(error) if artwork.is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(artwork)
     }
-    let Some(imdb) = canonical_imdb_anchor(details) else {
-        return;
-    };
-    let Ok(Some((show_id, _))) = super::title_credits::load_tvmaze_show(enrichment, &imdb).await
-    else {
-        return;
+}
+
+async fn fetch_tvmaze_episode_artwork(
+    enrichment: &super::enrichment::EnrichmentClient,
+    imdb_id: &str,
+    source: &[ArtworkIdentity<'_>],
+    candidates: &[usize],
+    is_anime: bool,
+) -> Result<Vec<(usize, String)>, String> {
+    use super::enrichment::Source;
+    let Some(show_id) = super::tvmaze::load_tvmaze_show_id(enrichment, imdb_id).await? else {
+        return Ok(Vec::new());
     };
     let url = format!(
         "{}/shows/{show_id}/episodes?specials=1",
         enrichment.base_url(Source::Tvmaze)
     );
-    let Ok(rows) = enrichment
+    let mut rows = enrichment
         .load_compacted(
             &format!("tvmaze-episodes:v2:{show_id}"),
             Source::Tvmaze,
@@ -1617,32 +1785,50 @@ pub(crate) async fn enrich_missing_episode_artwork(
             Some(compact_tvmaze_episodes),
             decode_tvmaze_episodes,
         )
-        .await
-    else {
-        return;
-    };
-    let episodes = details.episodes.as_deref_mut().unwrap_or_default();
+        .await?;
     let pairs = pair_episode_artwork(
-        &episodes
-            .iter()
-            .map(ArtworkIdentity::episode)
-            .collect::<Vec<_>>(),
+        source,
         &rows
-            .iter()
+            .iter_mut()
             .map(|row| ArtworkIdentity {
                 special: row.special,
-                title: row.title.clone(),
+                title: row.title.take(),
                 day: row.airdate.as_deref(),
             })
             .collect::<Vec<_>>(),
         if is_anime { 3 } else { 2 },
     );
-    for (index, (ep, target)) in episodes.iter_mut().zip(pairs).enumerate() {
-        if let Some(target) = target.filter(|_| needs_artwork(index, ep)) {
-            // Disk cache is untrusted too; reapply the image gate on replay.
-            if let Some(image) = rows[target].image.as_deref().and_then(normalize_image_url) {
-                ep.thumbnail = Some(image);
-            }
+    Ok(candidates
+        .iter()
+        .filter_map(|&index| {
+            let target = pairs[index]?;
+            let image = normalize_image_url(rows[target].image.as_deref()?)?;
+            Some((index, image))
+        })
+        .collect())
+}
+
+pub(crate) async fn enrich_missing_episode_artwork(
+    enrichment: &super::enrichment::EnrichmentClient,
+    details: &mut MediaDetails,
+    cinemeta_matched: &[bool],
+) {
+    let Some(plan) = episode_artwork_plan(details, cinemeta_matched) else {
+        return;
+    };
+    let episodes = details.episodes.as_deref_mut().unwrap_or_default();
+    let source: Vec<_> = episodes.iter().map(ArtworkIdentity::episode).collect();
+    if let Ok(artwork) = fetch_tvmaze_episode_artwork(
+        enrichment,
+        &plan.imdb_id,
+        &source,
+        &plan.candidates,
+        details.is_anime,
+    )
+    .await
+    {
+        for (index, image) in artwork {
+            episodes[index].thumbnail = Some(image);
         }
     }
 }

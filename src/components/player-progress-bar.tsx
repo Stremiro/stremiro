@@ -15,7 +15,7 @@ import type { SkipSegment } from '@/lib/api';
 import { useWindowRelease } from '@/hooks/use-window-release';
 import { subscribeWhileHidden, type PlaybackClock } from '@/lib/player-clock';
 import { chapterCutMask } from '@/lib/player-dom';
-import { SKIP_SEGMENT_LABELS } from '@/lib/player-skip';
+import { findSkipSegment, SKIP_SEGMENT_LABELS } from '@/lib/player-skip';
 import { clamp, cn, formatTime } from '@/lib/utils';
 
 const SKIP_SEGMENT_STYLES: Record<string, { color: string; badge: string }> = {
@@ -219,8 +219,8 @@ export function PlayerProgressBar({
   const pendingHoverXRef = useRef<number | null>(null);
 
   // Preview state stays local — pointermove during a drag re-renders this bar only, not the player page.
-  const [seekPreviewTime, setSeekPreviewTime] = useState<number | null>(null);
-  const subscribeToTicks = active || seekPreviewTime !== null || keyboardFocused;
+  const [dragging, setDragging] = useState(false);
+  const subscribeToTicks = active || dragging || keyboardFocused;
   const currentTime = useSyncExternalStore(
     subscribeToTicks ? clock.subscribe : subscribeWhileHidden,
     clock.getSnapshot,
@@ -229,13 +229,10 @@ export function PlayerProgressBar({
     subscribeToTicks ? bufferedClock.subscribe : subscribeWhileHidden,
     bufferedClock.getSnapshot,
   );
-  const [hoverPct, setHoverPct] = useState<number | null>(null);
-  const hoverTime = hoverPct === null ? null : (hoverPct / 100) * duration;
-  const hoverSegment =
-    hoverTime === null
-      ? null
-      : (skipSegments.find((seg) => hoverTime >= seg.start_time && hoverTime <= seg.end_time) ??
-        null);
+  const [hoverFraction, setHoverFraction] = useState<number | null>(null);
+  const hoverPct = hoverFraction === null ? null : hoverFraction * 100;
+  const hoverTime = hoverFraction === null ? null : hoverFraction * duration;
+  const hoverSegment = hoverTime === null ? null : findSkipSegment(skipSegments, hoverTime);
 
   const getSeekFraction = (clientX: number, rectOverride?: DOMRect | null): number | null => {
     const rect = rectOverride || progressBarRef.current?.getBoundingClientRect();
@@ -257,8 +254,7 @@ export function PlayerProgressBar({
       if (pendingClientX === null) return;
       const fraction = getSeekFraction(pendingClientX, dragRectRef.current);
       if (fraction === null) return;
-      setHoverPct(fraction * 100);
-      if (dragPointerIdRef.current !== null) setSeekPreviewTime(fraction * duration);
+      setHoverFraction(fraction);
     });
   };
 
@@ -269,7 +265,7 @@ export function PlayerProgressBar({
       hoverRafRef.current = null;
     }
     pendingHoverXRef.current = null;
-    setHoverPct(null);
+    setHoverFraction(null);
   }, []);
 
   // Abort the drag without seeking; safe twice — the pointer id clears first, so the release's `lostpointercapture` is a no-op.
@@ -281,7 +277,7 @@ export function PlayerProgressBar({
     if (progressBarRef.current?.hasPointerCapture(pointerId)) {
       progressBarRef.current.releasePointerCapture(pointerId);
     }
-    setSeekPreviewTime(null);
+    setDragging(false);
     clearHoverState();
   }, [clearHoverState]);
 
@@ -337,8 +333,8 @@ export function PlayerProgressBar({
     dragPointerIdRef.current = e.pointerId;
     dragRectRef.current = rect;
 
-    setSeekPreviewTime(frac * duration);
-    setHoverPct(frac * 100);
+    setDragging(true);
+    setHoverFraction(frac);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -352,7 +348,7 @@ export function PlayerProgressBar({
 
     // Clear the pointer id before releasing capture so `lostpointercapture` can't cancel the seek committing here.
     const pointerId = e.pointerId;
-    const rect = dragRectRef.current;
+    const rect = e.currentTarget.getBoundingClientRect();
     dragPointerIdRef.current = null;
     dragRectRef.current = null;
     clearHoverState();
@@ -363,20 +359,19 @@ export function PlayerProgressBar({
       // A mouse released over the bar keeps its hover readout instead of blinking out until the next move.
       if (
         e.pointerType === 'mouse' &&
-        rect &&
         e.clientX >= rect.left &&
         e.clientX <= rect.right &&
         e.clientY >= rect.top &&
         e.clientY <= rect.bottom
       ) {
-        setHoverPct(frac * 100);
+        setHoverFraction(frac);
       }
     }
 
     if (e.currentTarget.hasPointerCapture(pointerId)) {
       e.currentTarget.releasePointerCapture(pointerId);
     }
-    setSeekPreviewTime(null);
+    setDragging(false);
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -398,7 +393,7 @@ export function PlayerProgressBar({
 
     // Shift = fine scrub, matching the global arrow hotkeys (±10, Shift ±5).
     const step = event.shiftKey ? 5 : 10;
-    const activeTime = seekPreviewTime ?? clock.ref.current;
+    const activeTime = clock.ref.current;
     let nextTime: number | null = null;
 
     switch (event.key) {
@@ -420,20 +415,23 @@ export function PlayerProgressBar({
 
     event.preventDefault();
     event.stopPropagation();
+    if (dragPointerIdRef.current !== null) return;
+    clearHoverState();
+    setKeyboardFocused(true);
     // No local preview — the parent's optimistic seek updates currentTime; a preview set here would pin the bar at the target.
     void Promise.resolve(onSeek(nextTime)).catch(() => undefined);
   };
 
   const canSeek = Number.isFinite(duration) && duration > 0;
-  const displayTime = seekPreviewTime ?? currentTime;
+  const displayTime = dragging && hoverTime !== null ? hoverTime : currentTime;
   const progressPct = duration > 0 ? clamp((displayTime / duration) * 100, 0, 100) : 0;
   const showTooltip = canSeek && (hoverPct !== null || keyboardFocused);
-  const tooltipTime = keyboardFocused ? displayTime : (hoverTime ?? displayTime);
-  const tooltipPct = keyboardFocused ? progressPct : (hoverPct ?? progressPct);
-  const tooltipSegment = keyboardFocused
-    ? (skipSegments.find((seg) => displayTime >= seg.start_time && displayTime <= seg.end_time) ??
-      null)
-    : hoverSegment;
+  const tooltipTime = hoverTime ?? displayTime;
+  const tooltipPct = hoverPct ?? progressPct;
+  const tooltipSegment =
+    hoverTime === null && keyboardFocused
+      ? findSkipSegment(skipSegments, displayTime)
+      : hoverSegment;
   const tooltipInset = Math.min(tooltipSize.tooltip / 2 + 4, tooltipSize.rail / 2);
   const tooltipLeft = clamp(
     (tooltipPct / 100) * tooltipSize.rail,
@@ -447,7 +445,9 @@ export function PlayerProgressBar({
     const tooltip = tooltipRef.current;
     if (!rail || !tooltip) return;
     const measure = () => {
-      const railWidth = rail.getBoundingClientRect().width;
+      const rect = rail.getBoundingClientRect();
+      if (dragPointerIdRef.current !== null) dragRectRef.current = rect;
+      const railWidth = rect.width;
       const tooltipWidth = tooltip.getBoundingClientRect().width;
       setTooltipSize((previous) =>
         previous.rail === railWidth && previous.tooltip === tooltipWidth

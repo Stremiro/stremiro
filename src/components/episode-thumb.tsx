@@ -8,7 +8,6 @@ export function EpisodeThumb({
   episode,
   src,
   fallbackSrc,
-  fallbackLabel,
   fadeIn,
   children,
   isSpoiler,
@@ -21,7 +20,6 @@ export function EpisodeThumb({
   episode: number;
   src?: string;
   fallbackSrc?: string;
-  fallbackLabel?: ReactNode;
   fadeIn?: boolean;
   children?: ReactNode;
   isSpoiler?: boolean;
@@ -32,16 +30,15 @@ export function EpisodeThumb({
   stripClassName?: string;
 }) {
   const primarySrc = src || fallbackSrc;
-  const secondarySrc = src && fallbackSrc && src !== fallbackSrc ? fallbackSrc : undefined;
   return (
     <div className={cn('relative shrink-0 overflow-hidden bg-zinc-900', className)}>
       <div className={cn('absolute inset-0 flex items-center justify-center', fallbackClassName)}>
-        {fallbackLabel ?? `E${episode}`}
+        E{episode}
       </div>
       {primarySrc && (
         <RemoteImage
           src={primarySrc}
-          fallbackSrc={secondarySrc}
+          fallbackSrc={fallbackSrc}
           fadeIn={fadeIn}
           loading='lazy'
           className={cn(

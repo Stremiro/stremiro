@@ -1,8 +1,6 @@
-use super::config_store::get_trimmed_store_string;
 use super::{
     language::{
-        infer_track_preferred_language,
-        normalize_language_token as normalize_backend_language_token,
+        infer_track_preferred_language, normalize_language_token,
         normalize_track_language_candidate,
         resolve_preferred_track_selection as resolve_track_language_selection,
         supported_language_options, SupportedLanguage, TrackLanguageCandidate,
@@ -28,10 +26,6 @@ pub enum PlaybackLanguagePreferenceKind {
 const PREFERRED_AUDIO_LANGUAGE_STORE_KEY: &str = "preferred_audio_language";
 const PREFERRED_SUBTITLE_LANGUAGE_STORE_KEY: &str = "preferred_subtitle_language";
 
-pub(crate) fn sanitize_language_pref(value: Option<&str>, allow_off: bool) -> Option<String> {
-    normalize_backend_language_token(value, allow_off)
-}
-
 /// Save-boundary variant: `None` clears, but a supplied value failing normalization
 /// is rejected rather than silently wiping the stored preference.
 fn sanitize_language_pref_for_save(
@@ -40,7 +34,7 @@ fn sanitize_language_pref_for_save(
 ) -> Result<Option<String>, String> {
     value
         .map(|raw| {
-            sanitize_language_pref(Some(&raw), allow_off)
+            normalize_language_token(Some(&raw), allow_off)
                 .ok_or_else(|| "Invalid language preference.".to_string())
         })
         .transpose()
@@ -49,15 +43,18 @@ fn sanitize_language_pref_for_save(
 pub(crate) fn read_playback_language_preferences_from_store(
     store: &DurableStore,
 ) -> PlaybackLanguagePreferences {
+    let read_language = |key: &str, allow_off| {
+        store.with_value(key, |value| {
+            // Stored strings historically trim before applying the language token limit.
+            normalize_language_token(
+                value.and_then(serde_json::Value::as_str).map(str::trim),
+                allow_off,
+            )
+        })
+    };
     PlaybackLanguagePreferences {
-        preferred_audio_language: sanitize_language_pref(
-            get_trimmed_store_string(store, PREFERRED_AUDIO_LANGUAGE_STORE_KEY).as_deref(),
-            false,
-        ),
-        preferred_subtitle_language: sanitize_language_pref(
-            get_trimmed_store_string(store, PREFERRED_SUBTITLE_LANGUAGE_STORE_KEY).as_deref(),
-            true,
-        ),
+        preferred_audio_language: read_language(PREFERRED_AUDIO_LANGUAGE_STORE_KEY, false),
+        preferred_subtitle_language: read_language(PREFERRED_SUBTITLE_LANGUAGE_STORE_KEY, true),
     }
 }
 
@@ -196,17 +193,14 @@ pub async fn get_effective_playback_language_preferences(
         .await
 }
 
-/// Bound on the candidate list: real files carry tens of tracks, so a larger
-/// payload is hostile input, not data.
-const MAX_TRACK_LANGUAGE_CANDIDATES: usize = 512;
-
 #[command]
 pub async fn resolve_preferred_track_selection(
     tracks: Vec<TrackLanguageCandidate>,
     preferred_language: Option<String>,
     selected_track_id: Option<i64>,
+    include_alternatives: Option<bool>,
 ) -> Result<TrackLanguageSelectionResolution, String> {
-    if tracks.len() > MAX_TRACK_LANGUAGE_CANDIDATES {
+    if tracks.len() > super::player_track_commands::MAX_TRACK_LIST_COUNT as usize {
         return Err("Too many track language candidates.".to_string());
     }
     let tracks = tracks
@@ -217,6 +211,7 @@ pub async fn resolve_preferred_track_selection(
         &tracks,
         preferred_language.as_deref(),
         selected_track_id,
+        include_alternatives.unwrap_or(false),
     ))
 }
 

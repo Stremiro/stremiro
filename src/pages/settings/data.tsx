@@ -1,4 +1,10 @@
-import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  type QueryClient,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   Bookmark,
   DatabaseBackup,
@@ -57,6 +63,23 @@ interface DataCategory {
   invalidateCaches?: () => Promise<void>;
 }
 
+async function importBackup(queryClient: QueryClient) {
+  let result: ImportResult | null | undefined;
+  await flushPendingAppWrites();
+  try {
+    result = await api.importAppDataFromFile();
+    return result;
+  } finally {
+    // A failed restore may have written earlier domains before it failed.
+    if (result !== null) {
+      await invalidateStoredDataQueries(queryClient, {
+        settingsChanged: result?.settings_restored ?? true,
+        addonsChanged: (result?.addons_imported ?? 0) > 0,
+      });
+    }
+  }
+}
+
 function BackupRestore() {
   const queryClient = useQueryClient();
   const isWorking = useIsMutating({ mutationKey: DATA_MUTATION_KEY }) > 0;
@@ -75,19 +98,7 @@ function BackupRestore() {
   const importMutation = useMutation({
     mutationKey: DATA_MUTATION_KEY,
     mutationFn: async () => {
-      let result: ImportResult | null | undefined;
-      await flushPendingAppWrites();
-      try {
-        result = await api.importAppDataFromFile();
-      } finally {
-        // A failed restore may have written earlier domains before it failed.
-        if (result !== null) {
-          await invalidateStoredDataQueries(queryClient, {
-            settingsChanged: result?.settings_restored ?? true,
-            addonsChanged: (result?.addons_imported ?? 0) > 0,
-          });
-        }
-      }
+      const result = await importBackup(queryClient);
       if (!result) return;
       const summary = [
         `${result.history_imported} history`,

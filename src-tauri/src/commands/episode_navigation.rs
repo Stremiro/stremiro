@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use tauri::command;
 
 use super::calendar_commands::date_ordinal;
-use super::{js_trim, normalize_media_id};
+use super::{js_trim, validated_media_id};
 
 const EPISODE_NAVIGATION_MAX_EPISODES: usize = 2_000;
 
@@ -126,36 +126,29 @@ pub(crate) fn get_unaired_episode_indices(
         .collect())
 }
 
-// In-process only: never serialized to IPC or persisted, so no serde derives.
-#[derive(Debug, Clone)]
-pub(crate) struct SourceEpisodeCoordinates {
-    pub lookup_id: String,
+pub(crate) struct SourceEpisodeCoordinates<'a> {
+    pub lookup_id: &'a str,
     pub season: u32,
     pub episode: u32,
 }
 
-pub(crate) fn build_source_episode_coordinates(
-    episode: &Episode,
-    fallback_lookup_id: &str,
-) -> SourceEpisodeCoordinates {
-    // Empty/blank addon IDs count as missing so degenerate payloads fall
-    // through to the IMDb anchor and caller fallback like the UI layer does.
+pub(crate) fn build_source_episode_coordinates<'a>(
+    episode: &'a Episode,
+    fallback_lookup_id: &'a str,
+) -> SourceEpisodeCoordinates<'a> {
     SourceEpisodeCoordinates {
-        lookup_id: non_blank_opt(episode.stream_lookup_id.as_deref())
-            .unwrap_or(fallback_lookup_id)
-            .to_string(),
+        lookup_id: non_blank_opt(episode.stream_lookup_id.as_deref().map(js_trim))
+            .unwrap_or(fallback_lookup_id),
         season: episode.stream_season.unwrap_or(episode.season),
         episode: episode.stream_episode.unwrap_or(episode.episode),
     }
 }
 
 pub(crate) fn additional_episode_video_id(
-    episode: &Episode,
-    source: &SourceEpisodeCoordinates,
+    video_id: &str,
+    source: &SourceEpisodeCoordinates<'_>,
 ) -> Option<String> {
-    let id = normalize_media_id(js_trim(
-        episode.alternate_video_id.as_deref().unwrap_or(&episode.id),
-    ))?;
+    let id = validated_media_id(js_trim(video_id))?;
     if source.lookup_id.starts_with("tt")
         && id.starts_with("tt")
         && source.lookup_id.split(':').next() != id.split(':').next()
@@ -164,7 +157,7 @@ pub(crate) fn additional_episode_video_id(
     }
     (id != source.lookup_id
         && id != format!("{}:{}:{}", source.lookup_id, source.season, source.episode))
-    .then_some(id)
+    .then(|| id.to_owned())
 }
 
 #[cfg(test)]

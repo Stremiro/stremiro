@@ -201,23 +201,21 @@ fn normalize_episode_metadata(mut episode: Episode) -> Episode {
     episode
 }
 
-pub(crate) fn days_in_month(year: u32, month: u32) -> Option<u32> {
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let is_leap_year =
-                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-            if is_leap_year {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
+/// One-based Gregorian day. Month offsets include the end of December for validation.
+pub(crate) fn day_of_year(year: u32, month: u32, day: u32) -> Option<u32> {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let offsets = if leap {
+        &[0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366]
+    } else {
+        &[0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365]
     };
-
-    Some(days)
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let month = month as usize;
+    let start = offsets[month - 1];
+    let end = offsets[month];
+    (1..=end - start).contains(&day).then(|| start + day)
 }
 
 fn parse_release_date(value: Option<&str>) -> (Option<String>, bool) {
@@ -231,8 +229,7 @@ fn parse_release_date(value: Option<&str>) -> (Option<String>, bool) {
         let (Ok(year), Ok(month), Ok(day)) = (year.parse(), month.parse(), day.parse()) else {
             return (None, false);
         };
-        let valid = (1889..=2100).contains(&year)
-            && days_in_month(year, month).is_some_and(|max_day| (1..=max_day).contains(&day));
+        let valid = (1889..=2100).contains(&year) && day_of_year(year, month, day).is_some();
         return (
             valid.then(|| format!("{year:04}-{month:02}-{day:02}")),
             valid && captures.get(0).is_some_and(|matched| matched.start() == 0),

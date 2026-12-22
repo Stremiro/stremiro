@@ -1,14 +1,24 @@
 import { useSyncExternalStore } from 'react';
-import { toLocalMidnight } from '@/lib/schedule-dates';
 
 // Single shared midnight-rollover clock; consumers subscribe rather than arming their own timers.
-let currentDay = toLocalMidnight(Temporal.Now.plainDateISO());
+function readLocalDay() {
+  const timeZone = Temporal.Now.timeZoneId();
+  const date = Temporal.Now.plainDateISO(timeZone);
+  const midnightMs = date.toZonedDateTime(timeZone).epochMilliseconds;
+  return { date, timeZone, midnightMs };
+}
+
+let currentDay = readLocalDay();
 const listeners = new Set<() => void>();
 let timer = 0;
 
 function updateDay() {
-  const next = toLocalMidnight(Temporal.Now.plainDateISO());
-  if (next.getTime() !== currentDay.getTime()) {
+  const next = readLocalDay();
+  if (
+    next.midnightMs !== currentDay.midnightMs ||
+    next.timeZone !== currentDay.timeZone ||
+    !next.date.equals(currentDay.date)
+  ) {
     currentDay = next;
     listeners.forEach((listener) => listener());
   }
@@ -20,7 +30,8 @@ function scheduleMidnight() {
       updateDay();
       scheduleMidnight();
     },
-    toLocalMidnight(Temporal.Now.plainDateISO().add({ days: 1 })).getTime() - Date.now(),
+    currentDay.date.add({ days: 1 }).toZonedDateTime(currentDay.timeZone).epochMilliseconds -
+      Date.now(),
   );
 }
 
@@ -50,6 +61,6 @@ function subscribe(listener: () => void) {
   };
 }
 
-export function useLocalDay(): Date {
+export function useLocalDay() {
   return useSyncExternalStore(subscribe, () => currentDay);
 }

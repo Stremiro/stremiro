@@ -7,7 +7,6 @@ import { useRemoveFromContinueWatching, useResumeRail } from '@/hooks/use-media-
 import type { ResumeRailEntry } from '@/lib/api';
 import { isSameMediaKind, watchProgressItemKey } from '@/lib/history-playback';
 import { usePlayerSession } from '@/lib/player-session';
-import { toLocalDate } from '@/lib/schedule-dates';
 import { cn, isSeriesLikeMediaType, queryNeedsRetry } from '@/lib/utils';
 import { HorizontalMediaRail, HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS } from './horizontal-media-rail';
 
@@ -33,9 +32,9 @@ export function isActiveResumeRow(
 }
 
 export function ResumeSection() {
-  const localDay = useLocalDay();
-  const localToday = toLocalDate(localDay).toString();
-  const resumeRailQuery = useResumeRail(localToday, localDay.getTime());
+  const { date, midnightMs } = useLocalDay();
+  const localToday = date.toString();
+  const resumeRailQuery = useResumeRail(localToday, midnightMs);
   const {
     data: entries = EMPTY_ENTRIES,
     isLoading,

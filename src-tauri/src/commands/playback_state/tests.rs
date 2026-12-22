@@ -49,7 +49,7 @@ fn least_active_eviction_preserves_original_order_for_recency_ties() {
         let scored = index
             .iter()
             .enumerate()
-            .map(|(ordinal, key)| (key.clone(), if key == "c" { 5 } else { 10 }, ordinal))
+            .map(|(ordinal, key)| (if key == "c" { 5 } else { 10 }, ordinal))
             .collect();
         super::evict_least_active(&fixture.store, &mut index, scored, overflow, str::to_string);
         assert_eq!(index, expected);
@@ -170,6 +170,36 @@ fn source_health_recovers_from_future_dated_reputation() {
         );
         assert_eq!(fixture.store.get(&item_key), saved);
     }
+}
+
+#[test]
+fn reputation_pruning_discards_invalid_future_activity_but_keeps_valid_signals() {
+    let fixture = crate::test_helpers::test_store();
+    let store = &fixture.store;
+    let now = crate::commands::now_unix_millis();
+    for (key, success) in [("invalid", None), ("mixed", Some(now))] {
+        store.set(
+            super::stream_health::playback_source_health_item_key(key),
+            serde_json::json!(health(success, Some(u64::MAX), 2, Some(u64::MAX))),
+        );
+    }
+    store.set(
+        super::stream_health::PLAYBACK_SOURCE_HEALTH_INDEX_KEY,
+        serde_json::json!(["invalid", "mixed"]),
+    );
+    upsert_source_health_snapshot(
+        store,
+        "fresh",
+        PlaybackStreamOutcomeKind::Verified,
+        now,
+        true,
+    );
+    assert!(load_source_health_snapshot(store, "invalid").is_none());
+    assert!(load_source_health_snapshot(store, "mixed").is_some());
+    assert_eq!(
+        store.get(super::stream_health::PLAYBACK_SOURCE_HEALTH_INDEX_KEY),
+        Some(serde_json::json!(["fresh", "mixed"]))
+    );
 }
 
 #[test]

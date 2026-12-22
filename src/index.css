@@ -175,20 +175,20 @@
     background-color: black;
   }
 
-  /* Opening a title: the clicked hover card or artwork smoothly expands into the details hero. */
+  /* Opening a title: the clicked artwork expands into the details backdrop. The overlay never blocks input. */
   ::view-transition {
     background: hsl(var(--background));
+    pointer-events: none;
   }
 
-  /* Only the box travels; the UA plus-lighter crossfade blends the art without a mid-fade dip. */
   ::view-transition-group(details-hero) {
-    animation-duration: 420ms;
-    animation-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
+    animation-duration: 340ms;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   ::view-transition-image-pair(details-hero) {
     overflow: hidden;
-    animation: vt-hero-corners 420ms cubic-bezier(0.32, 0.72, 0, 1) both;
+    animation: vt-hero-corners 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   ::view-transition-old(details-hero),
@@ -196,17 +196,18 @@
     height: 100%;
     width: 100%;
     object-fit: cover;
-    object-position: center top;
-    animation-duration: 260ms;
+    /* Match the details backdrop crop so both snapshots land on the same framing. */
+    object-position: center 20%;
+    animation-duration: 220ms;
     animation-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
   }
 
   ::view-transition-old(root) {
-    animation: vt-morph-out 180ms cubic-bezier(0.4, 0, 1, 1) both;
+    animation: vt-morph-out 200ms ease-in both;
   }
 
   ::view-transition-new(root) {
-    animation: vt-morph-in 280ms cubic-bezier(0.19, 1, 0.22, 1) 40ms both;
+    animation: vt-morph-in 240ms cubic-bezier(0.19, 1, 0.22, 1) 16ms both;
   }
 
   /* The root crossfade already reveals the page; a zero duration (not a name change, which would
@@ -227,6 +228,22 @@
   ::view-transition-new(app-sidebar),
   ::view-transition-new(app-titlebar) {
     animation: none;
+  }
+
+  /* Text settles over the growing artwork at its final size instead of scaling with it. */
+  :root[data-vt-pin] .vt-pin-details-copy {
+    view-transition-name: details-copy;
+  }
+
+  ::view-transition-new(details-copy) {
+    animation: vt-copy-in 240ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+  }
+
+  @keyframes vt-copy-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
   }
 
   /* Card rounding dissolves as the hero lands. */

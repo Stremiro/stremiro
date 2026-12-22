@@ -1,9 +1,9 @@
-use super::encode_uri_component;
 use super::ttl_cache::{FetchFailure, InFlight, TtlCache};
+use super::{encode_uri_component, fetch_policy::retry_after_delay, lock_or_recover};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// One skippable segment (intro/recap/outro/preview); SkipDB decodes via `SkipDbSegmentEntry`.
 #[derive(Debug, Serialize, Clone, PartialEq)]
@@ -67,6 +67,19 @@ fn normalize_skip_segments(
     duration_secs: Option<f64>,
 ) -> Vec<SkipSegment> {
     segments.retain_mut(|segment| normalize_skip_segment(segment, duration_secs));
+    // Only four slots. An edge estimate must never trim or hide a matched cut.
+    for i in (0..segments.len()).rev() {
+        let estimate = &segments[i];
+        if estimate.uncertain
+            && segments.iter().any(|cut| {
+                !cut.uncertain
+                    && cut.start_time < estimate.end_time
+                    && estimate.start_time < cut.end_time
+            })
+        {
+            segments.remove(i);
+        }
+    }
     segments.sort_by(|left, right| {
         left.start_time
             .total_cmp(&right.start_time)
@@ -86,31 +99,11 @@ fn normalize_skip_segments(
     segments
 }
 
-/// IMDb ids (`tt` + digits) are the only lookup key SkipDB accepts — bound and
-/// normalize once so a malformed id never reaches the outbound query.
-pub(crate) fn normalize_imdb_id(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    let bytes = trimmed.as_bytes();
-    if !(3..=32).contains(&bytes.len())
-        || !bytes[..2].eq_ignore_ascii_case(b"tt")
-        || !bytes[2..].iter().all(u8::is_ascii_digit)
-    {
-        return None;
-    }
-
-    Some(trimmed.to_ascii_lowercase())
-}
-
-pub(super) fn resolve_imdb_id(id: &str, imdb_id: Option<&str>) -> Option<String> {
-    imdb_id
-        .and_then(normalize_imdb_id)
-        .or_else(|| normalize_imdb_id(id))
-}
-
 pub(crate) struct SkipTimesProvider {
     client: LazyLock<reqwest::Result<Client>>,
     cache: TtlCache<SkipTimesResult>,
     in_flight: InFlight,
+    retry_at: Mutex<Instant>,
     #[cfg(test)]
     segments_url: String,
 }
@@ -159,6 +152,7 @@ impl SkipTimesProvider {
                 SKIP_TIMES_EMPTY_TTL,
             ),
             in_flight: InFlight::default(),
+            retry_at: Mutex::new(Instant::now()),
             #[cfg(test)]
             segments_url: SKIPDB_SEGMENTS_URL.to_string(),
         }
@@ -190,6 +184,9 @@ impl SkipTimesProvider {
         let _fetch_permit = key_lock.lock().await;
         if let Some(cached) = self.cache.get(&key) {
             return Ok(cached);
+        }
+        if *lock_or_recover(&self.retry_at) > Instant::now() {
+            return Err(TRANSIENT_ERROR.to_string());
         }
         let result = self
             .fetch_segments(imdb_id, season, episode, duration_secs)
@@ -243,6 +240,10 @@ impl SkipTimesProvider {
 
         let status = res.status();
         if !status.is_success() {
+            if let Some(delay) = retry_after_delay(&res, Duration::from_secs(30)) {
+                let mut retry_at = lock_or_recover(&self.retry_at);
+                *retry_at = (*retry_at).max(Instant::now() + delay);
+            }
             return skip_times_http_failure(status);
         }
 
@@ -258,6 +259,12 @@ impl SkipTimesProvider {
             return Ok(SkipTimesResult::default());
         };
 
+        if body.imdb_id.as_deref().is_some_and(|id| id != imdb_id)
+            || body.season.is_some_and(|s| Some(s) != season)
+            || body.episode.is_some_and(|e| Some(e) != episode)
+        {
+            return Err(TRANSIENT_ERROR.to_string());
+        }
         Ok(collect_skip_db_segments(body, duration_secs))
     }
 }
@@ -270,6 +277,7 @@ fn collect_skip_db_segments(
     let SkipDbSegmentsResponse {
         segments,
         intro_length_estimate_ms,
+        ..
     } = body;
     let mut intro_length_secs = intro_length_estimate_ms
         .as_ref()
@@ -322,6 +330,9 @@ impl Default for SkipTimesProvider {
 
 #[derive(Deserialize)]
 struct SkipDbSegmentsResponse {
+    imdb_id: Option<String>,
+    season: Option<u32>,
+    episode: Option<u32>,
     #[serde(default)]
     segments: SkipDbSegments,
     /// Season median intro length; raw so a malformed value can't sink the segments.
@@ -353,8 +364,13 @@ struct SkipDbSegmentEntry {
 
 impl SkipDbSegmentEntry {
     fn into_segment(self, type_: &'static str, duration_secs: Option<f64>) -> Option<SkipSegment> {
-        if self.match_.as_deref() == Some("out-of-range") {
-            return self.into_edge_anchored_segment(type_, duration_secs?);
+        if self.start_ms < 0.0 {
+            return None;
+        }
+        match self.match_.as_deref() {
+            Some("out-of-range") => return self.into_edge_anchored_segment(type_, duration_secs?),
+            None | Some("exact" | "shifted" | "agnostic") => {}
+            Some(_) => return None,
         }
         let end_time = match self.end_ms {
             Some(end_ms) => end_ms / 1000.0,

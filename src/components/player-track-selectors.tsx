@@ -78,7 +78,6 @@ interface TrackSelectRowProps {
   onSelect: () => void;
   /** Custom row body; defaults to the clamped label. */
   children?: ReactNode;
-  className?: string;
 }
 
 /** One row for every track list (audio, subtitles, addon subtitles, Off). */
@@ -90,9 +89,8 @@ function TrackSelectRow({
   pending,
   onSelect,
   children,
-  className,
 }: TrackSelectRowProps) {
-  const showSpinner = pending === undefined ? busy && selected : pending;
+  const showSpinner = pending ?? (busy && selected);
   const badges = track ? trackMetadataBadges(track) : [];
   return (
     <button
@@ -101,7 +99,6 @@ function TrackSelectRow({
         TRACK_ROW_CLASS,
         selected ? TRACK_ROW_SELECTED_CLASS : CHROME_MENU_ITEM_IDLE_CLASS,
         busy && 'opacity-60',
-        className,
       )}
       aria-label={badges.length > 0 ? [label, ...badges].join(', ') : label}
       aria-pressed={selected}

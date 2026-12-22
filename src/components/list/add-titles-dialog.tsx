@@ -1,4 +1,9 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { type Range, useVirtualizer } from '@tanstack/react-virtual';
 import { Check, Loader2, Plus } from 'lucide-react';
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -16,15 +21,14 @@ import {
 import { SearchInput } from '@/components/ui/search-input';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { focusedRowRange } from '@/components/window-virtualized-stack';
-import { useDebounce } from '@/hooks/use-debounce';
-import { ITEM_SEARCH_DEBOUNCE_MS } from '@/hooks/use-item-search';
+import { useDebouncedItemSearch } from '@/hooks/use-item-search';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { useBulkAddToList, useProfileLibrary } from '@/hooks/use-media-library';
 import { api, getListErrorMessage, type MediaItem, type UserList } from '@/lib/api';
-import { canonicalizeSearchText, foldAsciiCase } from '@/lib/api-cache';
 import { whenRowMounted } from '@/lib/dom';
 import { notifyAction } from '@/lib/notify';
-import { invalidateListQueries, SEARCH_CATALOG_QUERY_KEY } from '@/lib/query-invalidation';
+import { invalidateListQueries } from '@/lib/query-invalidation';
+import { searchCatalogQueryOptions } from '@/lib/search-catalog';
 import { cn, mediaTypeLabel, pluralize, withFinally } from '@/lib/utils';
 import { ListIconTile } from './list-icons';
 
@@ -58,45 +62,63 @@ export function AddTitlesDialog({
   const [search, setSearch] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(VISIBLE_PAGE_SIZE);
   const [selectedItems, setSelectedItems] = useState<Map<string, MediaItem>>(new Map());
-  const debouncedSearch = useDebounce(search, ITEM_SEARCH_DEBOUNCE_MS);
+  const debouncedSearch = useDebouncedItemSearch(search);
+  const discovering = source === 'discover';
   const matchingLibraryQuery = useProfileLibrary(
-    { query: debouncedSearch, sort: 'title-asc' },
-    { enabled: source === 'library' },
+    { query: discovering ? '' : debouncedSearch, sort: 'title-asc' },
+    { enabled: !discovering },
   );
-  const discoverSearchText = canonicalizeSearchText(debouncedSearch);
-  const discoverQueryText = discoverSearchText ? foldAsciiCase(discoverSearchText) : undefined;
-  const discoverQuery = useQuery({
-    queryKey: [
-      ...SEARCH_CATALOG_QUERY_KEY,
-      'add-titles-discover',
-      source === 'discover' ? discoverQueryText : null,
-    ],
-    queryFn: ({ signal }) => api.querySearchCatalogPage({ query: discoverQueryText }, signal),
-    enabled: source === 'discover',
+  const discoverQuery = useInfiniteQuery({
+    ...searchCatalogQueryOptions({
+      query: discovering ? debouncedSearch : '',
+      type: 'all',
+      feed: 'popular',
+      genres: [],
+    }),
+    enabled: discovering,
+    subscribed: discovering,
     placeholderData: keepPreviousData,
-    staleTime: 30_000,
   });
-  const sourceQuery = source === 'library' ? matchingLibraryQuery : discoverQuery;
-  const hasLibraryError =
-    matchingLibraryQuery.isError ||
-    (matchingLibraryQuery.isFetched &&
-      (matchingLibraryQuery.isPending || matchingLibraryQuery.isPlaceholderData));
-  const discoverPartial = discoverQuery.data?.partial === true;
+  const sourceQuery = discovering ? discoverQuery : matchingLibraryQuery;
+  const discoverPages = discovering ? discoverQuery.data?.pages : undefined;
+  const discoverPartial = discoverPages?.some((page) => page.partial) ?? false;
+  const discoverHasMore = discovering && discoverQuery.hasNextPage;
+  const discoverNextError = discovering && discoverQuery.isFetchNextPageError;
+  const loadingMore = discovering && discoverQuery.isFetchingNextPage;
   const sourceError =
-    source === 'library' ? hasLibraryError : discoverQuery.isError || discoverPartial;
+    sourceQuery.isError ||
+    discoverPartial ||
+    (!discovering &&
+      sourceQuery.isFetched &&
+      (sourceQuery.isPending || sourceQuery.isPlaceholderData));
   const isSearchPending = search !== debouncedSearch || sourceQuery.isPlaceholderData;
-  const matchingItems = sourceQuery.data?.items ?? EMPTY_ITEMS;
+  const discoveredItems = useMemo(() => {
+    if (!discoverPages?.length) return EMPTY_ITEMS;
+    const items = new Map<string, MediaItem>();
+    for (const page of discoverPages) {
+      for (const item of page.items) {
+        if (!items.has(item.id)) items.set(item.id, item);
+      }
+    }
+    return Array.from(items.values());
+  }, [discoverPages]);
+  const matchingItems = discovering
+    ? discoveredItems
+    : (matchingLibraryQuery.data?.items ?? EMPTY_ITEMS);
   const existingIds = useMemo(() => new Set(list.item_ids), [list.item_ids]);
   // Selections survive filter changes: library mode intersects with the
   // unfiltered allIds set, discover keeps the whole item for addToList.
-  const selectedItemIds =
-    selectedItems.size === 0
-      ? []
-      : source === 'library'
-        ? (matchingLibraryQuery.data?.allIds ?? []).filter(
-            (id) => selectedItems.has(id) && !existingIds.has(id),
-          )
-        : [...selectedItems.keys()].filter((id) => !existingIds.has(id));
+  const libraryIds = discovering ? undefined : matchingLibraryQuery.data?.allIds;
+  const selectedItemIds = useMemo(() => {
+    if (!selectedItems.size) return [];
+    return discovering
+      ? [...selectedItems.keys()].filter((id) => !existingIds.has(id))
+      : (libraryIds ?? []).filter((id) => selectedItems.has(id) && !existingIds.has(id));
+  }, [discovering, selectedItems, libraryIds, existingIds]);
+  const hasSelectableItems = useMemo(
+    () => matchingItems.some((item) => !existingIds.has(item.id)),
+    [matchingItems, existingIds],
+  );
 
   const addTitles = useBulkAddToList();
   const addDiscoveredTitles = useMutation({
@@ -143,13 +165,21 @@ export function AddTitlesDialog({
   };
 
   const rowCount = Math.min(visibleLimit, matchingItems.length);
-  const focusedIndex =
-    focusedId === null ? -1 : matchingItems.findIndex((item) => item.id === focusedId);
+  const hasHiddenRows = rowCount < matchingItems.length;
+  const fetchMoreTitles = () => {
+    setVisibleLimit((limit) => Math.max(limit, rowCount + VISIBLE_PAGE_SIZE));
+    void discoverQuery.fetchNextPage({ cancelRefetch: false });
+  };
+  const focusedIndex = useMemo(
+    () => (focusedId === null ? -1 : matchingItems.findIndex((item) => item.id === focusedId)),
+    [matchingItems, focusedId],
+  );
   const virtualize = rowCount >= 40;
   const rangeExtractor = useCallback(
     (range: Range) => {
       const indices = focusedRowRange(range, focusedIndex);
-      if (focusedIndex >= 0) {
+      const initialCount = indices.length;
+      if (focusedIndex >= 0 && existingIds.size) {
         for (const direction of [-1, 1]) {
           let index = focusedIndex + direction;
           while (index >= 0 && index < range.count && existingIds.has(matchingItems[index]!.id))
@@ -157,7 +187,8 @@ export function AddTitlesDialog({
           if (index >= 0 && index < range.count && !indices.includes(index)) indices.push(index);
         }
       }
-      return indices.toSorted((left, right) => left - right);
+      if (indices.length !== initialCount) indices.sort((left, right) => left - right);
+      return indices;
     },
     [focusedIndex, existingIds, matchingItems],
   );
@@ -217,6 +248,7 @@ export function AddTitlesDialog({
           <SearchInput
             inputRef={searchInputRef}
             value={search}
+            pending={isSearchPending}
             onValueChange={(value) => {
               setSearch(value);
               setVisibleLimit(VISIBLE_PAGE_SIZE);
@@ -242,17 +274,19 @@ export function AddTitlesDialog({
             message={
               source === 'library'
                 ? "Couldn't load your library."
-                : discoverPartial
-                  ? 'Results may be incomplete.'
-                  : "Couldn't load titles."
+                : discoverNextError
+                  ? "Couldn't load more titles."
+                  : discoverPartial
+                    ? 'Results may be incomplete.'
+                    : "Couldn't load titles."
             }
-            onRetry={() => void sourceQuery.refetch()}
+            onRetry={discoverNextError ? fetchMoreTitles : () => void sourceQuery.refetch()}
             isRetrying={sourceQuery.isFetching}
           />
         )}
         <div
           ref={scrollRef}
-          aria-busy={isSearchPending || sourceQuery.isPending}
+          aria-busy={isSearchPending || sourceQuery.isPending || loadingMore}
           className={cn(
             'min-h-0 overflow-y-auto rounded-xl border border-white/[0.06] bg-white/[0.02] p-1.5 transition-opacity duration-200',
             sourceQuery.isPlaceholderData && 'opacity-60',
@@ -263,10 +297,13 @@ export function AddTitlesDialog({
               role='status'
               className='flex items-center justify-center gap-2 py-12 text-sm text-zinc-500'
             >
-              <Loader2 className='h-4 w-4 animate-spin' />
+              <Loader2
+                aria-hidden='true'
+                className='h-4 w-4 animate-spin motion-reduce:animate-none'
+              />
               {source === 'library' ? 'Loading your library…' : 'Loading titles…'}
             </div>
-          ) : source === 'library' && matchingLibraryQuery.data?.allIds.length === 0 ? (
+          ) : libraryIds?.length === 0 ? (
             <div className='space-y-3 px-4 py-10 text-center'>
               <p className='text-sm font-medium text-zinc-300'>Your library is empty</p>
               <p className='text-xs leading-relaxed text-zinc-500'>
@@ -281,13 +318,9 @@ export function AddTitlesDialog({
                 Discover titles
               </Button>
             </div>
-          ) : matchingItems.length === 0 ? (
-            <p className='py-10 text-center text-sm text-zinc-500'>
-              {discoverQuery.data || matchingLibraryQuery.data
-                ? 'No titles match your search.'
-                : 'Nothing to show yet.'}
-            </p>
-          ) : (
+          ) : matchingItems.length === 0 && !discoverHasMore && !sourceError ? (
+            <p className='py-10 text-center text-sm text-zinc-500'>No titles match your search.</p>
+          ) : matchingItems.length > 0 ? (
             <div
               role='group'
               aria-label={source === 'library' ? 'Library titles' : 'Title results'}
@@ -306,7 +339,7 @@ export function AddTitlesDialog({
                       key={row.key}
                       data-library-id={item.id}
                       type='button'
-                      disabled={inList || isAdding}
+                      disabled={inList || selectionDisabled}
                       aria-label={inList ? `${item.title}, already in list` : item.title}
                       aria-pressed={inList || selected}
                       onClick={() => toggleSelection(item)}
@@ -360,39 +393,42 @@ export function AddTitlesDialog({
                   );
                 })}
               </div>
-              {matchingItems.length > visibleLimit && (
-                <div className='space-y-2 px-3 py-3 text-center'>
-                  <p className='text-[11px] text-zinc-500'>
-                    Showing {visibleLimit} of {matchingItems.length}
-                  </p>
-                  <Button
-                    variant='outline'
-                    size='sm'
-                    disabled={isAdding}
-                    onClick={() => {
-                      const nextLimit = Math.min(
-                        rowCount + VISIBLE_PAGE_SIZE,
-                        matchingItems.length,
-                      );
-                      let nextIndex = rowCount;
-                      while (nextIndex < nextLimit && existingIds.has(matchingItems[nextIndex]!.id))
-                        nextIndex += 1;
-                      setVisibleLimit((limit) => limit + VISIBLE_PAGE_SIZE);
-                      if (nextIndex < nextLimit) {
-                        const id = matchingItems[nextIndex]!.id;
-                        setFocusedId(id);
-                        whenRowMounted(
-                          () => scrollRef.current,
-                          `[data-library-id="${CSS.escape(id)}"]`,
-                          (row) => row.focus(),
-                        );
-                      } else searchInputRef.current?.focus();
-                    }}
-                  >
-                    Load more
-                  </Button>
-                </div>
+            </div>
+          ) : null}
+          {(hasHiddenRows || (discoverHasMore && !discoverNextError)) && (
+            <div className='space-y-2 px-3 py-3 text-center'>
+              {hasHiddenRows && (
+                <p className='text-[11px] text-zinc-500'>
+                  Showing {rowCount} of {matchingItems.length}
+                </p>
               )}
+              <Button
+                variant='outline'
+                size='sm'
+                disabled={selectionDisabled || (!hasHiddenRows && discoverQuery.isFetching)}
+                onClick={() => {
+                  if (!hasHiddenRows) {
+                    fetchMoreTitles();
+                    return;
+                  }
+                  const nextLimit = Math.min(rowCount + VISIBLE_PAGE_SIZE, matchingItems.length);
+                  let nextIndex = rowCount;
+                  while (nextIndex < nextLimit && existingIds.has(matchingItems[nextIndex]!.id))
+                    nextIndex += 1;
+                  setVisibleLimit((limit) => limit + VISIBLE_PAGE_SIZE);
+                  if (nextIndex < nextLimit) {
+                    const id = matchingItems[nextIndex]!.id;
+                    setFocusedId(id);
+                    whenRowMounted(
+                      () => scrollRef.current,
+                      `[data-library-id="${CSS.escape(id)}"]`,
+                      (row) => row.focus(),
+                    );
+                  } else searchInputRef.current?.focus();
+                }}
+              >
+                {loadingMore ? 'Loading more…' : 'Load more'}
+              </Button>
             </div>
           )}
         </div>
@@ -404,9 +440,7 @@ export function AddTitlesDialog({
             </span>
             <button
               type='button'
-              disabled={
-                selectionDisabled || !matchingItems.some((item) => !existingIds.has(item.id))
-              }
+              disabled={selectionDisabled || !hasSelectableItems}
               onClick={() =>
                 setSelectedItems((previous) => {
                   const next = new Map(previous);
@@ -442,10 +476,7 @@ export function AddTitlesDialog({
               disabled={selectedItemIds.length === 0 || isAdding}
               onClick={() => {
                 if (source === 'discover') {
-                  const items = [...selectedItems.values()].filter(
-                    (item) => !existingIds.has(item.id),
-                  );
-                  addDiscoveredTitles.mutate(items);
+                  addDiscoveredTitles.mutate(selectedItemIds.map((id) => selectedItems.get(id)!));
                   return;
                 }
                 addTitles.mutate(
@@ -466,7 +497,12 @@ export function AddTitlesDialog({
               }}
               className='bg-white font-semibold text-black hover:bg-zinc-200'
             >
-              {isAdding && <Loader2 className='h-4 w-4 animate-spin' />}
+              {isAdding && (
+                <Loader2
+                  aria-hidden='true'
+                  className='h-4 w-4 animate-spin motion-reduce:animate-none'
+                />
+              )}
               Add {pluralize(selectedItemIds.length, 'title')}
             </Button>
           </div>

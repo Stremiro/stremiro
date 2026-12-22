@@ -34,7 +34,7 @@ import {
   calendarEventsQueryKey,
 } from '@/lib/query-invalidation';
 import { warmRouteChunk } from '@/lib/route-chunks';
-import { parseScheduleDay, SHORT_DATE_FORMATTER, toLocalDate } from '@/lib/schedule-dates';
+import { parseScheduleDay, SHORT_DATE_FORMATTER } from '@/lib/schedule-dates';
 import {
   cn,
   formatEpisodeHeading,
@@ -147,7 +147,7 @@ export function Calendar() {
   const calendarRef = useRef<HTMLDivElement>(null);
   const pendingTodayJump = useRef(false);
   const [searchParams, setSearchParams] = useSearchParams();
-  const now = toLocalDate(useLocalDay());
+  const { date: now } = useLocalDay();
   const monthParam = searchParams.get('month');
   const selectedMonth =
     monthParam && /^\d{4}-\d{2}$/.test(monthParam) ? parseScheduleDay(`${monthParam}-01`) : null;
@@ -179,7 +179,6 @@ export function Calendar() {
     isError,
     isFetched,
     isPending,
-    isLoading,
     isPlaceholderData,
     isFetching: isFetchingSchedules,
     refetch: refetchSchedules,
@@ -199,9 +198,8 @@ export function Calendar() {
     },
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[3] === range.upcomingStart &&
-      previousQuery.queryKey[4] === range.hideWatched &&
-      previous
-        ? { ...previous, days: [] }
+      previousQuery.queryKey[4] === range.hideWatched
+        ? previous
         : undefined,
     staleTime: (query) =>
       (query.state.data?.missingCount ?? 0) > 0
@@ -210,22 +208,25 @@ export function Calendar() {
     enabled: isOnline,
   });
   const isScheduleError = queryNeedsRetry({ isError, isFetched, isPending });
-  const isLoadingSchedules = (isLoading || isPlaceholderData) && !isScheduleError;
+  const isLoadingSchedules =
+    isFetchingSchedules && (isPending || isPlaceholderData) && !isScheduleError;
   const hasMissingSchedules = (schedule?.missingCount ?? 0) > 0;
   const upcomingEvents = (schedule?.upcoming ?? []).flatMap((event) => {
     const date = parseScheduleDay(event.releaseDate);
     return date ? [{ date, event }] : [];
   });
   const eventsByDay = new Map<string, CalendarScheduleEvent[]>();
+  const currentYearMonth = currentMonth.toPlainYearMonth();
+  const monthKey = currentYearMonth.toString();
+  let hasMonthReleases = false;
   for (const day of schedule?.days ?? []) {
+    if (!day.events.length) continue;
     eventsByDay.set(day.date, day.events);
+    if (!hasMonthReleases && day.date.startsWith(monthKey) && parseScheduleDay(day.date))
+      hasMonthReleases = true;
   }
 
   const airingTodayCount = eventsByDay.get(range.upcomingStart)?.length ?? 0;
-  const monthKey = currentMonth.toPlainYearMonth().toString();
-  const hasMonthReleases = schedule?.days.some(
-    (day) => day.events.length > 0 && day.date.startsWith(monthKey),
-  );
   useEffect(() => {
     if (!pendingTodayJump.current) return;
     pendingTodayJump.current = false;
@@ -255,7 +256,6 @@ export function Calendar() {
   };
   const handlePrevMonth = () => setCurrentMonth(currentMonth.subtract({ months: 1 }));
   const handleNextMonth = () => setCurrentMonth(currentMonth.add({ months: 1 }));
-  const currentYearMonth = currentMonth.toPlainYearMonth();
   const isCurrentMonthView = currentYearMonth.equals(now.toPlainYearMonth());
   const handleToday = () => {
     if (isCurrentMonthView) {
@@ -581,9 +581,9 @@ export function Calendar() {
                         day={day}
                         dayEvents={eventsByDay.get(dayKey) ?? EMPTY_DAY_EVENTS}
                         isToday={day.equals(now)}
-                        isCurrentMonth={day.toPlainYearMonth().equals(currentYearMonth)}
+                        isCurrentMonth={dayKey.startsWith(monthKey)}
                         isLastColumn={dayIdx % 7 === 6}
-                        isLoading={isLoadingSchedules}
+                        isLoading={isLoadingSchedules && !eventsByDay.has(dayKey)}
                         isComplete={
                           !!schedule &&
                           !isPlaceholderData &&

@@ -195,17 +195,21 @@ async fn hls_manifest_rewrites_uris_and_scopes_headers_across_segments_and_keys(
         // 1) Master/media playlist request
         let (mut conn, _) = origin_listener.accept().unwrap();
         reqs.push(read_http_req(&mut conn));
-        let playlist = format!(
+        let prefix = format!(
             "#EXTM3U\n\
              #EXT-X-VERSION:3\n\
              #EXT-X-KEY:METHOD=AES-128,URI=\"/keys/key.bin\"\n\
              #EXT-X-MAP:URI=\"http://cdn.test:{cdn_port}/init.mp4\"\n\
-             #EXTINF:4.0,\n\
-             http://cdn.test:{cdn_port}/seg0.ts\n"
+             #EXTINF:4.0,"
         );
+        let playlist = format!(
+            "{prefix}{}é\nhttp://cdn.test:{cdn_port}/seg0.ts\n",
+            "a".repeat(MANIFEST_SNIFF_BYTES - prefix.len() - 1)
+        );
+        assert!(std::str::from_utf8(&playlist.as_bytes()[..MANIFEST_SNIFF_BYTES]).is_err());
         write!(
             conn,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
             playlist.len()
         )
         .unwrap();
@@ -243,7 +247,7 @@ async fn hls_manifest_rewrites_uris_and_scopes_headers_across_segments_and_keys(
     let proxy = start_test_proxy(&[("origin.test", origin_addr), ("cdn.test", cdn_addr)]).await;
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer hls-secret"));
-    let initial = Url::parse(&format!("http://origin.test:{origin_port}/live/index.m3u8")).unwrap();
+    let initial = Url::parse(&format!("http://origin.test:{origin_port}/live/playlist")).unwrap();
     let proxy_url = proxy.open_session(initial, headers);
 
     let client = test_client();
@@ -392,6 +396,39 @@ async fn proxy_blocks_redirect_to_loopback_from_remote_origin() {
 }
 
 #[test]
+fn repeated_playlist_urls_reuse_ids_and_keep_the_root_pinned() {
+    let root = Url::parse("https://origin.example/live.m3u8").unwrap();
+    let (session, _) = ProxySession::new(root.clone(), HeaderMap::new());
+    let mut resources = lock_or_recover(&session.resources);
+    assert_eq!(resources.register(root.clone()).0, 0);
+    let segment = root.join("part.ts").unwrap();
+    assert_eq!(resources.register(segment.clone()).0, 1);
+    assert_eq!(resources.register(segment).0, 1);
+    assert_eq!(resources.eviction_order, [1]);
+}
+
+#[test]
+fn manifest_rewrites_bound_expansion_and_preserve_hls_line_endings() {
+    let initial = Url::parse("https://origin.example/playlist.m3u8").unwrap();
+    let (session, _) = ProxySession::new(initial.clone(), HeaderMap::new());
+    let rewrite = |text| rewrite_hls_playlist(text, &initial, &session, 54321);
+    assert!(matches!(
+        classify_manifest_hint("Application/DASH+xml; charset=utf-8", &initial),
+        Some(ManifestKind::Dash)
+    ));
+    assert_eq!(rewrite("#EXTM3U\n").unwrap(), "#EXTM3U\n");
+    assert_eq!(rewrite("#EXTM3U").unwrap(), "#EXTM3U");
+    let nested = format!("<MPD>{}</MPD>", "<Period>".repeat(128));
+    assert_eq!(
+        rewrite_dash_mpd(&nested, &initial, &session, 54321),
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    let long = "a".repeat(MAX_REQUEST_HEADER_BYTES + 1);
+    assert_eq!(rewrite(&long), Err(StatusCode::BAD_GATEWAY));
+    assert_eq!(unescape_xml_entities("?id=a&amp;lt;b"), "?id=a&lt;b");
+}
+
+#[test]
 fn dash_mpd_rewrites_sibling_bases_and_root_relative_segment_paths() {
     let initial = Url::parse("https://origin.example/dash/manifest.mpd").unwrap();
     let (session, _) = ProxySession::new(initial.clone(), HeaderMap::new());
@@ -428,7 +465,7 @@ fn dash_mpd_rewrites_sibling_bases_and_root_relative_segment_paths() {
         ("https://cdn.example/chunks/index.sidx", "index=\""),
     ] {
         let resources = lock_or_recover(&session.resources);
-        let id = resources.by_url[source].0;
+        let id = resources.by_url[&Url::parse(source).unwrap()];
         assert!(
             rewritten.contains(&format!(
                 "{attribute}http://127.0.0.1:54321/s/{}/{id}/",
@@ -443,6 +480,7 @@ fn dash_mpd_rewrites_sibling_bases_and_root_relative_segment_paths() {
 async fn proxy_supports_head_chunked_streaming_and_http11_keep_alive() {
     let (origin_listener, origin_port) = std_listener();
     let origin_addr = origin_listener.local_addr().unwrap();
+    let (first_chunk_delivered, wait_for_first_chunk) = std::sync::mpsc::channel();
 
     let origin_handle = std::thread::spawn(move || {
         // 1) HEAD request
@@ -461,9 +499,13 @@ async fn proxy_supports_head_chunked_streaming_and_http11_keep_alive() {
         assert!(req2.starts_with("GET "), "{req2}");
         write!(
             conn,
-            "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\nhello world"
+            "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nConnection: close\r\n\r\nhello"
         )
         .unwrap();
+        wait_for_first_chunk
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        conn.write_all(b" world").unwrap();
     });
 
     let proxy = start_test_proxy(&[("origin.test", origin_addr)]).await;
@@ -480,12 +522,24 @@ async fn proxy_supports_head_chunked_streaming_and_http11_keep_alive() {
     );
     conn.write_all(reqs.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
+    let first_chunk = b"5\r\nhello\r\n";
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !raw.ends_with(first_chunk) {
+            assert_ne!(conn.read_buf(&mut raw).await.unwrap(), 0);
+        }
+    })
+    .await
+    .expect("proxy should deliver initial media bytes before upstream sends the rest");
+    first_chunk_delivered.send(()).unwrap();
     conn.read_to_end(&mut raw).await.unwrap();
     let text = String::from_utf8_lossy(&raw);
     assert!(text.contains("HTTP/1.1 200 OK"), "{text}");
     assert!(text.contains("Content-Length: 1024"), "{text}");
     assert!(text.contains("Transfer-Encoding: chunked"), "{text}");
-    assert!(text.contains("b\r\nhello world\r\n0\r\n\r\n"), "{text}");
+    assert!(
+        text.contains("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+        "{text}"
+    );
     origin_handle.join().unwrap();
 }
 #[tokio::test]
@@ -813,7 +867,9 @@ async fn dash_resolves_nested_relative_base_urls_and_escapes_single_quotes() {
     let session = proxy.active_session.lock().unwrap().clone().unwrap();
     let table = session.resources.lock().unwrap();
     assert!(
-        table.by_url.contains_key("https://cdn.test/root/1080p/"),
+        table
+            .by_url
+            .contains_key(&Url::parse("https://cdn.test/root/1080p/").unwrap()),
         "expected nested BaseURL https://cdn.test/root/1080p/ in {:?}",
         table.by_url.keys().collect::<Vec<_>>()
     );

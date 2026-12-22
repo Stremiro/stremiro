@@ -81,9 +81,14 @@ function useAppUiPreferencesQuery<T = AppUiPreferences>(
 }
 
 /// Spoiler-protection flag observer — unrelated writes don't re-render it.
-export function useSpoilerProtection(): boolean {
-  const preferencesQuery = useAppUiPreferencesQuery((preferences) => preferences.spoilerProtection);
-  return preferencesQuery.data ?? DEFAULT_APP_UI_PREFERENCES.spoilerProtection;
+export function useSpoilerProtection(maskUntilLoaded = false): boolean {
+  const { data, isSuccess, isPlaceholderData } = useAppUiPreferencesQuery(
+    (preferences) => preferences.spoilerProtection,
+  );
+  return (
+    (maskUntilLoaded && (!isSuccess || isPlaceholderData)) ||
+    (data ?? DEFAULT_APP_UI_PREFERENCES.spoilerProtection)
+  );
 }
 
 /// Single-flag observer for media cards gating the hover trailer embed.

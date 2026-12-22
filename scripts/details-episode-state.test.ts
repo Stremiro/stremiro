@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { getDetailsEpisodeState } from '../src/lib/details-episode-state';
-import { isEpisodeSpoiler } from '../src/lib/episode-stream-target';
+import { episodesInSeason, isEpisodeSpoiler } from '../src/lib/episode-stream-target';
 import type { Episode, TitleWatchProgress, WatchProgress } from '../src/lib/api';
 import { episodeProgressKey } from '../src/lib/history-playback';
 
@@ -9,6 +9,9 @@ const episode = (season: number, number: number): Episode => ({
   id: `${mediaId}:${season}:${number}`,
   season,
   episode: number,
+  streamLookupId: mediaId,
+  streamSeason: season,
+  streamEpisode: number,
 });
 const key = (ep: Episode) => episodeProgressKey(mediaId, ep.season, ep.episode);
 const progress = (
@@ -29,6 +32,19 @@ const progress = (
     ]),
   ),
   watchedEpisodeCeiling: {},
+});
+
+test('Season ranges preserve specials, duplicate coordinates and artwork identity', () => {
+  const episodes = [episode(0, 1), episode(3, 2), episode(3, 2), episode(3, 5)];
+  const seasons = [
+    { number: 0, startIndex: 0, episodeCount: 1 },
+    { number: 3, startIndex: 1, episodeCount: 3 },
+  ];
+  expect(episodesInSeason(episodes, seasons, 0)).toEqual([episodes[0]]);
+  expect(episodesInSeason(episodes, seasons, 1)).toEqual([]);
+  const selected = episodesInSeason(episodes, seasons, 3);
+  expect(selected).toEqual(episodes.slice(1));
+  expect(selected[1]).toBe(episodes[2]);
 });
 
 test('Details episode derivation preserves season counts, order and display precedence', () => {

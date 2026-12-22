@@ -683,6 +683,99 @@ async fn filtered_text_search_uses_genres_from_another_copy_of_the_title() {
 }
 
 #[tokio::test]
+async fn filtered_browse_returns_a_ready_window_prefix_before_uncached_offsets() {
+    let body = |offset, count, year| {
+        let metas: Vec<_> = (offset..offset + count)
+            .map(|number| {
+                serde_json::json!({
+                    "id": format!("film-{number}"), "name": format!("Film {number}"),
+                    "type": "movie", "releaseInfo": year,
+                })
+            })
+            .collect();
+        Box::leak(
+            serde_json::json!({"metas": metas})
+                .to_string()
+                .into_boxed_str(),
+        ) as &str
+    };
+    for (offsets, expected_next) in [
+        (vec![(0, 24, "2020"), (24, 24, "2024")], 48),
+        (
+            vec![(0, 24, "2020"), (24, 30, "2020"), (54, 24, "2024")],
+            78,
+        ),
+    ] {
+        let server = TestHttpServer::new(
+            offsets
+                .iter()
+                .map(|&(skip, count, year)| (200, body(skip, count, year), None))
+                .collect(),
+        );
+        let snapshot = [search_catalog_addon(&server.url)];
+        let client = super::AddonResourceClient::new();
+        for (skip, count, _) in offsets {
+            let pages = super::fetch_registry_browse_pages(
+                &snapshot,
+                &client,
+                SearchMediaType::Movie,
+                "top",
+                &[None],
+                skip,
+                None,
+            )
+            .await;
+            assert_eq!(pages[0].as_ref().unwrap().items.len(), count as usize);
+        }
+        let criteria = search_criteria(serde_json::json!({
+            "mediaType": "movie", "yearFrom": 2023, "yearTo": 2025,
+        }));
+        let mut page = std::pin::pin!(super::fetch_browse_page(
+            &snapshot,
+            &client,
+            &criteria,
+            SearchMediaType::Movie,
+            0,
+        ));
+        let std::task::Poll::Ready(Ok((page, _))) = futures_util::poll!(page.as_mut()) else {
+            panic!("the cached offsets already fill the page");
+        };
+        assert_eq!(page.items.len(), 24);
+        assert_eq!(page.next_skip, Some(expected_next));
+        assert!(!page.partial);
+    }
+}
+
+#[tokio::test]
+async fn text_search_recovers_when_a_healthy_source_is_empty_beside_a_failure() {
+    let healthy = TestHttpServer::new(vec![
+        (200, r#"{"metas":[]}"#, None),
+        (
+            200,
+            r#"{"metas":[{"id":"nap","name":"Napoleon","type":"movie","poster":"https://example.com/nap.jpg"}]}"#,
+            None,
+        ),
+    ]);
+    let failed = TestHttpServer::new(vec![(404, "{}", None); 2]);
+    let snapshot = [
+        search_catalog_addon(&healthy.url),
+        search_catalog_addon(&failed.url),
+    ];
+    let criteria = search_criteria(serde_json::json!({"query": "napolean", "mediaType": "movie"}));
+    let page = super::fetch_query_results_from_snapshot(
+        &snapshot,
+        &super::AddonResourceClient::new(),
+        criteria,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&page.items), ["nap"]);
+    assert_eq!(page.continuation.sent_query.as_deref(), Some("napo"));
+    assert_eq!(healthy.finish().len(), 2);
+    assert_eq!(failed.finish().len(), 2);
+}
+
+#[tokio::test]
 async fn text_search_relaxes_once_and_pins_the_recovered_query_across_pages() {
     let server = TestHttpServer::new(vec![
         (200, r#"{"metas":[]}"#, None),
@@ -1062,6 +1155,10 @@ fn search_regressions_rank_and_filter_provider_rows() {
         build_item("word", "Wake Up Dead Man", None),
     ];
     assert_eq!(ids(&rank("up", up)), ["word", "partial"]);
+    assert_eq!(
+        super::phrase_tier("upgrade then up", "up"),
+        super::WHOLE_WORD_TIER
+    );
     let alien = vec![
         build_item("partial", "Alienated", None),
         build_item("plural", "Aliens", None),
@@ -1715,7 +1812,7 @@ async fn browse_trusts_only_declared_provider_genres_and_enforces_other_filters(
             SearchMediaType::Movie,
             "top",
             &[Some("Action")],
-            &[0],
+            0,
             None,
         )
         .await
@@ -2063,7 +2160,11 @@ async fn filtered_search_uses_fallback_when_primary_has_no_genres() {
     ];
     let client = super::AddonResourceClient::new();
     let primary_details = super::super::addon_registry::fetch_meta_details_from_addons(
-        &client, &snapshot, "movie", "tt1", None,
+        &client,
+        &snapshot,
+        "movie",
+        "tt1",
+        super::super::addon_registry::MetaPreference::FirstValid,
     )
     .await
     .unwrap();
@@ -2217,7 +2318,7 @@ async fn filtered_search_duplicates_do_not_starve_cached_genres() {
             std::slice::from_ref(&cached_addon),
             type_,
             "cached",
-            None,
+            super::super::addon_registry::MetaPreference::FirstValid,
         )
         .await
         .expect("metadata cache must be primed");

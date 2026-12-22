@@ -38,72 +38,41 @@ export function useOptimisticSeek({
   onUserSeek,
   triggerOsd,
 }: UseOptimisticSeekArgs) {
-  const pendingSeekTargetRef = useRef<number | null>(null);
+  const pendingRef = useRef<{
+    seconds: number;
+    deadline: number;
+    rollbackSeconds: number;
+    rollbackEpoch: number;
+  } | null>(null);
   // Matching time-pos can precede a failed range read; retain the target until playback advances.
   const seekTargetRef = useRef<PlayerSeekTarget | null>(null);
-  const pendingSeekDeadlineRef = useRef(0);
-  // Bumped on prime and clear — a late rejection must not roll the clock back over a fresher position.
-  const seekGenerationRef = useRef(0);
   // Announcement epoch, bumped on prime/reset only — a late ack still earned its announcement, so a settle tick must NOT bump it.
   const seekAnnounceEpochRef = useRef(0);
   const seekStreakRef = useRef<SeekStreak | null>(null);
   const currentTimeRef = clock.ref;
 
-  const clearOptimisticSeek = useCallback(() => {
-    pendingSeekTargetRef.current = null;
-    pendingSeekDeadlineRef.current = 0;
-    seekGenerationRef.current += 1;
-  }, []);
-
   useEffect(() => {
-    clearOptimisticSeek();
-    seekTargetRef.current = null;
-    seekAnnounceEpochRef.current += 1;
-    seekStreakRef.current = null;
     return () => {
-      clearOptimisticSeek();
+      pendingRef.current = null;
       seekTargetRef.current = null;
       seekAnnounceEpochRef.current += 1;
+      seekStreakRef.current = null;
     };
-  }, [resetKey, clearOptimisticSeek]);
+  }, [resetKey]);
 
   /** time-pos gate: true while the tick should be swallowed in favor of the pending target. */
-  const observeTimeUpdate = useCallback(
-    (timePos: number, now: number): boolean => {
-      const pendingSeekTarget = pendingSeekTargetRef.current;
-      if (pendingSeekTarget === null) return false;
-
-      const seekSettled =
-        Math.abs(timePos - pendingSeekTarget) <= OPTIMISTIC_SEEK_SETTLED_DELTA_SECS;
-      if (!seekSettled && now < pendingSeekDeadlineRef.current) {
-        return true;
-      }
-
-      clearOptimisticSeek();
-      return false;
-    },
-    [clearOptimisticSeek],
-  );
-
-  const primeOptimisticSeek = useCallback(
-    (targetTime: number) => {
-      const now = performance.now();
-      const effectiveDuration = durationRef.current;
-      const boundedTarget = Math.max(
-        0,
-        effectiveDuration > 0 ? Math.min(effectiveDuration, targetTime) : targetTime,
-      );
-      pendingSeekTargetRef.current = boundedTarget;
-      seekTargetRef.current = { seconds: boundedTarget, startedAt: now, commandPending: true };
-      pendingSeekDeadlineRef.current = now + OPTIMISTIC_SEEK_ACK_TIMEOUT_MS;
-      seekGenerationRef.current += 1;
-      seekAnnounceEpochRef.current += 1;
-      clock.publish(boundedTarget);
-
-      return boundedTarget;
-    },
-    [clock, durationRef],
-  );
+  const observeTimeUpdate = useCallback((timePos: number, now: number): boolean => {
+    const pending = pendingRef.current;
+    if (!pending) return false;
+    if (
+      now < pending.deadline &&
+      Math.abs(timePos - pending.seconds) > OPTIMISTIC_SEEK_SETTLED_DELTA_SECS
+    ) {
+      return true;
+    }
+    pendingRef.current = null;
+    return false;
+  }, []);
 
   const runSeek = useCallback(
     async (
@@ -113,32 +82,49 @@ export function useOptimisticSeek({
       onComplete?: () => void,
       allowUnknownDuration = false,
     ): Promise<boolean> => {
-      if (!mpvInitializedRef.current || (!(durationRef.current > 0) && !allowUnknownDuration)) {
+      const duration = durationRef.current;
+      if (
+        !mpvInitializedRef.current ||
+        !Number.isFinite(targetTime) ||
+        (!(duration > 0) && !allowUnknownDuration)
+      ) {
         return false;
       }
+      const boundedTarget = Math.max(0, duration > 0 ? Math.min(duration, targetTime) : targetTime);
       if (source !== 'automatic') onUserSeek();
-      const previousTime = currentTimeRef.current;
-      const boundedTarget = primeOptimisticSeek(targetTime);
-      const generation = seekGenerationRef.current;
-      const announceEpoch = seekAnnounceEpochRef.current;
-      const seekTarget = seekTargetRef.current;
-
+      const announceEpoch = ++seekAnnounceEpochRef.current;
+      const now = performance.now();
+      // Overlapping seeks share the last acknowledged position, never an unconfirmed preview.
+      const pending = {
+        seconds: boundedTarget,
+        deadline: now + OPTIMISTIC_SEEK_ACK_TIMEOUT_MS,
+        rollbackSeconds: pendingRef.current?.rollbackSeconds ?? currentTimeRef.current,
+        rollbackEpoch: pendingRef.current?.rollbackEpoch ?? announceEpoch - 1,
+      };
+      const seekTarget = { seconds: boundedTarget, startedAt: now, commandPending: true };
+      pendingRef.current = pending;
+      seekTargetRef.current = seekTarget;
+      clock.publish(boundedTarget);
       try {
         await seekAbsoluteSeconds(boundedTarget).finally(() => {
-          if (seekTarget) seekTarget.commandPending = false;
+          seekTarget.commandPending = false;
         });
       } catch (seekError) {
-        // Roll back only while this seek still owns the pending slot — publishing the pre-seek time would stomp a newer prime.
-        if (seekGenerationRef.current === generation) {
-          clearOptimisticSeek();
-          seekTargetRef.current = null;
-          clock.publish(previousTime);
+        if (seekTargetRef.current === seekTarget) seekTargetRef.current = null;
+        if (seekAnnounceEpochRef.current === announceEpoch) seekStreakRef.current = null;
+        if (pendingRef.current === pending) {
+          pendingRef.current = null;
+          clock.publish(pending.rollbackSeconds);
         }
         throw seekError;
       }
-      // Probes queued before mpv applied the seek still report the old position; hold past the ack, not the click.
-      if (seekGenerationRef.current === generation) {
-        pendingSeekDeadlineRef.current = performance.now() + OPTIMISTIC_SEEK_HOLD_MS;
+      const latest = pendingRef.current;
+      if (latest && announceEpoch > latest.rollbackEpoch) {
+        latest.rollbackSeconds = boundedTarget;
+        latest.rollbackEpoch = announceEpoch;
+      }
+      if (latest === pending) {
+        latest.deadline = performance.now() + OPTIMISTIC_SEEK_HOLD_MS;
       }
 
       // Announce only while this seek owns the epoch — an out-of-order ack must not flash a stale target.
@@ -149,16 +135,7 @@ export function useOptimisticSeek({
       }
       return stillActive;
     },
-    [
-      clearOptimisticSeek,
-      clock,
-      currentTimeRef,
-      durationRef,
-      mpvInitializedRef,
-      onUserSeek,
-      primeOptimisticSeek,
-      triggerOsd,
-    ],
+    [clock, currentTimeRef, durationRef, mpvInitializedRef, onUserSeek, triggerOsd],
   );
 
   const seek = useCallback(
@@ -178,7 +155,16 @@ export function useOptimisticSeek({
 
   const seekRelative = useCallback(
     (seconds: number) => {
-      const baseTime = pendingSeekTargetRef.current ?? currentTimeRef.current;
+      const baseTime = currentTimeRef.current;
+      const duration = durationRef.current;
+      if (
+        !Number.isFinite(seconds) ||
+        !seconds ||
+        !(duration > 0) ||
+        (seconds < 0 ? baseTime <= 0 : baseTime >= duration)
+      ) {
+        return Promise.resolve(false);
+      }
       const now = performance.now();
       const direction = Math.sign(seconds);
       const previousStreak = seekStreakRef.current;
@@ -195,19 +181,15 @@ export function useOptimisticSeek({
         target: boundedTarget,
       }));
     },
-    [runSeek, currentTimeRef],
+    [runSeek, currentTimeRef, durationRef],
   );
 
   // Position-probe gate: a pending seek means position is about to move — the paused poll must keep ticking until settle or hold lapse.
   const isSeekPending = useCallback(() => {
-    if (
-      pendingSeekTargetRef.current !== null &&
-      performance.now() >= pendingSeekDeadlineRef.current
-    ) {
-      clearOptimisticSeek();
-    }
-    return pendingSeekTargetRef.current !== null;
-  }, [clearOptimisticSeek]);
+    const pending = pendingRef.current;
+    if (pending && performance.now() >= pending.deadline) pendingRef.current = null;
+    return pendingRef.current !== null;
+  }, []);
   const getSeekTarget = useCallback(() => seekTargetRef.current, []);
   const confirmSeek = useCallback(() => {
     seekTargetRef.current = null;

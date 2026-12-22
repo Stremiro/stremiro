@@ -2,7 +2,7 @@ use super::{
     insert_sorted_unique, load_advisory_index, merge_sorted_unique, playback_title_scope_key,
     prune_index_to_cap, PlaybackStateService,
 };
-use crate::commands::playback_preferences_commands::sanitize_language_pref;
+use crate::commands::language::normalize_language_token;
 use crate::commands::{DurableStore, PlaybackLanguagePreferences};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,22 +64,22 @@ pub(super) fn merge_playback_language_preferences(
     // was hand-edited or corrupt — re-sanitize on merge so a raw token can never
     // surface as an effective preference.
     PlaybackLanguagePreferences {
-        preferred_audio_language: sanitize_language_pref(
+        preferred_audio_language: normalize_language_token(
             preferred_audio_language.as_deref(),
             false,
         )
         .or_else(|| {
             scoped.and_then(|snapshot| {
-                sanitize_language_pref(snapshot.preferred_audio_language.as_deref(), false)
+                normalize_language_token(snapshot.preferred_audio_language.as_deref(), false)
             })
         }),
-        preferred_subtitle_language: sanitize_language_pref(
+        preferred_subtitle_language: normalize_language_token(
             preferred_subtitle_language.as_deref(),
             true,
         )
         .or_else(|| {
             scoped.and_then(|snapshot| {
-                sanitize_language_pref(snapshot.preferred_subtitle_language.as_deref(), true)
+                normalize_language_token(snapshot.preferred_subtitle_language.as_deref(), true)
             })
         }),
     }
@@ -131,9 +131,9 @@ impl PlaybackStateService {
         // `off` is only a subtitle value; the audio sanitize must match the
         // global-preferences path or a stray "off" would persist as a pref.
         let preferred_audio_language =
-            sanitize_language_pref(preferred_audio_language.as_deref(), false);
+            normalize_language_token(preferred_audio_language.as_deref(), false);
         let preferred_subtitle_language =
-            sanitize_language_pref(preferred_subtitle_language.as_deref(), true);
+            normalize_language_token(preferred_subtitle_language.as_deref(), true);
 
         let _state_file_guard = self.lock_state_file_write();
         // Same resurrection hazard as `record_stream_outcome`: a history clear
@@ -249,15 +249,15 @@ fn restore_title_language_preferences(
             continue;
         };
         let preferred_audio_language =
-            sanitize_language_pref(snapshot.preferred_audio_language.as_deref(), false);
+            normalize_language_token(snapshot.preferred_audio_language.as_deref(), false);
         let preferred_subtitle_language =
-            sanitize_language_pref(snapshot.preferred_subtitle_language.as_deref(), true);
+            normalize_language_token(snapshot.preferred_subtitle_language.as_deref(), true);
         if preferred_audio_language.is_none() && preferred_subtitle_language.is_none() {
             continue;
         }
         if load_playback_language_preferences_snapshot(store, &scope_key).is_some_and(|local| {
-            sanitize_language_pref(local.preferred_audio_language.as_deref(), false).is_some()
-                || sanitize_language_pref(local.preferred_subtitle_language.as_deref(), true)
+            normalize_language_token(local.preferred_audio_language.as_deref(), false).is_some()
+                || normalize_language_token(local.preferred_subtitle_language.as_deref(), true)
                     .is_some()
         }) {
             continue;

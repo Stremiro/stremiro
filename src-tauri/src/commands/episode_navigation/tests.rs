@@ -37,7 +37,7 @@ fn source_coordinates_skip_blank_addon_ids() {
 
 #[test]
 fn avatar_video_ids_cannot_cross_imdb_work_roots_but_opaque_ids_remain_valid() {
-    let mut episode = episode(1, 5);
+    let episode = episode(1, 5);
     for (lookup_id, video_id, expected) in [
         ("tt0417299", "tt9018736:1:5", None),
         ("tt0417299:cut", "tt9018736:1:5", None),
@@ -46,10 +46,9 @@ fn avatar_video_ids_cannot_cross_imdb_work_roots_but_opaque_ids_remain_valid() {
         ("tt0417299", "1234567:1:5", Some("1234567:1:5")),
         ("kitsu:12", "tt0417299:1:5", Some("tt0417299:1:5")),
     ] {
-        episode.id = video_id.into();
         let source = build_source_episode_coordinates(&episode, lookup_id);
         assert_eq!(
-            additional_episode_video_id(&episode, &source).as_deref(),
+            additional_episode_video_id(video_id, &source).as_deref(),
             expected
         );
     }
@@ -57,8 +56,8 @@ fn avatar_video_ids_cannot_cross_imdb_work_roots_but_opaque_ids_remain_valid() {
 
 #[test]
 fn additional_video_ids_preserve_source_mapping_and_reject_unusable_ids() {
-    let mut episode = episode(1, 2);
-    let source = build_source_episode_coordinates(&episode, "tt123");
+    let template = episode(1, 2);
+    let source = build_source_episode_coordinates(&template, "tt123");
     for (id, expected) in [
         ("\u{feff} tt999:4:12 \u{feff}", None),
         ("tt123:4:12", Some("tt123:4:12")),
@@ -68,9 +67,8 @@ fn additional_video_ids_preserve_source_mapping_and_reject_unusable_ids() {
         ("tt123", None),
         (" \u{feff} ", None),
     ] {
-        episode.id = id.into();
         assert_eq!(
-            additional_episode_video_id(&episode, &source).as_deref(),
+            additional_episode_video_id(id, &source).as_deref(),
             expected
         );
         assert_eq!(source.lookup_id, "tt123");
@@ -80,10 +78,10 @@ fn additional_video_ids_preserve_source_mapping_and_reject_unusable_ids() {
         crate::commands::MEDIA_ID_MAX_CHARS,
         crate::commands::MEDIA_ID_MAX_CHARS + 1,
     ] {
-        episode.id = "x".repeat(len);
+        let id = "x".repeat(len);
         assert_eq!(
-            additional_episode_video_id(&episode, &source),
-            (len <= crate::commands::MEDIA_ID_MAX_CHARS).then(|| episode.id.clone())
+            additional_episode_video_id(&id, &source),
+            (len <= crate::commands::MEDIA_ID_MAX_CHARS).then_some(id)
         );
     }
 }

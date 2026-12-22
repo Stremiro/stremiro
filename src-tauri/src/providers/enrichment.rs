@@ -171,14 +171,14 @@ impl EnrichmentClient {
     pub(crate) fn post_json<'a>(
         &'a self,
         url: &'a str,
-        body: Vec<u8>,
-    ) -> impl FnOnce() -> Result<RequestBuilder, String> + 'a {
+        body: impl FnOnce() -> Vec<u8> + Send + 'a,
+    ) -> impl FnOnce() -> Result<RequestBuilder, String> + Send + 'a {
         move || {
             Ok(self
                 .http_client()?
                 .post(url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
+                .body(body())
                 .timeout(REQUEST_TIMEOUT))
         }
     }
@@ -362,11 +362,8 @@ impl EnrichmentClient {
         if status == StatusCode::NOT_FOUND {
             return Ok(b"null".to_vec());
         }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            self.note_cooldown(
-                source,
-                cooldown_from_now(retry_after_delay(response.headers(), DEFAULT_COOLDOWN)),
-            );
+        if let Some(delay) = retry_after_delay(&response, DEFAULT_COOLDOWN) {
+            self.note_cooldown(source, cooldown_from_now(delay));
             return Err(TRANSIENT_ERROR.to_string());
         }
         if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {

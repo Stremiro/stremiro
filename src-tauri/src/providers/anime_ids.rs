@@ -1,6 +1,6 @@
 use super::encode_uri_component;
 use super::enrichment::{EnrichmentClient, Source};
-use super::skip_times::normalize_imdb_id;
+use super::normalize_imdb_id;
 
 /// Provider id bound: anything larger is unprovable noise, never an ARM/Kitsu id.
 pub(crate) const ANIME_ID_MAX: u64 = 50_000_000;

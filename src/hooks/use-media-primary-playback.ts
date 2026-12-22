@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { useMountedRef } from '@/hooks/use-mounted-ref';
 import { type MediaItem, type WatchProgress } from '@/lib/api';
 import { prefetchDetailsRouteData } from '@/lib/details-prefetch';
+import { currentPathWithSearch } from '@/lib/navigation';
 import { expandedSessionState, usePlayerSession } from '@/lib/player-session';
 import { warmPlayerChunk } from '@/lib/route-chunks';
 import { isSameMediaKind, openHistoryPlaybackPlan } from '@/lib/history-playback';
@@ -23,7 +24,6 @@ import { formatSeasonEpisode, isSeriesLikeMediaType } from '@/lib/utils';
 type PrimaryPlaybackSurface = 'card' | 'details';
 
 interface UseMediaPrimaryPlaybackOptions {
-  from: string;
   historyEntry?: WatchProgress | null;
   item?: MediaItem | null;
   /** Keep a card's launch alive when only its hover overlay unmounts. */
@@ -78,7 +78,6 @@ function getHistoryPlaybackErrorTitle(
 }
 
 export function useMediaPrimaryPlayback({
-  from,
   historyEntry,
   item,
   launchOwnerMountedRef,
@@ -123,7 +122,7 @@ export function useMediaPrimaryPlayback({
     setShowResolvingFeedback(false);
   }, [itemId, itemType]);
 
-  const navigateToDetails = () => {
+  const navigateToDetails = (from: string) => {
     if (!itemId || !itemType) {
       return;
     }
@@ -139,6 +138,7 @@ export function useMediaPrimaryPlayback({
     if (!item || primaryActionInFlightRef.current) {
       return;
     }
+    const from = currentPathWithSearch();
     const launchGeneration = claimPlaybackLaunch();
     if (activeSession) {
       void navigate(activeSession.playerPath, { state: expandedSessionState(activeSession, from) });
@@ -173,7 +173,7 @@ export function useMediaPrimaryPlayback({
           return;
         }
 
-        navigateToDetails();
+        navigateToDetails(from);
         return;
       }
 
@@ -218,7 +218,7 @@ export function useMediaPrimaryPlayback({
         toast.error('Could not resolve stream', {
           description: 'Opening details page instead…',
         });
-        navigateToDetails();
+        navigateToDetails(from);
       }
     };
     await runPrimaryAction().finally(() => {

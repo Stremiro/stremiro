@@ -40,7 +40,7 @@ pub(crate) use profile::{
 pub(crate) use stream_selector::{
     apply_stream_selector_preferences_patch, default_stream_selector_preferences,
     load_stream_selector_preferences_state, parse_stream_selector_preferences,
-    save_stream_selector_preferences_to_store, StreamSelectorBatch, StreamSelectorPreferencesPatch,
+    save_stream_selector_preferences_to_store, StreamSelectorPreferencesPatch,
     StreamSelectorQuality, StreamSelectorSort, StreamSelectorSource,
 };
 
@@ -120,10 +120,6 @@ pub(crate) fn save_last_notified_app_update_version_to_store(
     } else {
         store.delete(LAST_NOTIFIED_APP_UPDATE_VERSION_KEY);
     }
-}
-
-pub(crate) fn get_trimmed_store_string(store: &DurableStore, key: &str) -> Option<String> {
-    bound_optional(store.get_typed(key), usize::MAX)
 }
 
 #[cfg(test)]

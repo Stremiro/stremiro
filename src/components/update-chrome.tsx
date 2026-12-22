@@ -16,20 +16,13 @@ export function UpdateAccentHairline() {
 }
 
 /** Subtle architectural ASCII motif echoing the startup shimmer on update surfaces. */
-export function UpdateAsciiMotif({
-  active = false,
-  className,
-}: {
-  active?: boolean;
-  className?: string;
-}) {
+export function UpdateAsciiMotif({ active = false }: { active?: boolean }) {
   return (
     <span
       aria-hidden='true'
       className={cn(
-        'select-none font-mono text-[10px] leading-none tracking-[0.2em]',
+        'shrink-0 select-none font-mono text-[10px] leading-none tracking-[0.2em]',
         active && 'motion-safe:animate-pulse',
-        className,
       )}
       style={{ color: `color-mix(in srgb, ${SAFE_ACCENT_FILL} 70%, transparent)` }}
     >

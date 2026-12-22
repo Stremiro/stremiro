@@ -30,6 +30,7 @@ pub(crate) struct StreamMatchContext<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StreamRecommendationInputs<'a> {
+    pub resolve_only: bool,
     pub addon_source_priorities: &'a HashMap<String, u32>,
     pub source_health_priorities: &'a HashMap<String, u8>,
     pub stream_family_priorities: &'a HashMap<String, u8>,
@@ -67,6 +68,12 @@ pub(crate) struct StreamRecommendationKey {
     pub oversize: std::cmp::Reverse<bool>,
     pub seeders: u32,
     pub size_bytes: u64,
+}
+
+impl StreamRecommendationKey {
+    pub(super) fn sort_key(self, playable: bool) -> (bool, std::cmp::Reverse<Self>) {
+        (!playable, std::cmp::Reverse(self))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +115,18 @@ pub(crate) struct StreamSignalCache {
 }
 
 impl StreamSignalCache {
+    pub(super) fn rank_new_preview(
+        &mut self,
+        stream: &mut AddonStream,
+        inputs: StreamRecommendationInputs<'_>,
+    ) -> Option<StreamRecommendationKey> {
+        // Until the final merge, only preview rows populate this per-fetch cache.
+        if stream.stream_key.is_empty() || self.by_stream_key.contains_key(&stream.stream_key) {
+            return None;
+        }
+        Some(rank_stream_by_recommendation(stream, inputs, self))
+    }
+
     fn for_stream(
         &mut self,
         stream: &AddonStream,
@@ -933,6 +952,11 @@ pub(crate) fn rank_stream_by_recommendation(
         viability: key.viability,
         language: key.language,
     });
+    // Probes need selection priority, but never display badges, coverage or reasons.
+    if inputs.resolve_only {
+        stream.selection_priority = selection_priority;
+        return key;
+    }
     // Match facts are fetch-constant; retain their owned coverage and badge buffers.
     if stream.selection_priority != selection_priority {
         stream.match_summary = stream
@@ -957,10 +981,8 @@ pub(crate) fn sort_streams_by_recommendation(
     }
     // P2P rows follow playable rows; stable ties retain declaration order.
     streams.sort_by_cached_key(|stream| {
-        (
-            !stream.presentation.is_instantly_playable,
-            std::cmp::Reverse(stream_recommendation_key(stream, &inputs, signals)),
-        )
+        stream_recommendation_key(stream, &inputs, signals)
+            .sort_key(stream.presentation.is_instantly_playable)
     });
 }
 

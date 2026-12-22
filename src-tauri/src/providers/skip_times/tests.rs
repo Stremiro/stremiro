@@ -4,6 +4,23 @@ use super::{
     SkipTimesResult, TRANSIENT_ERROR,
 };
 
+#[tokio::test]
+async fn skipdb_backoff_blocks_followers_and_other_episodes_but_serves_cache() {
+    let server = crate::test_helpers::TestHttpServer::with_headers(vec![
+        (200, r#"{"segments":{}}"#, vec![]),
+        (429, "{}", vec![("Retry-After", "90")]),
+    ]);
+    let mut provider = super::SkipTimesProvider::new();
+    provider.set_segments_url(server.url.clone());
+    let fetch = |episode| provider.get_segments("tt0903747", Some(1), Some(episode), None);
+    fetch(1).await.unwrap();
+    let (a, b) = tokio::join!(fetch(2), fetch(2));
+    assert!(a.is_err() && b.is_err());
+    assert!(fetch(3).await.is_err());
+    fetch(1).await.unwrap();
+    assert_eq!(server.finish().len(), 2);
+}
+
 #[test]
 fn skipdb_http_failures_retry_timeouts_rate_limits_and_all_server_errors() {
     for status in [408, 429, 500, 501, 502, 503, 504, 505, 599] {
@@ -98,6 +115,23 @@ fn normalize_skip_segments_sorts_and_trims_overlaps_between_types() {
             },
         ],
     );
+}
+
+#[test]
+fn skipdb_uncertain_or_invalid_rows_cannot_displace_an_exact_cut() {
+    let response = serde_json::from_str(
+        r#"{"segments":{
+        "intro":{"start_ms":0,"end_ms":90000,"match":"out-of-range"},
+        "recap":{"start_ms":5000,"end_ms":25000,"match":"exact"},
+        "preview":{"start_ms":95000,"end_ms":100000,"match":"unknown"},
+        "outro":{"start_ms":-1,"end_ms":120000}
+    }}"#,
+    )
+    .unwrap();
+    let result = collect_skip_db_segments(response, Some(120.0));
+    assert_eq!(result.segments.len(), 1);
+    assert_eq!(result.segments[0].type_, "recap");
+    assert_eq!(result.segments[0].start_time, 5.0);
 }
 
 #[test]

@@ -12,7 +12,7 @@ import { toast } from 'sonner';
 import {
   api,
   getListErrorMessage,
-  type Episode,
+  type EpisodeCoordinates,
   type EpisodesWatchedResult,
   type LibraryFilters,
   type MediaItem,
@@ -26,7 +26,6 @@ import {
   type WatchStatus,
 } from '@/lib/api';
 import { bumpWatchProgressEpoch, getWatchProgressEpoch } from '@/lib/api-cache';
-import { pendingDetailsPrefetch } from '@/lib/details-prefetch';
 import { isSameMediaKind } from '@/lib/history-playback';
 import { notifyAction } from '@/lib/notify';
 import { reinsertSnapshotRows } from '@/lib/optimistic-query';
@@ -51,7 +50,12 @@ import {
   WATCH_HISTORY_STALE_TIME_MS,
   WATCH_STATUSES_QUERY_KEY,
 } from '@/lib/query-invalidation';
-import { formatEpisodeHeading, isSeriesLikeMediaType, pluralize } from '@/lib/utils';
+import {
+  formatEpisodeHeading,
+  isSeriesLikeMediaType,
+  mediaIdentityKey,
+  pluralize,
+} from '@/lib/utils';
 
 const LIBRARY_STALE_TIME = 1000 * 60 * 5;
 const WATCH_STATUSES_STALE_TIME = 1000 * 60 * 5;
@@ -187,27 +191,28 @@ async function removeCachedWatchHistory(
   const history = railOnly
     ? undefined
     : queryClient.getQueryData<WatchProgress[]>(WATCH_HISTORY_QUERY_KEY);
-  // The rail cache holds one entry list per local day; filter every variant.
-  const rail = queryClient
-    .getQueriesData<ResumeRailEntry[]>({ queryKey: [RESUME_RAIL_QUERY_KEY] })
-    .map(([queryKey, snapshot = []]) => ({
-      queryKey,
-      snapshot,
-    }));
-  if (!railOnly) {
-    queryClient.setQueryData<WatchProgress[]>(WATCH_HISTORY_QUERY_KEY, (rows) =>
-      rows?.filter((row) => !matches(row)),
-    );
-  }
-  queryClient.setQueriesData<ResumeRailEntry[]>({ queryKey: [RESUME_RAIL_QUERY_KEY] }, (rows) =>
-    rows?.filter((entry) => !matches(entry.row)),
-  );
-  return { matches, history, rail };
+  const rail: CachedHistoryRemoval['rail'] = [];
+  return notifyManager.batch(() => {
+    for (const [queryKey, snapshot] of queryClient.getQueriesData<ResumeRailEntry[]>({
+      queryKey: [RESUME_RAIL_QUERY_KEY],
+    })) {
+      if (!snapshot?.some(({ row }) => matches(row))) continue;
+      rail.push({ queryKey, snapshot });
+      queryClient.setQueryData(
+        queryKey,
+        snapshot.filter(({ row }) => !matches(row)),
+      );
+    }
+    const remaining = history?.filter((row) => !matches(row));
+    if (remaining?.length === history?.length) return { matches, history: undefined, rail };
+    queryClient.setQueryData(WATCH_HISTORY_QUERY_KEY, remaining);
+    return { matches, history, rail };
+  });
 }
 
 /** Whole-title identity shared by history removal and history selection. */
 export function watchTitleKey(row: Pick<WatchProgress, 'id' | 'type_'>): string {
-  return `${row.type_}:${row.id}`;
+  return mediaIdentityKey(row.type_, row.id);
 }
 
 export function restoreCachedWatchHistory(
@@ -216,25 +221,24 @@ export function restoreCachedWatchHistory(
 ) {
   if (!context) return;
   const { matches, history, rail } = context;
-  const matchesEntry = (entry: ResumeRailEntry) => matches(entry.row);
   if (history) {
     queryClient.setQueryData<WatchProgress[]>(WATCH_HISTORY_QUERY_KEY, (rows) =>
       reinsertSnapshotRows(rows ?? [], history, matches, watchTitleKey),
     );
   }
   for (const { queryKey, snapshot } of rail) {
-    if (!snapshot.some(matchesEntry)) continue;
-    // A refetch that already surfaced the title owns the rail entry.
-    queryClient.setQueryData<ResumeRailEntry[]>(queryKey, (current) => {
-      if (!current) return current;
-      const presentTitles = new Set(current.map(({ row }) => watchTitleKey(row)));
-      return reinsertSnapshotRows(
-        current,
-        snapshot,
-        (entry) => matchesEntry(entry) && !presentTitles.has(watchTitleKey(entry.row)),
-        resumeRailEntryKey,
-      );
-    });
+    // Rust emits one row per title. A refetched episode takes precedence over the snapshot.
+    queryClient.setQueryData<ResumeRailEntry[]>(
+      queryKey,
+      (current) =>
+        current &&
+        reinsertSnapshotRows(
+          current,
+          snapshot,
+          ({ row }) => matches(row),
+          ({ row }) => watchTitleKey(row),
+        ),
+    );
   }
 }
 
@@ -261,19 +265,17 @@ function syncCachedContinueWatchingProgress(
     ? progress.seriesResumeEntry
     : progress.movieResumeEntry;
   const replacement = candidate && matches(candidate) ? candidate : undefined;
+  const isCurrent = (entry: ResumeRailEntry) =>
+    entry.isNewEpisode === undefined && matches(entry.row);
   queryClient.setQueriesData<ResumeRailEntry[]>({ queryKey: [RESUME_RAIL_QUERY_KEY] }, (rows) => {
-    if (!rows) return rows;
-    let changed = false;
-    const next = rows.flatMap((entry) => {
-      if (entry.isNewEpisode !== undefined || !matches(entry.row)) return [entry];
-      changed = true;
-      return replacement ? [{ ...entry, row: replacement }] : [];
-    });
-    return changed ? next : rows;
+    if (!rows?.some(isCurrent)) return undefined;
+    return replacement
+      ? rows.map((entry) => (isCurrent(entry) ? { ...entry, row: replacement } : entry))
+      : rows.filter((entry) => !isCurrent(entry));
   });
 }
 
-export function useProfileLibrary(filters: LibraryFilters, options?: { enabled?: boolean }) {
+export function useProfileLibrary(filters: LibraryFilters, { enabled }: { enabled: boolean }) {
   const isDefault =
     !filters.query &&
     (filters.type ?? 'all') === 'all' &&
@@ -282,7 +284,8 @@ export function useProfileLibrary(filters: LibraryFilters, options?: { enabled?:
   return useQuery({
     queryKey: profileLibraryQueryKey(filters),
     queryFn: () => api.getProfileLibrary(filters),
-    enabled: options?.enabled,
+    enabled,
+    subscribed: enabled,
     staleTime: LIBRARY_STALE_TIME,
     gcTime: isDefault ? LIBRARY_STALE_TIME : 60_000,
     placeholderData: (previousData, previousQuery) => {
@@ -303,31 +306,26 @@ export function useWatchStatuses() {
   });
 }
 
-export function useWatchHistory(options?: SharedCollectionQueryOptions) {
+export function useWatchHistory({ enabled }: { enabled: boolean }) {
   return useQuery({
     queryKey: WATCH_HISTORY_QUERY_KEY,
     queryFn: api.getWatchHistory,
-    enabled: options?.enabled,
-    staleTime: options?.staleTime ?? WATCH_HISTORY_STALE_TIME_MS,
+    enabled,
+    subscribed: enabled,
+    staleTime: WATCH_HISTORY_STALE_TIME_MS,
   });
 }
 
 /// Merged home rail: Rust interleaves continue-watching and Up Next from one
 /// snapshot; the channel delivers the local half before schedule fetches resolve.
-export function useResumeRail(localToday: string | undefined, localTodayMs: number | undefined) {
+export function useResumeRail(localToday: string, localTodayMs: number) {
   const queryClient = useQueryClient();
-  const enabled = Boolean(localToday) && Boolean(localTodayMs);
+  const queryKey = resumeRailQueryKey(localToday);
   return useQuery({
-    queryKey: resumeRailQueryKey(localToday),
+    queryKey,
     // Keep caching after unmount; only the current fetch may publish channel snapshots.
     queryFn: () => {
-      if (!localToday || !localTodayMs) {
-        return Promise.reject(new Error('Local day is required to read the resume rail.'));
-      }
-      const query = queryClient.getQueryCache().find({
-        queryKey: resumeRailQueryKey(localToday),
-        exact: true,
-      });
+      const query = queryClient.getQueryCache().find({ queryKey, exact: true });
       if (query?.state.data !== undefined) return api.getResumeRail(localToday, localTodayMs);
       const request = query?.promise;
       const progressEpoch = getWatchProgressEpoch();
@@ -337,13 +335,12 @@ export function useResumeRail(localToday: string | undefined, localTodayMs: numb
           query?.promise === request &&
           query?.state.fetchStatus === 'fetching' &&
           progressEpoch === getWatchProgressEpoch() &&
-          queryClient.getQueryData(resumeRailQueryKey(localToday)) === undefined
+          queryClient.getQueryData(queryKey) === undefined
         ) {
-          queryClient.setQueryData(resumeRailQueryKey(localToday), snapshot);
+          queryClient.setQueryData(queryKey, snapshot);
         }
       });
     },
-    enabled,
     staleTime: RESUME_SECTION_MIN_STALE_MS,
   });
 }
@@ -372,33 +369,28 @@ export function useListSummaries(itemId: string | undefined, options?: { enabled
     queryFn: () => api.getListSummaries(itemId),
     enabled: options?.enabled,
     staleTime: LISTS_VIEW_STALE_TIME_MS,
+    // Every hovered title owns a copy of the list summaries.
+    gcTime: LISTS_VIEW_STALE_TIME_MS,
   });
 }
 
 /// Shared key/fn for the per-title resume query so `select` variants never fork the cache.
-function titleWatchProgressQuery(
-  itemId?: string,
-  mediaType?: string,
-  options?: SharedCollectionQueryOptions,
-) {
+function titleWatchProgressQuery(itemId?: string, options?: SharedCollectionQueryOptions) {
   return {
     queryKey: titleWatchProgressQueryKey(itemId),
-    queryFn: async () =>
-      (await pendingDetailsPrefetch(mediaType, itemId ?? ''))?.progress ??
-      (itemId
+    // An active resume read can finish while optional addon metadata is pending.
+    queryFn: () =>
+      itemId
         ? api.getTitleWatchProgress(itemId)
-        : Promise.reject(new Error('Item ID is required to read title progress.'))),
+        : Promise.reject(new Error('Item ID is required to read title progress.')),
     enabled: (options?.enabled ?? true) && Boolean(itemId),
     staleTime: options?.staleTime ?? WATCH_HISTORY_STALE_TIME_MS,
   };
 }
 
 /// Per-title resume snapshot — one indexed read instead of full-history scans.
-export function useTitleWatchProgress(
-  itemId?: string,
-  options?: SharedCollectionQueryOptions & { mediaType?: string },
-) {
-  return useQuery(titleWatchProgressQuery(itemId, options?.mediaType, options));
+export function useTitleWatchProgress(itemId?: string, options?: SharedCollectionQueryOptions) {
+  return useQuery(titleWatchProgressQuery(itemId, options));
 }
 
 export function useIsItemInLibrary(itemId?: string, options?: SharedCollectionQueryOptions) {
@@ -447,7 +439,7 @@ export function useMediaResumeEntry(
   options?: SharedCollectionQueryOptions,
 ) {
   return useQuery({
-    ...titleWatchProgressQuery(itemId, mediaType, options),
+    ...titleWatchProgressQuery(itemId, options),
     select: (progress: TitleWatchProgress) =>
       isSeriesLikeMediaType(mediaType) ? progress.seriesResumeEntry : progress.movieResumeEntry,
   });
@@ -653,11 +645,15 @@ function setCachedListSummaries(
   listId: string,
   ids: ReadonlySet<string>,
   added: boolean,
-  queryKeys = queryClient
-    .getQueriesData<UserListSummary[]>({ queryKey: LIST_SUMMARIES_QUERY_KEY })
-    .flatMap(([queryKey, rows]) => (rows?.some((row) => row.id === listId) ? [queryKey] : [])),
+  queryKeys?: readonly QueryKey[],
 ) {
-  for (const queryKey of ids.size === 0 ? [] : queryKeys) {
+  if (!ids.size) return [];
+  const keys =
+    queryKeys ??
+    queryClient
+      .getQueriesData<UserListSummary[]>({ queryKey: LIST_SUMMARIES_QUERY_KEY })
+      .flatMap(([queryKey, rows]) => (rows?.some((row) => row.id === listId) ? [queryKey] : []));
+  for (const queryKey of keys) {
     queryClient.setQueryData<UserListSummary[]>(queryKey, (rows) =>
       rows?.map((summary) =>
         summary.id === listId
@@ -670,7 +666,7 @@ function setCachedListSummaries(
       ),
     );
   }
-  return queryKeys;
+  return keys;
 }
 
 function setCachedListItems(
@@ -846,7 +842,7 @@ export function useBulkRemoveFromWatchHistory() {
   return useMutation({
     mutationFn: (items: { id: string; type: string }[]) => api.bulkRemoveFromWatchHistory(items),
     onMutate: (items) => {
-      const ids = new Set(items.map((item) => `${item.type}:${item.id}`));
+      const ids = new Set(items.map((item) => mediaIdentityKey(item.type, item.id)));
       return removeCachedWatchHistory(queryClient, (row) => ids.has(watchTitleKey(row)));
     },
     onError: (_error, _items, context) => {
@@ -869,10 +865,6 @@ export function useBulkRemoveFromWatchHistory() {
   });
 }
 
-function resumeRailEntryKey({ row }: ResumeRailEntry): string {
-  return `${watchTitleKey(row)}:${row.season ?? ''}:${row.episode ?? ''}`;
-}
-
 // Whole-title history delete: collapsed surfaces render one row per title —
 // deleting only the displayed row lets it resurface under a different episode.
 export function useRemoveFromWatchHistory({
@@ -892,7 +884,7 @@ export function useRemoveFromWatchHistory({
       }
 
       // Returns the exact removed rows — the Undo snapshot needs no extra read.
-      return api.removeAllFromWatchHistory(itemId, normalizedMediaType);
+      return api.bulkRemoveFromWatchHistory([{ id: itemId, type: normalizedMediaType }]);
     },
     onMutate: () => removeCachedWatchHistory(queryClient, matchesTitle),
     onSuccess: (removedRows) => {
@@ -963,7 +955,7 @@ export function useRemoveFromContinueWatching({
 }
 
 interface EpisodesWatchedVariables {
-  episodes: readonly Episode[];
+  episodes: readonly (EpisodeCoordinates & { title?: string })[];
   watched: boolean;
   seasonAction?: true;
   /** Undo-toast title override for partial-season actions. */
@@ -972,7 +964,7 @@ interface EpisodesWatchedVariables {
 
 // Variables paint instant watched checks; only Rust creates durable rows.
 export function useSetEpisodesWatched(
-  item: (MediaItem & { episodes?: readonly Episode[] }) | null | undefined,
+  item: (MediaItem & { episodes?: readonly EpisodeCoordinates[] }) | null | undefined,
 ) {
   const queryClient = useQueryClient();
   const progressKey = titleWatchProgressQueryKey(item?.id);

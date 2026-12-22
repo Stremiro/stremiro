@@ -71,7 +71,7 @@ pub async fn set_watch_status(
     .await
 }
 
-pub(super) fn write_watch_status(
+fn write_watch_status(
     store: &DurableStore,
     library_store: &DurableStore,
     item: MediaItem,
@@ -85,7 +85,7 @@ pub(super) fn write_watch_status(
             "Invalid media id for watch status.",
         )
     })?;
-    let mut index = load_watch_status_index(store)?;
+    let index = load_watch_status_index(store)?;
 
     let Some(canonical) = normalize_bulk_status(status)? else {
         // Validate the library before the status commits; statuses commit first
@@ -109,41 +109,75 @@ pub(super) fn write_watch_status(
         return Ok(read_library_selection(library_store, library_index, &ids).remove(&item_id));
     };
 
+    prepare_watch_status(library_store, item, index)?
+        .commit(store, library_store, &canonical)
+        .map(Some)
+}
+
+pub(super) struct PreparedWatchStatus {
+    item: MediaItem,
+    library_index: Option<Vec<String>>,
+    index: Vec<String>,
+    aliases: Vec<String>,
+}
+
+// Episode changes preflight both stores before mutating history, then commit under the same gate.
+pub(super) fn prepare_watch_status(
+    library_store: &DurableStore,
+    item: MediaItem,
+    mut index: Vec<String>,
+) -> Result<PreparedWatchStatus, WatchStatusError> {
+    let item_id = item.id.trim();
     let mut aliases = Vec::new();
     index.retain(|id| {
-        if id != &item_id && id.trim() == item_id {
+        if id != item_id && id.trim() == item_id {
             aliases.push(id.clone());
             false
         } else {
             true
         }
     });
-    if let Err(position) = index.binary_search(&item_id) {
+    if let Err(position) = index.binary_search_by(|id| id.as_str().cmp(item_id)) {
         if index.len() >= MAX_WATCH_STATUS_ITEMS {
             return Err(WatchStatusError::new(
                 WatchStatusErrorKind::StatusCapacity,
                 "Watch status list is full.",
             ));
         }
-        index.insert(position, item_id.clone());
+        index.insert(position, item_id.to_owned());
     }
     let (item, library_index) =
         super::library_commands::prepare_library_write(library_store, item)?;
-    // Both indexes, capacities and payloads are validated before
-    // either domain is mutated, under the shared store-op lock.
-    library_store.set(library_item_key(&item_id), json!(item));
-    if let Some(library_index) = library_index {
-        library_store.set(LIBRARY_INDEX_KEY, json!(library_index));
-        mark_status_added(library_store, &item_id);
+    Ok(PreparedWatchStatus {
+        item,
+        library_index,
+        index,
+        aliases,
+    })
+}
+
+impl PreparedWatchStatus {
+    pub(super) fn commit(
+        self,
+        store: &DurableStore,
+        library_store: &DurableStore,
+        canonical: &str,
+    ) -> Result<MediaItem, WatchStatusError> {
+        let item_id = &self.item.id;
+        library_store.set(library_item_key(item_id), json!(self.item));
+        if let Some(index) = self.library_index {
+            library_store.set(LIBRARY_INDEX_KEY, json!(index));
+            mark_status_added(library_store, item_id);
+        }
+        library_store.save()?;
+        for alias in self.aliases {
+            store.delete(watch_status_item_key(&alias));
+        }
+        store.set(watch_status_item_key(item_id), json!(canonical));
+        store.set(WATCH_STATUS_INDEX_KEY, json!(self.index));
+        store.save()?;
+        Ok(self.item)
     }
-    library_store.save()?;
-    for alias in aliases {
-        store.delete(watch_status_item_key(&alias));
-    }
-    store.set(watch_status_item_key(&item_id), json!(canonical));
-    store.set(WATCH_STATUS_INDEX_KEY, json!(index));
-    store.save()?;
-    Ok(Some(item))
 }
 
 fn watch_progress_target(item: &MediaItem) -> Option<(String, String)> {

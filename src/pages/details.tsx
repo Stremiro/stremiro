@@ -1,5 +1,4 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { toLocalDate } from '@/lib/schedule-dates';
 import {
   Check,
   ChevronLeft,
@@ -12,7 +11,7 @@ import {
   Star,
   Trophy,
 } from 'lucide-react';
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavigationType, useLocation, useNavigationType, useParams } from 'react-router';
 import { EpisodeCard, type EpisodeEmphasis } from '@/components/details-episode-card';
 import {
@@ -30,15 +29,17 @@ import { SaveToCollectionPanel } from '@/components/list/save-to-collection';
 import { RemoteImage, useSettledImageLayers } from '@/components/remote-image';
 import { RetryBanner } from '@/components/retry-banner';
 import { ScrollToTop } from '@/components/scroll-to-top';
-import { panelChunks, warmPlayerChunk, warmStreamSelectorChunk } from '@/lib/route-chunks';
+import { StreamSelector } from '@/components/stream-selector';
+import { warmPlayerChunk } from '@/lib/route-chunks';
 import { Button, CopyButton, SaveIndicator } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { SearchInput } from '@/components/ui/search-input';
 import { DetailsSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { WatchStatusIcon } from '@/components/watch-status-icon';
-import { useAppUiPreferences } from '@/hooks/use-app-ui-preferences';
+import { useSpoilerProtection } from '@/hooks/use-app-ui-preferences';
 import { useFindShortcut } from '@/hooks/use-browse-hotkeys';
 import { useDetailsEpisodePane } from '@/hooks/use-details-episode-pane';
+import { useEpisodeArtwork } from '@/hooks/use-episode-artwork';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useLocalDay } from '@/hooks/use-local-day';
@@ -81,7 +82,6 @@ import {
 import {
   detailsQueryKey,
   DETAILS_GC_TIME_MS,
-  placeholderWhileKeyPrefixMatches,
   WATCH_HISTORY_VIEW_STALE_TIME_MS,
 } from '@/lib/query-invalidation';
 import { searchGenrePath } from '@/lib/search-page-state';
@@ -130,8 +130,6 @@ function locationCoordinate(state: unknown, key: 'season' | 'episode'): number |
 
 const getEpisodeListId = createObjectIdentity();
 
-const LazyStreamSelector = lazy(panelChunks.streamSelector);
-
 export function Details() {
   const { type, id } = useParams<{ type: string; id: string }>();
 
@@ -164,10 +162,7 @@ function DetailsContent() {
       : location.key;
   const navigationType = useNavigationType();
   const queryClient = useQueryClient();
-  // Playback preference writes must not re-render the whole page.
-  const { preferences: spoilerProtection, isHydrating: isHydratingSpoilerProtection } =
-    useAppUiPreferences((preferences) => preferences.spoilerProtection);
-  const effectiveSpoilerProtection = isHydratingSpoilerProtection || spoilerProtection;
+  const effectiveSpoilerProtection = useSpoilerProtection(true);
 
   // Observe late prefetch results without issuing a second metadata request.
   const { data: cardDetails } = useQuery({
@@ -206,7 +201,6 @@ function DetailsContent() {
 
   // The route id lets history load without waiting for addon metadata.
   const titleProgressQuery = useTitleWatchProgress(baseRouteId, {
-    mediaType: baseRouteType,
     staleTime: WATCH_HISTORY_VIEW_STALE_TIME_MS,
   });
   const {
@@ -278,12 +272,13 @@ function DetailsContent() {
   const canEnrich = !isPlaceholderData && !!item && (isSeriesLike || creditsType === 'anime');
   const { anchorRef: creditsAnchorRef, nearViewport: creditsNearViewport } =
     useNearViewport(canEnrich);
+  const episodeArtwork = useEpisodeArtwork(item, canEnrich && creditsNearViewport);
   const { data: titleCredits } = useQuery({
     ...api.titleCreditsQueryOptions(creditsType, baseRouteId, item?.imdbId),
     enabled: canEnrich && creditsNearViewport,
   });
-  const localDay = useLocalDay();
-  const localToday = toLocalDate(localDay).toString();
+  const { date: localDay } = useLocalDay();
+  const localToday = localDay.toString();
   const descriptionRef = useRef<HTMLParagraphElement | null>(null);
 
   const {
@@ -324,30 +319,33 @@ function DetailsContent() {
 
   // Rust owns the aired-by-local-day rule. Unknown or stale air states never
   // label episodes unaired and never enable bulk completion.
-  const unairedScopeKey = [...detailsQueryKey(baseRouteType, baseRouteId), 'unaired-episodes'];
+  const episodeListId = item?.episodes && getEpisodeListId(item.episodes);
   const unairedEpisodesQuery = useQuery({
-    queryKey: [...unairedScopeKey, localToday, item?.episodes && getEpisodeListId(item.episodes)],
+    queryKey: [
+      ...detailsQueryKey(baseRouteType, baseRouteId),
+      'unaired-episodes',
+      localToday,
+      episodeListId,
+    ],
     queryFn: async () => {
       const episodes = item!.episodes!;
       const indices = await api.getUnairedEpisodeIndices({
         releaseDates: episodes.map((ep) => ep.releaseDate ?? null),
         today: localToday,
       });
-      return new Set(
-        indices.flatMap((index) => {
-          const episode = episodes[index];
-          return episode ? [episodeProgressKey(baseRouteId, episode.season, episode.episode)] : [];
-        }),
-      );
+      const keys = new Set<string>();
+      for (const index of indices) {
+        const episode = episodes[index];
+        if (episode) keys.add(episodeProgressKey(baseRouteId, episode.season, episode.episode));
+      }
+      return keys;
     },
     enabled: hasEpisodesSection && !isPlaceholderData,
-    placeholderData: placeholderWhileKeyPrefixMatches(unairedScopeKey),
     staleTime: Infinity,
     gcTime: DETAILS_GC_TIME_MS,
   });
-  const { data: unairedEpisodeKeys, isPlaceholderData: isUnairedPlaceholder } =
-    unairedEpisodesQuery;
-  const airStatesReady = !!unairedEpisodeKeys && !isUnairedPlaceholder;
+  const unairedEpisodeKeys = unairedEpisodesQuery.data;
+  const airStatesReady = !!unairedEpisodeKeys;
 
   // Home's Up Next rule: the aired successor of the furthest watched episode,
   // offered only while nothing is resumable. Rust picks both ends.
@@ -358,7 +356,7 @@ function DetailsContent() {
       ...detailsQueryKey(baseRouteType, baseRouteId),
       'up-next',
       localToday,
-      item?.episodes && getEpisodeListId(item.episodes),
+      episodeListId,
       upNextSeason,
       upNextEpisodeNumber,
     ],
@@ -569,7 +567,6 @@ function DetailsContent() {
   };
 
   const handlePlayEpisodeFromStart = (ep: Episode) => {
-    warmStreamSelectorChunk();
     openEpisodeStreamSelector(ep, PLAYER_RESTART_START_TIME);
   };
 
@@ -624,7 +621,6 @@ function DetailsContent() {
       : null;
 
   const primaryPlayback = useMediaPrimaryPlayback({
-    from: `${location.pathname}${location.search}`,
     historyEntry: primaryPlaybackHistoryEntry,
     item,
     onPlayMovieWithoutHistory: !isSeriesLike ? handleWatchMovie : undefined,
@@ -668,7 +664,6 @@ function DetailsContent() {
   const warmPrimaryAction = () => {
     if (primaryActionPending || historyUnavailable || primaryActionSelectsEpisode) return;
     if (primaryPlayback.canReturnToActivePlayer || primaryPlaybackHistoryEntry) warmPlayerChunk();
-    else warmStreamSelectorChunk();
   };
 
   const handleRetryDetails = async () => {
@@ -806,8 +801,9 @@ function DetailsContent() {
   return (
     <div className='relative pb-20 page-enter'>
       <ScrollToTop />
-      <div ref={claimDetailsHero} className={DETAILS_HERO_CLASS}>
+      <div className={DETAILS_HERO_CLASS}>
         <div
+          ref={claimDetailsHero}
           className='absolute inset-0 z-0 overflow-hidden'
           aria-hidden='true'
           style={{
@@ -841,7 +837,7 @@ function DetailsContent() {
         <div
           className={cn(
             DETAILS_COLUMN_CLASS,
-            'relative z-20 grid items-start gap-6 lg:gap-8',
+            'vt-pin-details-copy relative z-20 grid items-start gap-6 lg:gap-8',
             posterSrc && 'sm:grid-cols-[148px_minmax(0,1fr)] lg:grid-cols-[184px_minmax(0,1fr)]',
           )}
         >
@@ -1513,6 +1509,7 @@ function DetailsContent() {
                             localDay={localDay}
                             key={`${ep.id}:${ep.season}:${ep.episode}`}
                             episode={ep}
+                            artworkThumbnail={episodeArtwork?.get(ep)}
                             emphasis={emphasis}
                             isSpoiler={isEpisodeSpoiler(
                               ep,
@@ -1582,18 +1579,21 @@ function DetailsContent() {
         </div>
       )}
 
-      <DetailsSimilarTitles item={item} contentInsetsClassName={DETAILS_COLUMN_CLASS} />
+      <DetailsSimilarTitles
+        item={item}
+        metadataReady={!isPlaceholderData}
+        contentInsetsClassName={DETAILS_COLUMN_CLASS}
+      />
 
       {streamTarget && (
-        <Suspense fallback={null}>
-          <LazyStreamSelector
-            open={streamSelectorOpen}
-            onClose={handleSelectorClose}
-            onClosed={handleSelectorClosed}
-            target={streamTarget}
-            getStartTime={() => streamTarget.startTime}
-          />
-        </Suspense>
+        <StreamSelector
+          open={streamSelectorOpen}
+          onClose={handleSelectorClose}
+          onClosed={handleSelectorClosed}
+          target={streamTarget}
+          artworkDetails={item}
+          getStartTime={() => streamTarget.startTime}
+        />
       )}
     </div>
   );

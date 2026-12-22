@@ -40,7 +40,7 @@ const bestStreamInFlight = new Map<
   { promise: Promise<BestResolvedStream>; abortable?: AbortableInFlight }
 >();
 
-function pruneTimedCache() {
+export function pruneExpiredStreamCache() {
   const now = performance.now();
 
   for (const [key, result] of bestStreamValues) {
@@ -107,14 +107,14 @@ export function runBestStreamRequest(
             refreshAt: performance.now() + result.cacheTtlMs,
           });
         }
-        // Only the key's current owner publishes — a clear/prime since request start revokes it.
+        // A clear or cancellation revokes ownership, even if the backend still returns.
         if (
           bestStreamInFlight.get(cacheKey)?.promise === started &&
           Number.isFinite(result.cacheTtlMs) &&
           result.cacheTtlMs > 0
         ) {
           bestStreamValues.set(cacheKey, result);
-          pruneTimedCache();
+          pruneExpiredStreamCache();
         }
         return result;
       })
@@ -201,9 +201,9 @@ export function takeResolvedPlayerLaunch(id: number | undefined): BestResolvedSt
   return result;
 }
 
-// Streaming writes always clear the best-stream cache — server re-ranks/cooldowns must not be re-served from TTL.
-export function withStreamingCacheClear<T>(request: Promise<T>): Promise<T> {
-  return request.finally(clearProviderDataCaches);
+// Re-rank future requests while a stream already picked for launch stays usable.
+export function withBestStreamCacheClear<T>(request: Promise<T>): Promise<T> {
+  return request.finally(clearBestStreamCache);
 }
 
 export function clearBestStreamCache() {
@@ -215,28 +215,6 @@ export function clearBestStreamCache() {
 export function clearProviderDataCaches() {
   clearBestStreamCache();
   clearPendingPlayerLaunch();
-}
-
-/** Drop expired stream cache entries without touching in-flight loads or staged launches. */
-export function pruneExpiredStreamCache() {
-  pruneTimedCache();
-}
-
-export function buildStreamCacheKey(
-  type: string,
-  id: string,
-  season?: number,
-  episode?: number,
-  absoluteEpisode?: number,
-): string {
-  // Structural encoding, not a join — `normalize_media_id` permits `|` in ids, so joined keys can alias.
-  return JSON.stringify([
-    type.trim().toLowerCase(),
-    id.trim(),
-    season ?? null,
-    episode ?? null,
-    absoluteEpisode ?? null,
-  ]);
 }
 
 export interface StreamRankingOptions {

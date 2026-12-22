@@ -1,7 +1,6 @@
 import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useDebounce } from '@/hooks/use-debounce';
-import { ITEM_SEARCH_DEBOUNCE_MS } from '@/hooks/use-item-search';
+import { useEffect, useRef, useState } from 'react';
+import { itemsAtIndices, useDebouncedItemSearch } from '@/hooks/use-item-search';
 import { useOnlineStatus } from '@/hooks/use-online-status';
 import { useTitleWatchProgress } from '@/hooks/use-media-library';
 import { useSelectorPreferencesState } from '@/hooks/use-selector-preferences';
@@ -32,9 +31,10 @@ const EMPTY_STREAM_STATS: StreamSelectorStats = {
   playableCount: 0,
   p2pCount: 0,
   cachedCount: 0,
+  totalBatchCount: 0,
   batchCount: 0,
   episodeLikeCount: 0,
-  sourceHealth: { degraded: 0, offline: 0, pending: 0 },
+  sourceHealth: { returned: 0, degraded: 0, offline: 0, pending: 0 },
 };
 
 function shareStreamSelectorData(previousData: unknown, nextData: unknown): StreamSelectorData {
@@ -44,18 +44,27 @@ function shareStreamSelectorData(previousData: unknown, nextData: unknown): Stre
 
   const { streams: previousStreams, ...previousFields } = previous;
   const { streams: nextStreams, ...nextFields } = next;
-  // Ranking inserts/moves rows, so index-based sharing would rebuild unchanged streams.
-  const previousByKey = new Map<string, AddonStream>();
-  for (const stream of previousStreams) previousByKey.set(stream.streamKey, stream);
-  let sameStreams = nextStreams.length === previousStreams.length;
-  const streams = nextStreams.map((stream, index) => {
-    const shared = replaceEqualDeep(previousByKey.get(stream.streamKey), stream);
-    sameStreams &&= shared === previousStreams[index];
-    return shared;
-  });
+  if (!previousStreams.length && nextStreams.length) return next;
+
+  // Only build the key index if ranking actually moved a row.
+  let previousByKey: Map<string, AddonStream> | undefined;
+  let streams: AddonStream[] | undefined =
+    nextStreams.length === previousStreams.length ? undefined : [];
+  for (let index = 0; index < nextStreams.length; index++) {
+    const stream = nextStreams[index]!;
+    let prior = previousStreams[index];
+    if (!previousByKey && prior && prior.streamKey !== stream.streamKey) {
+      previousByKey = new Map();
+      for (const row of previousStreams) previousByKey.set(row.streamKey, row);
+    }
+    if (previousByKey) prior = previousByKey.get(stream.streamKey);
+    const shared = replaceEqualDeep(prior, stream);
+    if (!streams && shared !== previousStreams[index]) streams = previousStreams.slice(0, index);
+    streams?.push(shared);
+  }
   const fields = replaceEqualDeep(previousFields, nextFields);
-  if (sameStreams && fields === previousFields) return previous;
-  return { ...fields, streams: sameStreams ? previousStreams : streams };
+  if (!streams && fields === previousFields) return previous;
+  return { ...fields, streams: streams ?? previousStreams };
 }
 
 interface UseStreamSelectorControllerArgs {
@@ -105,8 +114,7 @@ export function useStreamSelectorController({
   });
   const [searchQuery, setSearchQuery] = useState('');
   const normalizedSearchQuery = searchQuery.trim();
-  const debouncedSearchQuery = useDebounce(normalizedSearchQuery, ITEM_SEARCH_DEBOUNCE_MS);
-  const requestedSearchQuery = normalizedSearchQuery ? debouncedSearchQuery : '';
+  const requestedSearchQuery = useDebouncedItemSearch(normalizedSearchQuery);
   useEffect(() => {
     setSearchQuery('');
   }, [open, selectorSessionKey]);
@@ -157,8 +165,6 @@ export function useStreamSelectorController({
     absoluteEpisode,
     buildStreamRankingCacheKey(rankingOptions),
   );
-  // Channels can't be cancelled — an abandoned invoke keeps emitting; a per-fetch generation drops stale snapshots.
-  const selectorFetchGenerationRef = useRef(0);
   const selectorOpenRef = useRef(open);
   useEffect(() => {
     selectorOpenRef.current = open;
@@ -176,9 +182,11 @@ export function useStreamSelectorController({
     // Do not consume signal: TanStack would cancel and revert this fetch on unmount.
     queryFn: () => {
       // Refresh atomically: the existing rows stay visible until the settled result.
-      const hasCachedStreams =
-        !!queryClient.getQueryData<StreamSelectorData>(selectorQueryKey)?.streams.length;
-      const generation = ++selectorFetchGenerationRef.current;
+      const query = queryClient
+        .getQueryCache()
+        .find<StreamSelectorData>({ queryKey: selectorQueryKey });
+      // The native channel can outlive cancellation or a replacement fetch.
+      const request = query?.promise;
       const discoveryEpoch = getDiscoveryEpoch();
       return api.getStreamSelectorData(
         type,
@@ -187,12 +195,13 @@ export function useStreamSelectorController({
         episode,
         absoluteEpisode,
         rankingOptions,
-        hasCachedStreams
+        query?.state.data?.streams.length
           ? undefined
           : (snapshot) => {
               if (
                 selectorOpenRef.current &&
-                generation === selectorFetchGenerationRef.current &&
+                query?.state.fetchStatus === 'fetching' &&
+                query.promise === request &&
                 discoveryEpoch === getDiscoveryEpoch()
               ) {
                 queryClient.setQueryData<StreamSelectorData>(selectorQueryKey, (previous) =>
@@ -215,13 +224,12 @@ export function useStreamSelectorController({
 
   const addonHealthMetrics = streamSelectorData?.sourceSummaries ?? EMPTY_SOURCE_SUMMARIES;
 
-  const streamSourceAddonIds = new Set<string>();
-  for (const summary of addonHealthMetrics) streamSourceAddonIds.add(summary.id);
-  const streamSourceCount = streamSourceAddonIds.size;
   const requestedAddonFilter = filters.addon.trim();
-  const effectiveAddonFilter = streamSourceAddonIds.has(requestedAddonFilter)
-    ? requestedAddonFilter
-    : 'all';
+  const effectiveAddonFilter =
+    requestedAddonFilter !== 'all' &&
+    addonHealthMetrics.some((source) => source.id === requestedAddonFilter)
+      ? requestedAddonFilter
+      : 'all';
   const effectiveFilters: StreamSelectorPreferences = {
     ...filters,
     addon: effectiveAddonFilter,
@@ -257,7 +265,7 @@ export function useStreamSelectorController({
     effectiveFilters.addon === 'all' &&
     effectiveFilters.sort === 'smart' &&
     !requestedSearchQuery
-      ? { streams }
+      ? { streams, packs: streamStats.totalBatchCount }
       : undefined;
   const selectorPoolId = getSelectorPoolId(streams);
   const {
@@ -279,9 +287,12 @@ export function useStreamSelectorController({
         indexFilters,
         requestedSearchQuery,
       );
-      return {
-        streams: indices.flatMap((index) => streams[index] ?? []),
-      };
+      const matches = itemsAtIndices(streams, indices);
+      let packs = 0;
+      for (const stream of matches) {
+        if (stream.presentation.isBatch) packs++;
+      }
+      return { streams: matches, packs };
     },
     initialData: unfilteredView,
     placeholderData: (previousData, previousQuery) =>
@@ -289,7 +300,7 @@ export function useStreamSelectorController({
       (previousQuery?.queryKey[1] === selectorSessionKey ? previousData : undefined),
     enabled: open && streams.length > 0 && !unfilteredView,
     staleTime: Infinity,
-    gcTime: unfilteredView ? 0 : STREAM_SELECTOR_GC_TIME_MS,
+    gcTime: unfilteredView || requestedSearchQuery ? 0 : STREAM_SELECTOR_GC_TIME_MS,
     retry: false,
     structuralSharing: false,
   });
@@ -300,25 +311,21 @@ export function useStreamSelectorController({
       predicate: (query) => query.queryKey[2] !== selectorPoolId && query.getObserversCount() === 0,
     });
   }, [queryClient, selectorSessionKey, selectorPoolId]);
-  const matchingStreams =
-    unfilteredView?.streams ?? selectorView?.streams ?? EMPTY_SELECTOR_STREAMS;
-  const batchCounts = useMemo(() => {
-    let packs = 0;
-    for (const stream of matchingStreams) {
-      if (stream.presentation.isBatch) packs += 1;
-    }
-    return { all: matchingStreams.length, episodes: matchingStreams.length - packs, packs };
-  }, [matchingStreams]);
+  const view = unfilteredView ?? selectorView;
+  const matchingStreams = view?.streams ?? EMPTY_SELECTOR_STREAMS;
+  const packs = view?.packs ?? 0;
+  const batchCounts = {
+    all: matchingStreams.length,
+    episodes: matchingStreams.length - packs,
+    packs,
+  };
   // A subsequence keeps the backend's playable-first ordering and chosen sort.
-  const sortedStreams = useMemo(
-    () =>
-      effectiveFilters.batch === 'all'
-        ? matchingStreams
-        : matchingStreams.filter(
-            (stream) => stream.presentation.isBatch === (effectiveFilters.batch === 'packs'),
-          ),
-    [effectiveFilters.batch, matchingStreams],
-  );
+  const sortedStreams =
+    batchCounts[effectiveFilters.batch] === matchingStreams.length
+      ? matchingStreams
+      : matchingStreams.filter(
+          (stream) => stream.presentation.isBatch === (effectiveFilters.batch === 'packs'),
+        );
   const isSearchPending = normalizedSearchQuery !== requestedSearchQuery || isFetchingSelectorView;
 
   const [retryState, setRetryState] = useState<{
@@ -380,7 +387,7 @@ export function useStreamSelectorController({
     lastStreamFamily,
     listResetKey,
     lookupId,
-    streamSourceCount,
+    streamSourceCount: addonHealthMetrics.length,
     handleDialogOpenChange,
     handleRequestClose,
     handleSelectStream,

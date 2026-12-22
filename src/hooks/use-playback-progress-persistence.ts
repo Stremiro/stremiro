@@ -5,13 +5,18 @@ import { api, type WatchProgressSave } from '@/lib/api';
 import { getWatchProgressEpoch } from '@/lib/api-cache';
 import { registerPendingAppWriteFlusher, trackPendingAppWrite } from '@/lib/pending-app-writes';
 import {
+  DATA_STATS_QUERY_KEY,
+  invalidatePlaybackHistoryQueries,
   invalidateQuery,
   RESUME_RAIL_QUERY_KEY,
   titleWatchProgressQueryKey,
   TOTAL_WATCH_TIME_QUERY_KEY,
   WATCH_HISTORY_QUERY_KEY,
+  WATCHLIST_QUERY_KEY,
 } from '@/lib/query-invalidation';
 import { isLocalMediaId } from '@/lib/utils';
+
+type ProgressSaveTrigger = 'periodic' | 'lifecycle' | 'navigation';
 
 interface UsePlaybackProgressPersistenceArgs {
   mediaId?: string;
@@ -59,7 +64,7 @@ export function usePlaybackProgressPersistence({
   const pendingSaveRef = useRef<{
     fingerprint: string;
     operation: Promise<void>;
-    refreshRail: boolean;
+    trigger: ProgressSaveTrigger;
   } | null>(null);
   const lastSavedFingerprintRef = useRef<string | null>(null);
   const completedRef = useRef(false);
@@ -97,7 +102,7 @@ export function usePlaybackProgressPersistence({
   // Returns the raw op so lifecycle callers (native close, updater, backup) observe a failed
   // final save; the queue swallows so saves serialize. Rust owns the stub gate/coalescing (should_skip_watch_progress_save).
   const persistProgress = useCallback(
-    (skipUnchanged = false): Promise<void> => {
+    (trigger: ProgressSaveTrigger = 'lifecycle'): Promise<void> => {
       const position = observedPositionRef.current;
       const completed = completedRef.current;
       if ((position === null && !completed) || !mediaType || !mediaId || isLocalMediaId(mediaId))
@@ -138,16 +143,24 @@ export function usePlaybackProgressPersistence({
         enqueuedEpoch,
         { ...payload, last_watched: undefined },
       ]);
-      if (skipUnchanged && lastSavedFingerprintRef.current === fingerprint) {
+      if (trigger === 'periodic' && lastSavedFingerprintRef.current === fingerprint) {
         return saveQueueRef.current;
       }
       if (pendingSaveRef.current?.fingerprint === fingerprint) {
-        if (!skipUnchanged) pendingSaveRef.current.refreshRail = true;
+        if (trigger === 'navigation' || pendingSaveRef.current.trigger === 'periodic') {
+          pendingSaveRef.current.trigger = trigger;
+        }
         return pendingSaveRef.current.operation;
       }
       const operation = saveQueueRef.current.then(async () => {
         if (getWatchProgressEpoch() !== enqueuedEpoch) return;
         await api.saveWatchProgress(payload);
+        lastSavedFingerprintRef.current = fingerprint;
+        clearPendingSave();
+        if (pendingSave.trigger === 'navigation') {
+          void invalidatePlaybackHistoryQueries(queryClient, payload.id);
+          return;
+        }
         // Cancel pre-save reads. Periodic saves restart only first-load observers; lifecycle
         // saves (pause, exit) also refresh mounted views such as details under the mini player.
         const queryKey = titleWatchProgressQueryKey(payload.id);
@@ -159,18 +172,19 @@ export function usePlaybackProgressPersistence({
         void queryClient.refetchQueries({
           queryKey,
           type: 'active',
-          predicate: (query) => pendingSave.refreshRail || query.state.data === undefined,
+          predicate: (query) =>
+            pendingSave.trigger === 'lifecycle' || query.state.data === undefined,
         });
-        lastSavedFingerprintRef.current = fingerprint;
-        clearPendingSave();
-        if (pendingSave.refreshRail) {
+        if (pendingSave.trigger === 'lifecycle') {
           void invalidateQuery(queryClient, [RESUME_RAIL_QUERY_KEY]);
+          void invalidateQuery(queryClient, WATCHLIST_QUERY_KEY);
+          void invalidateQuery(queryClient, DATA_STATS_QUERY_KEY);
           // A docked player outlives Profile's History view; exact skips the recommendation seed.
           void queryClient.invalidateQueries({ queryKey: WATCH_HISTORY_QUERY_KEY, exact: true });
           void queryClient.invalidateQueries({ queryKey: TOTAL_WATCH_TIME_QUERY_KEY });
         }
       });
-      const pendingSave = { fingerprint, operation, refreshRail: !skipUnchanged };
+      const pendingSave = { fingerprint, operation, trigger };
       pendingSaveRef.current = pendingSave;
       const clearPendingSave = () => {
         if (pendingSaveRef.current?.operation === operation) pendingSaveRef.current = null;
@@ -202,12 +216,14 @@ export function usePlaybackProgressPersistence({
 
   // Never rejects, so every fire-and-forget trigger keeps its old contract.
   const saveProgress = useCallback(
-    (intent?: Pick<WatchProgressSave, 'completed'>) => {
+    (intent?: { completed?: boolean; refreshCollections?: boolean }) => {
       if (intent?.completed !== undefined) {
         completedRef.current = intent.completed;
         if (!intent.completed) return saveQueueRef.current;
       }
-      return persistProgress().catch(() => undefined);
+      return persistProgress(intent?.refreshCollections ? 'navigation' : 'lifecycle').catch(
+        () => undefined,
+      );
     },
     [persistProgress],
   );
@@ -219,7 +235,7 @@ export function usePlaybackProgressPersistence({
     if (!isPlaying) return;
     // Stalled ticks do not need another IPC save.
     const interval = window.setInterval(() => {
-      void persistProgress(true).catch(() => undefined);
+      void persistProgress('periodic').catch(() => undefined);
     }, 15_000);
 
     return () => {

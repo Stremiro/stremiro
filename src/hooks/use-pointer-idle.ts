@@ -2,33 +2,34 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { clearTimer } from '@/lib/utils';
 
 const POINTER_IDLE_MS = 2_200;
-// Pointermove streams fire per frame; a recent arm already covers the tail,
-// so re-arms coalesce instead of churning a clear+setTimeout pair per event.
-const WAKE_REARM_MS = 250;
 
-/** `idle` turns true once `wake` hasn't been called for 2.2s. */
-export function usePointerIdle() {
+export function usePointerIdle(delayMs = POINTER_IDLE_MS, enabled = true) {
   const [idle, setIdle] = useState(false);
-  const idleRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastWakeAtRef = useRef(0);
+  const deadline = useRef(0);
 
   const wake = useCallback(() => {
-    if (idleRef.current) {
-      idleRef.current = false;
-      setIdle(false);
-    }
-    const now = performance.now();
-    if (timerRef.current !== null && now - lastWakeAtRef.current < WAKE_REARM_MS) return;
-    lastWakeAtRef.current = now;
-    clearTimer(timerRef);
-    timerRef.current = setTimeout(() => {
-      idleRef.current = true;
+    if (!enabled) return;
+    // Continuous motion only moves the deadline. The running timer checks the final tail.
+    deadline.current = performance.now() + delayMs;
+    if (timerRef.current !== null) return;
+    setIdle(false);
+    const check = () => {
+      const remaining = deadline.current - performance.now();
+      if (remaining > 0) {
+        timerRef.current = setTimeout(check, Math.ceil(remaining));
+        return;
+      }
+      timerRef.current = null;
       setIdle(true);
-    }, POINTER_IDLE_MS);
-  }, []);
+    };
+    timerRef.current = setTimeout(check, delayMs);
+  }, [delayMs, enabled]);
 
-  useEffect(() => () => clearTimer(timerRef), []);
+  useEffect(() => {
+    if (!enabled) setIdle(false);
+    return () => clearTimer(timerRef);
+  }, [enabled]);
 
-  return { idle, wake };
+  return { idle: enabled && idle, wake };
 }

@@ -5,11 +5,10 @@ use super::profile::{
     sanitize_local_profile, sanitize_profile_preferences, AccentTargets, LocalProfile,
     ProfileViewMode,
 };
-use super::stream_selector::sanitize_stream_selector_preferences;
+use super::stream_selector::{sanitize_stream_selector_preferences, StreamSelectorBatch};
 use super::{
     normalize_addon_url, AddonConfig, AddonConfigView, AppUiPreferences, ProfilePreferences,
-    StreamSelectorBatch, StreamSelectorPreferences, StreamSelectorQuality, StreamSelectorSort,
-    StreamSelectorSource,
+    StreamSelectorPreferences, StreamSelectorQuality, StreamSelectorSort, StreamSelectorSource,
 };
 use std::collections::BTreeMap;
 

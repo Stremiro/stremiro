@@ -17,7 +17,7 @@ import {
   formatAppUpdateProgress,
   isTauriDesktopRuntime,
 } from '@/lib/app-updater';
-import { DATE_FORMATTER, formatRelativeTime, parseLocalScheduleDate } from '@/lib/schedule-dates';
+import { DATE_FORMATTER, formatRelativeTime, parseScheduleDay } from '@/lib/schedule-dates';
 import { cn } from '@/lib/utils';
 import {
   SETTINGS_OUTLINE_BUTTON_CLASS,
@@ -31,7 +31,7 @@ import {
 
 function formatReleaseDate(date: string | null | undefined): string | null {
   if (!date) return null;
-  const parsed = parseLocalScheduleDate(date);
+  const parsed = parseScheduleDay(date);
   return parsed ? DATE_FORMATTER.format(parsed) : date;
 }
 

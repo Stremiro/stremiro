@@ -55,12 +55,12 @@ import {
 
 function createRoutePages() {
   return {
-    Home: lazy(() => routeChunks.home().then((module) => ({ default: module.Home }))),
-    Search: lazy(() => routeChunks.search().then((module) => ({ default: module.Search }))),
-    Details: lazy(() => routeChunks.details().then((module) => ({ default: module.Details }))),
-    Settings: lazy(() => routeChunks.settings().then((module) => ({ default: module.Settings }))),
-    Profile: lazy(() => routeChunks.profile().then((module) => ({ default: module.Profile }))),
-    Calendar: lazy(() => routeChunks.calendar().then((module) => ({ default: module.Calendar }))),
+    Home: lazy(routeChunks.home),
+    Search: lazy(routeChunks.search),
+    Details: lazy(routeChunks.details),
+    Settings: lazy(routeChunks.settings),
+    Profile: lazy(routeChunks.profile),
+    Calendar: lazy(routeChunks.calendar),
   };
 }
 
@@ -239,10 +239,13 @@ function RouteScrollManager() {
 
     let restoreFrame: number | undefined;
     let restoreTimeout: number | undefined;
+    let restoreObserver: ResizeObserver | undefined;
     const intentEvents = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const;
     const cancelRestoration = () => {
       if (restoreFrame !== undefined) window.cancelAnimationFrame(restoreFrame);
       window.clearTimeout(restoreTimeout);
+      restoreObserver?.disconnect();
+      window.removeEventListener('resize', restorePosition);
       for (const eventName of intentEvents) {
         window.removeEventListener(eventName, cancelRestoration, true);
       }
@@ -256,23 +259,24 @@ function RouteScrollManager() {
       return cancelRestoration;
     }
 
-    const restorePosition = () => {
+    function restorePosition() {
       if (savedPosition !== undefined) {
+        // Advance with the content so an infinite list can reach its next-page sentinel.
         window.scrollTo(0, savedPosition);
         const scrollRoot = document.scrollingElement ?? document.documentElement;
-        if (scrollRoot.scrollHeight - scrollRoot.clientHeight < savedPosition) {
-          restoreFrame = window.requestAnimationFrame(restorePosition);
-          return;
-        }
+        if (scrollRoot.scrollHeight - scrollRoot.clientHeight < savedPosition) return;
       }
       cancelRestoration();
-    };
+    }
 
     // A POP without a remembered offset lands at top, not mid-list.
     window.scrollTo(0, savedPosition ?? 0);
     restoreFrame = window.requestAnimationFrame(restorePosition);
     if (savedPosition !== undefined) {
       // Keep clamped skeleton offsets out of memory while async content mounts.
+      restoreObserver = new ResizeObserver(restorePosition);
+      restoreObserver.observe(document.body);
+      window.addEventListener('resize', restorePosition);
       restoreTimeout = window.setTimeout(cancelRestoration, 2_500);
       for (const eventName of intentEvents) {
         window.addEventListener(eventName, cancelRestoration, {
@@ -349,18 +353,24 @@ function AppUpdateManager() {
           (retryOnReconnectRef.current && state.retryOnReconnect);
         retryOnReconnectRef.current = false;
         const update = isDue ? await runAppUpdateCheck(queryClient) : state.update;
-        if (
-          !update?.notificationEligible ||
-          disposed ||
-          isDeferred() ||
-          getUpdateState().status === 'installing' ||
-          (window.location.pathname === '/settings' &&
-            new URLSearchParams(window.location.search).get('section') === 'updates') ||
-          announcedVersionRef.current === update.version
-        )
-          return;
+        if (!update?.notificationEligible || announcedVersionRef.current === update.version) return;
+        const canAnnounce = () => {
+          const current = getUpdateState();
+          return (
+            !disposed &&
+            !isDeferred() &&
+            current.status === 'available' &&
+            current.update?.version === update.version &&
+            current.update.notificationEligible &&
+            !(
+              window.location.pathname === '/settings' &&
+              new URLSearchParams(window.location.search).get('section') === 'updates'
+            )
+          );
+        };
+        if (!canAnnounce()) return;
         const { AppUpdateCard, APP_UPDATE_TOAST_ID } = await loadAppUpdateCard();
-        if (disposed || isDeferred() || getUpdateState().status === 'installing') return;
+        if (!canAnnounce()) return;
         announcedVersionRef.current = update.version;
         toast.custom(
           () => <AppUpdateCard onViewNotes={() => navigateApp('/settings?section=updates')} />,

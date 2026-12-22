@@ -10,6 +10,7 @@ import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { registerMemoryTrimListener } from '@/lib/memory-trim';
 import { enqueuePlayerLifecycle, mpvDestroy } from '@/lib/player-mpv';
 import { queryClient } from '@/lib/query-client';
+import { canRestoreStartupRoute, loadRouteChunk } from '@/lib/route-chunks';
 import {
   APP_UI_PREFERENCES_QUERY_KEY,
   invalidateAddonCapabilityQueries,
@@ -17,7 +18,6 @@ import {
   STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
 } from '@/lib/query-invalidation';
 import { applyProfileAccentTheme, withTimeout } from '@/lib/utils';
-import { warmRouteChunk } from '@/lib/route-chunks';
 import { homeTrendingQueryOptions, prefetchSearchCatalog } from '@/lib/search-catalog';
 import { readSearchFacets } from '@/lib/search-page-state';
 import App from './App';
@@ -117,7 +117,7 @@ export function startApp(earlySnapshot?: Promise<BootstrapSnapshot>) {
   const BOOTSTRAP_PAINT_TIMEOUT_MS = 300;
   const STARTUP_ROUTE_TIMEOUT_MS = 2_000;
   const bootstrapStartedAt = performance.now();
-  const applyStartupRoute = isTauriDesktopRuntime() && window.location.pathname === '/';
+  const applyStartupRoute = isTauriDesktopRuntime() && canRestoreStartupRoute();
   let rendered = false;
 
   const bootstrapSnapshot = api.getBootstrapSnapshot(earlySnapshot).then(
@@ -131,12 +131,10 @@ export function startApp(earlySnapshot?: Promise<BootstrapSnapshot>) {
       if (
         applyStartupRoute &&
         snapshot.startupRoute &&
-        window.location.pathname === '/' &&
-        (window.history.state?.idx ?? 0) === 0 &&
+        canRestoreStartupRoute() &&
         performance.now() - bootstrapStartedAt < STARTUP_ROUTE_TIMEOUT_MS
       ) {
         window.history.replaceState(window.history.state, '', snapshot.startupRoute);
-        warmRouteChunk(snapshot.startupRoute);
         // A late snapshot lands after the router mounted; it only observes popstate.
         if (rendered)
           window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
@@ -146,11 +144,11 @@ export function startApp(earlySnapshot?: Promise<BootstrapSnapshot>) {
     () => undefined,
   );
 
-  // Start the visible catalog before its page code mounts, using the same query key.
-  void bootstrapSnapshot.then(() => {
+  const paintReady = withTimeout(bootstrapSnapshot, BOOTSTRAP_PAINT_TIMEOUT_MS, () => undefined);
+  // Prefetch the visible catalog by first paint, even if the preference store is slow.
+  void (applyStartupRoute ? paintReady : Promise.resolve()).then(() => {
     const { pathname, search } = window.location;
     if (pathname === '/') {
-      warmRouteChunk(pathname);
       if (navigator.onLine) void queryClient.prefetchQuery(homeTrendingQueryOptions);
     } else if (pathname === '/search' && navigator.onLine) {
       void prefetchSearchCatalog(queryClient, readSearchFacets(new URLSearchParams(search)));
@@ -165,7 +163,15 @@ export function startApp(earlySnapshot?: Promise<BootstrapSnapshot>) {
     });
   }
 
-  void withTimeout(bootstrapSnapshot, BOOTSTRAP_PAINT_TIMEOUT_MS, () => undefined).then(() => {
+  // The local page chunk is usually milliseconds away; rendering first costs a held skeleton.
+  const pageReady = paintReady.then(() =>
+    withTimeout(
+      loadRouteChunk(window.location.pathname),
+      BOOTSTRAP_PAINT_TIMEOUT_MS,
+      () => undefined,
+    ),
+  );
+  void pageReady.then(() => {
     rendered = true;
     ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
       <React.StrictMode>

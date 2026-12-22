@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { RemoteImage } from '@/components/remote-image';
@@ -351,14 +351,13 @@ export function AddonSettings() {
 
   const addonsQuery = useQuery(api.addonConfigsQueryOptions());
   const {
-    data: savedAddons = [],
+    data: addons = [],
     isLoading,
     isLoadingError,
     isFetched,
     isFetching,
     refetch,
   } = addonsQuery;
-  const addons = pendingAddonOrder ? applyAddonOrder(savedAddons, pendingAddonOrder) : savedAddons;
 
   const saveMutation = useMutation({
     mutationFn: api.updateAddonConfigs,
@@ -377,7 +376,22 @@ export function AddonSettings() {
       }
       return previous;
     },
-    onSuccess: (savedConfigs, action) => {
+    onSuccess: (savedConfigs, action, previous) => {
+      if (action.kind === 'add' || action.kind === 'replaceUrl') {
+        const replacedId = action.kind === 'replaceUrl' ? action.id : undefined;
+        const knownIds = new Set(previous?.map((addon) => addon.id));
+        const updated = savedConfigs.find((addon) =>
+          replacedId === undefined ? !knownIds.has(addon.id) : addon.id === replacedId,
+        );
+        setNewUrl((current) => (current.trim() === action.url ? '' : current));
+        setReplacementId((current) => (current === replacedId ? undefined : current));
+        setInstallFeedback(
+          `${action.kind === 'replaceUrl' ? 'Updated' : 'Added'} ${updated?.name || 'addon'}`,
+        );
+        if (addonFormRef.current?.contains(document.activeElement)) {
+          newUrlInputRef.current?.focus({ preventScroll: true });
+        }
+      }
       if (action.kind === 'remove' && document.activeElement instanceof HTMLButtonElement) {
         const button = document.activeElement;
         const rows = Array.from(
@@ -464,19 +478,20 @@ export function AddonSettings() {
 
   // Rust judges the add box with the save path's normalizer, so verdicts can't drift.
   const trimmedNewUrl = newUrl.trim();
-  const debouncedNewUrl = useDebounce(trimmedNewUrl, ADDON_URL_INSPECT_DEBOUNCE_MS);
+  const debouncedUrl = useDebounce(trimmedNewUrl, ADDON_URL_INSPECT_DEBOUNCE_MS);
+  const debouncedDraft = useMemo(() => ({ url: debouncedUrl }), [debouncedUrl]);
+  const inspectionCurrent = trimmedNewUrl !== '' && debouncedUrl === trimmedNewUrl;
   const replacement = addons.find((addon) => addon.id === replacementId);
   const installedAddonIds = addons.map((addon) => addon.id);
   const inspectionQuery = useQuery({
-    queryKey: addonUrlInspectionQueryKey(debouncedNewUrl, installedAddonIds, replacement?.id),
-    queryFn: () => api.inspectAddonUrl(debouncedNewUrl, replacement?.id),
-    enabled: debouncedNewUrl !== '' && !saveMutation.isPending,
+    queryKey: addonUrlInspectionQueryKey(debouncedDraft, installedAddonIds, replacement?.id),
+    queryFn: () => api.inspectAddonUrl(debouncedDraft.url, replacement?.id),
+    enabled: inspectionCurrent && !saveMutation.isPending,
     staleTime: Infinity,
     gcTime: 0,
     retry: false,
   });
   // A verdict only describes the text on screen; mid-debounce there is none.
-  const inspectionCurrent = trimmedNewUrl !== '' && debouncedNewUrl === trimmedNewUrl;
   const inspection = inspectionCurrent ? inspectionQuery.data : undefined;
   const isValidNewUrl = !!inspection?.displayUrl;
   const isConfigureCandidate = !!inspection?.configurePage;
@@ -484,14 +499,17 @@ export function AddonSettings() {
   const isWorking = isLoading || isLoadingError || saveMutation.isPending;
   const manifestAction = saveMutation.variables;
   const isManifestAction = manifestAction?.kind === 'add' || manifestAction?.kind === 'replaceUrl';
-  const isCheckingManifest = saveMutation.isPending && isManifestAction;
-  const manifestError =
+  const matchesDraft =
     isManifestAction &&
-    saveMutation.isError &&
     manifestAction.url === trimmedNewUrl &&
-    (manifestAction.kind === 'replaceUrl' ? manifestAction.id : undefined) === replacement?.id
-      ? getErrorMessage(saveMutation.error)
-      : undefined;
+    (manifestAction.kind === 'replaceUrl' ? manifestAction.id : undefined) === replacement?.id;
+  // Release submitted URLs and the rollback snapshot once the form no longer needs them.
+  const { reset, isSuccess, isError } = saveMutation;
+  useEffect(() => {
+    if (isSuccess || (isError && !matchesDraft)) reset();
+  }, [isSuccess, isError, matchesDraft, reset]);
+  const isCheckingManifest = saveMutation.isPending && isManifestAction;
+  const manifestError = isError && matchesDraft ? getErrorMessage(saveMutation.error) : undefined;
   const canSubmitNewAddon =
     !!trimmedNewUrl && (!inspection || isValidNewUrl) && !duplicateAddonName && !isWorking;
   const addonHintTone = !inspection
@@ -521,12 +539,11 @@ export function AddonSettings() {
     if (!over || active.id === over.id || isWorking) return;
 
     // Backend-pinned defaults stay on top; only user addons below them reorder.
-    const rest = addons.filter((addon) => !addon.pinned);
-    const oldIndex = rest.findIndex((addon) => addon.id === String(active.id));
-    const newIndex = rest.findIndex((addon) => addon.id === String(over.id));
+    const oldIndex = userAddonIds.indexOf(String(active.id));
+    const newIndex = userAddonIds.indexOf(String(over.id));
     if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
 
-    const ids = arrayMove(rest, oldIndex, newIndex).map((addon) => addon.id);
+    const ids = arrayMove(userAddonIds, oldIndex, newIndex);
     setPendingAddonOrder(ids);
     saveMutation.mutate({
       kind: 'reorder',
@@ -553,34 +570,20 @@ export function AddonSettings() {
     if (!canSubmitNewAddon || manifestSubmitRef.current) return;
     manifestSubmitRef.current = true;
 
-    const knownIds = new Set(addons.map((addon) => addon.id));
     saveMutation.mutate(
       replacement
         ? { kind: 'replaceUrl', id: replacement.id, url: trimmedNewUrl }
         : { kind: 'add', url: trimmedNewUrl },
-      {
-        onSuccess: (savedConfigs, action) => {
-          const updated = savedConfigs.find((addon) =>
-            action.kind === 'replaceUrl' ? addon.id === action.id : !knownIds.has(addon.id),
-          );
-          setNewUrl((current) => (current === newUrl ? '' : current));
-          setReplacementId((current) => (current === replacementId ? undefined : current));
-          setInstallFeedback(
-            action.kind === 'replaceUrl'
-              ? `Updated ${updated?.name || 'addon'}`
-              : `Added ${updated?.name || 'addon'}`,
-          );
-          if (addonFormRef.current?.contains(document.activeElement)) {
-            newUrlInputRef.current?.focus({ preventScroll: true });
-          }
-        },
-      },
     );
   };
 
   const activeCount = addons.filter((a) => a.enabled).length;
   const pinnedAddons = addons.filter((addon) => addon.pinned);
-  const userAddons = addons.filter((addon) => !addon.pinned);
+  const userAddons = orderByIds(
+    addons.filter((addon) => !addon.pinned),
+    pendingAddonOrder,
+  );
+  const userAddonIds = userAddons.map((addon) => addon.id);
 
   return (
     <SettingsGroup>
@@ -646,17 +649,20 @@ export function AddonSettings() {
                   setInstallFeedback('');
                 }}
                 onKeyDown={(event) => {
-                  if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+                  if (
+                    event.key !== 'Escape' ||
+                    event.nativeEvent.isComposing ||
+                    event.defaultPrevented
+                  )
+                    return;
+                  if (!newUrl && !replacement && !event.repeat) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (isWorking || event.repeat) return;
                   if (newUrl) {
-                    event.preventDefault();
-                    event.stopPropagation();
                     setNewUrl('');
                     setInstallFeedback('');
-                  } else if (replacement) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setReplacementId(undefined);
-                  }
+                  } else setReplacementId(undefined);
                 }}
                 readOnly={isWorking}
                 className={cn(
@@ -820,10 +826,7 @@ export function AddonSettings() {
                   onDragEnd={handleDragEnd}
                   onDragCancel={() => setIsDragging(false)}
                 >
-                  <SortableContext
-                    items={userAddons.map((a) => a.id)}
-                    strategy={verticalListSortingStrategy}
-                  >
+                  <SortableContext items={userAddonIds} strategy={verticalListSortingStrategy}>
                     <div className='divide-y divide-white/[0.06]'>
                       {userAddons.map((addon) => (
                         <SortableAddonRow

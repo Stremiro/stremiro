@@ -42,10 +42,6 @@ const STREAM_SELECTOR_PREFERENCE_FIELDS = [
   'batch',
 ] as const satisfies readonly (keyof StreamSelectorPreferences)[];
 
-function buildStreamSelectorPreferencesKey(filters: StreamSelectorPreferences): string {
-  return STREAM_SELECTOR_PREFERENCE_FIELDS.map((field) => filters[field]).join('|');
-}
-
 function areStreamSelectorPreferencesEqual(
   left: StreamSelectorPreferences,
   right: StreamSelectorPreferences,
@@ -63,7 +59,10 @@ export function useSelectorPreferencesState({
   const queryClient = useQueryClient();
   const mountedRef = useMountedRef();
   const hydratedSessionKeyRef = useRef<string | null>(null);
-  const lastRequestedPreferenceKeyRef = useRef<string | null>(null);
+  const pendingSaveRef = useRef<{
+    filters: StreamSelectorPreferences;
+    operation: Promise<void>;
+  } | null>(null);
   // This instance's last hydrated/adopted snapshot is the dequeue-time diff base.
   const persistedBaselineRef = useRef<StreamSelectorPreferences | null>(null);
 
@@ -83,7 +82,12 @@ export function useSelectorPreferencesState({
       : streamSelectorPreferencesQuery.data.defaultPreferences
     : DEFAULT_FILTERS;
 
-  const [filters, setFiltersState] = useState<StreamSelectorPreferences>(defaultFilters);
+  const normalizedPersistedFilters =
+    streamSelectorPreferencesQuery.isSuccess && streamSelectorPreferencesQuery.data.initialized
+      ? streamSelectorPreferencesQuery.data.preferences
+      : defaultFilters;
+
+  const [filters, setFiltersState] = useState(normalizedPersistedFilters);
   const latestFiltersRef = useRef(filters);
   // Only explicitly edited fields may override preferences that arrive mid-flight.
   const userEditedFilterFieldsRef = useRef(new Set<keyof StreamSelectorPreferences>());
@@ -98,8 +102,6 @@ export function useSelectorPreferencesState({
     latestFiltersRef.current = nextFilters;
     setFiltersState(nextFilters);
   }, []);
-  // Raw save op — the queue only stores the recovered tail, so lifecycle flushes observe failures here.
-  const lastPersistOperationRef = useRef<Promise<void> | null>(null);
   const retryPendingSaveRef = useRef<(() => Promise<void>) | null>(null);
   const debouncedFilters = useDebounce(filters, STREAM_SELECTOR_PREFERENCE_SAVE_DELAY_MS);
   const showPreferenceSaveError = () => {
@@ -115,21 +117,14 @@ export function useSelectorPreferencesState({
     });
   };
 
-  // Rust sanitizes on read/save so the snapshot is used as-is; the stored batch survives
-  // movie sessions (no batch control) so it can't overwrite a series `episodes` pref.
-  const normalizedPersistedFilters =
-    streamSelectorPreferencesQuery.isSuccess && streamSelectorPreferencesQuery.data.initialized
-      ? streamSelectorPreferencesQuery.data.preferences
-      : defaultFilters;
-
   const persistStreamSelectorPreferences = useEffectEvent(
     (nextFilters: StreamSelectorPreferences): Promise<void> => {
-      const nextPreferenceKey = buildStreamSelectorPreferencesKey(nextFilters);
-      if (lastRequestedPreferenceKeyRef.current === nextPreferenceKey) {
-        return lastPersistOperationRef.current ?? Promise.resolve();
+      const pending = pendingSaveRef.current;
+      const requested = pending?.filters ?? persistedBaselineRef.current;
+      if (requested && areStreamSelectorPreferencesEqual(requested, nextFilters)) {
+        return pending?.operation ?? Promise.resolve();
       }
 
-      lastRequestedPreferenceKeyRef.current = nextPreferenceKey;
       const operation = streamSelectorPreferencesSaveQueue.enqueue(async () => {
         const baseline = persistedBaselineRef.current;
         const patch: StreamSelectorPreferencesPatch = { episodeContext: showBatchFilter };
@@ -141,9 +136,8 @@ export function useSelectorPreferencesState({
         const saved = await api.patchStreamSelectorPreferences(patch);
         const savedPreferences = saved.preferences;
         persistedBaselineRef.current = savedPreferences;
-        if (lastRequestedPreferenceKeyRef.current === nextPreferenceKey) {
-          lastRequestedPreferenceKeyRef.current =
-            buildStreamSelectorPreferencesKey(savedPreferences);
+        if (pendingSaveRef.current?.operation === operation) {
+          pendingSaveRef.current = null;
           if (areStreamSelectorPreferencesEqual(latestFiltersRef.current, nextFilters)) {
             userEditedFilterFieldsRef.current.clear();
             toast.dismiss(STREAM_SELECTOR_PREFERENCE_ERROR_TOAST_ID);
@@ -162,10 +156,10 @@ export function useSelectorPreferencesState({
           saved,
         );
       });
-      lastPersistOperationRef.current = operation;
+      pendingSaveRef.current = { filters: nextFilters, operation };
       void operation.catch(() => {
-        if (lastRequestedPreferenceKeyRef.current === nextPreferenceKey) {
-          lastRequestedPreferenceKeyRef.current = null;
+        if (pendingSaveRef.current?.operation === operation) {
+          pendingSaveRef.current = null;
           if (areStreamSelectorPreferencesEqual(latestFiltersRef.current, nextFilters)) {
             showPreferenceSaveError();
           }
@@ -248,9 +242,6 @@ export function useSelectorPreferencesState({
     }
 
     hydratedSessionKeyRef.current = selectorSessionKey;
-    lastRequestedPreferenceKeyRef.current = buildStreamSelectorPreferencesKey(
-      normalizedPersistedFilters,
-    );
     persistedBaselineRef.current = normalizedPersistedFilters;
     const nextFilters = { ...normalizedPersistedFilters };
     for (const field of userEditedFilterFieldsRef.current) {
@@ -292,17 +283,8 @@ export function useSelectorPreferencesState({
       return;
     }
 
-    if (areStreamSelectorPreferencesEqual(debouncedFilters, normalizedPersistedFilters)) {
-      return;
-    }
-
     void persistStreamSelectorPreferences(debouncedFilters);
-  }, [
-    debouncedFilters,
-    normalizedPersistedFilters,
-    open,
-    streamSelectorPreferencesQuery.isSuccess,
-  ]);
+  }, [debouncedFilters, open, streamSelectorPreferencesQuery.isSuccess]);
 
   const resetFilters = useCallback(() => {
     // Reset explicitly edits every visible field, even one still showing its default.

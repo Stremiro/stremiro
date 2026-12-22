@@ -84,7 +84,8 @@ fn common_languages_accept_exact_tags_and_safe_aliases_without_title_collisions(
                 forced: false,
                 hearing_impaired: false,
             };
-            let resolution = resolve_preferred_track_selection(&[track], Some(language.code), None);
+            let resolution =
+                resolve_preferred_track_selection(&[track], Some(language.code), None, false);
             assert_eq!(resolution.matched_track_id, Some(1));
             let title_only = TrackLanguageCandidate {
                 id: 2,
@@ -95,7 +96,7 @@ fn common_languages_accept_exact_tags_and_safe_aliases_without_title_collisions(
                 hearing_impaired: false,
             };
             assert_eq!(
-                resolve_preferred_track_selection(&[title_only], Some(language.code), None)
+                resolve_preferred_track_selection(&[title_only], Some(language.code), None, false)
                     .matched_track_id,
                 None
             );
@@ -176,13 +177,40 @@ fn resolve_preferred_track_selection_returns_match_state_and_best_track() {
         },
     ];
 
-    let resolution = resolve_preferred_track_selection(&tracks, Some("Japanese"), Some(1));
+    let resolution = resolve_preferred_track_selection(&tracks, Some("Japanese"), Some(1), false);
     assert!(!resolution.selected_matches);
     assert_eq!(resolution.matched_track_id, Some(2));
 
-    let already_matching = resolve_preferred_track_selection(&tracks, Some("eng"), Some(1));
+    let already_matching = resolve_preferred_track_selection(&tracks, Some("eng"), Some(1), false);
     assert!(already_matching.selected_matches);
     assert_eq!(already_matching.matched_track_id, None);
+}
+
+#[test]
+fn subtitle_fallbacks_keep_input_order_for_ties_and_skip_other_languages() {
+    let tracks = [
+        ("en", "Signs"),
+        ("fr", "Full"),
+        ("eng", "Full"),
+        ("en", "Full"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, (lang, title))| TrackLanguageCandidate {
+        id: id as i64,
+        lang: Some(lang.into()),
+        title: Some(title.into()),
+        default_track: false,
+        forced: false,
+        hearing_impaired: false,
+    })
+    .collect::<Vec<_>>();
+    let ranked = resolve_preferred_track_selection(&tracks, Some("en"), None, true);
+    assert_eq!(ranked.matched_track_id, Some(2));
+    assert_eq!(ranked.alternative_track_ids, [3, 0]);
+    let embedded = resolve_preferred_track_selection(&tracks, Some("en"), Some(3), false);
+    assert!(embedded.selected_matches);
+    assert!(embedded.alternative_track_ids.is_empty());
 }
 
 #[test]
@@ -229,7 +257,8 @@ fn resolve_preferred_track_selection_prefers_main_matching_track() {
             },
         ];
 
-        let resolution = resolve_preferred_track_selection(&tracks, Some(preference), Some(1));
+        let resolution =
+            resolve_preferred_track_selection(&tracks, Some(preference), Some(1), false);
         assert!(!resolution.selected_matches, "{label}");
         assert_eq!(resolution.matched_track_id, Some(2), "{label}");
     }
@@ -252,7 +281,7 @@ fn resolve_preferred_track_selection_single_track_tags() {
             hearing_impaired: false,
         }];
 
-        let resolution = resolve_preferred_track_selection(&tracks, Some("en"), Some(1));
+        let resolution = resolve_preferred_track_selection(&tracks, Some("en"), Some(1), false);
         assert_eq!(resolution.selected_matches, selected_matches, "{lang}");
         assert_eq!(resolution.matched_track_id, None, "{lang}");
     }

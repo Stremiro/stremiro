@@ -22,11 +22,6 @@ import {
   trendingRowQueryKey,
 } from '@/lib/query-invalidation';
 
-// The synopsis feeds ranking but stays out of the key, which also names the rail's scroll memory.
-export function similarTitlesQueryKey({ id, title, type, year, genres }: MediaItem) {
-  return trendingRowQueryKey('similar', type, id, title, year ?? '', ...(genres ?? []));
-}
-
 async function invokeDiscoveryRequest<T>(
   command: string,
   args: Record<string, unknown>,
@@ -54,7 +49,25 @@ const getMediaDetails = (type: string, id: string, includeEpisodes = true) =>
     mediaType: type,
     id,
     includeEpisodes,
+    ...(includeEpisodes ? { deferEpisodeArtwork: true } : {}),
   });
+
+const getEpisodeArtwork = (details: MediaDetails, signal: AbortSignal) =>
+  invokeDiscoveryRequest<[number, string][]>(
+    'get_episode_artwork',
+    {
+      request: {
+        plan: details.episodeArtwork,
+        isAnime: details.isAnime ?? false,
+        episodes: details.episodes?.map(({ season, title, releaseDate }) => ({
+          season,
+          title,
+          releaseDate,
+        })),
+      },
+    },
+    signal,
+  );
 
 const getEpisodeNavigation = async <E extends EpisodeNavigationRequest['episodes'][number]>(
   request: EpisodeNavigationRequest & { episodes: E[] },
@@ -148,13 +161,6 @@ const getCalendarEvents = async (
 const getTitleCredits = (mediaType: string, id: string, imdbId?: string) =>
   safeInvoke<TitleCredits>('get_title_credits', { mediaType, id, imdbId });
 
-const openTitleCreditsLink = (
-  mediaType: string,
-  id: string,
-  imdbId: string | undefined,
-  url: string,
-) => safeInvoke<void>('open_title_credits_link', { mediaType, id, imdbId, url });
-
 // Lazy single query: the Rust enrichment cache owns transport lifetime; the
 // view payload mirrors its 12h-populated / 1h-empty TTLs.
 const TITLE_CREDITS_FULL_STALE_TIME_MS = 12 * 60 * 60 * 1000;
@@ -176,18 +182,24 @@ const getBrowseGenres = () => safeInvoke<BrowseGenres>('get_browse_genres');
 
 const getRecentWatchSeed = () => safeInvoke<MediaItem | null>('get_recent_watch_seed');
 
-// Rust picks the browse catalog and seed genres from the source's genres.
-const querySimilarTitles = (source: MediaItem) =>
-  safeInvoke<MediaItem[]>('query_similar_titles', {
-    source: {
-      id: source.id,
-      title: source.title,
-      type: source.type,
-      year: source.year,
-      genres: source.genres,
-      description: source.description,
-    },
-  });
+// Capture only ranking inputs so the cached query cannot retain a series' episodes.
+function similarTitlesQueryOptions({ id, title, type, year, genres, description }: MediaItem) {
+  return {
+    queryKey: trendingRowQueryKey(
+      'similar',
+      type,
+      id,
+      title,
+      year ?? '',
+      ...(genres ?? []),
+      description ?? '',
+    ),
+    queryFn: () =>
+      safeInvoke<MediaItem[]>('query_similar_titles', {
+        source: { id, title, type, year, genres, description },
+      }),
+  };
+}
 
 export const discoveryApi = {
   querySearchCatalogPage,
@@ -198,10 +210,10 @@ export const discoveryApi = {
   searchEpisodes,
   searchTitles,
   getDetailsPrefetchBundle,
-  openTitleCreditsLink,
+  getEpisodeArtwork,
   titleCreditsQueryOptions,
   getCalendarEvents,
   getBrowseGenres,
   getRecentWatchSeed,
-  querySimilarTitles,
+  similarTitlesQueryOptions,
 };

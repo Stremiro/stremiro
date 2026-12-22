@@ -48,6 +48,42 @@ export function isPlainKeyEvent(event: KeyboardEvent): boolean {
   );
 }
 
+const LIST_STEPS = new Map([
+  ['ArrowDown', 1],
+  ['ArrowUp', -1],
+  ['PageDown', 8],
+  ['PageUp', -8],
+]);
+
+/** Navigate the full list, including unmounted rows. Pack headers never take focus. */
+export function rovingListTarget(
+  event: KeyboardEvent,
+  index: number,
+  count: number,
+  canFocus?: (index: number) => boolean,
+): number | null {
+  if (!count || !isPlainKeyEvent(event)) return null;
+  let step = LIST_STEPS.get(event.key);
+  if (event.key === 'Home') {
+    index = -1;
+    step = 1;
+  } else if (event.key === 'End') {
+    index = count;
+    step = -1;
+  }
+  if (!step) return null;
+  event.preventDefault();
+  event.stopPropagation();
+  const direction = Math.sign(step);
+  for (let next = index + direction; next >= 0 && next < count; next += direction) {
+    if (canFocus && !canFocus(next)) continue;
+    index = next;
+    step -= direction;
+    if (!step) break;
+  }
+  return index >= 0 && index < count ? index : null;
+}
+
 /** Shared arrow/Home/End navigation for roving radio groups and tabs. */
 export function handleRovingGroupKeyDown(
   event: KeyboardEvent<HTMLButtonElement>,

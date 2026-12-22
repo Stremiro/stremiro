@@ -16,7 +16,8 @@ export function reinsertSnapshotRows<T>(
   isRestored: (row: T) => boolean,
   key: (row: T) => string,
 ): T[] {
-  const positions = new Map(current.map((row, index) => [key(row), index]));
+  const positions = new Map<string, number>();
+  current.forEach((row, index) => positions.set(key(row), index));
   const buckets = new Map<number, T[]>();
   const leading: T[] = [];
   let predecessor: number | undefined;

@@ -125,6 +125,9 @@ fn cosine_similarity(
         .intersection(candidate)
         .map(|term| weights.weight(term).powi(2))
         .sum();
+    if shared == 0.0 {
+        return Some(0.0);
+    }
     Some(
         (shared / (source_norm_squared * weighted_norm_squared(candidate, weights)).sqrt())
             .clamp(0.0, 1.0),
@@ -180,6 +183,11 @@ fn rank_similar_titles(
     let source_year = primary_year(source);
     let source_type = normalize_watch_progress_type(&source.type_);
     let source_animated = is_animated(&source.id, &source_genres);
+    let require_shared_theme = source_animated
+        && source_type.as_deref() == Some("series")
+        && source_genres
+            .iter()
+            .any(|genre| !matches!(genre.as_str(), "animation" | "anime"));
     let source_description = tokens(source.description.as_deref().unwrap_or_default());
     let source_title = tokens(&source.title);
     let mut aliases = HashMap::<String, Option<usize>>::new();
@@ -250,6 +258,14 @@ fn rank_similar_titles(
                         .flatten()
                 })
                 .unwrap_or(recommendations.len());
+            if require_shared_theme
+                && recommendation_rank == recommendations.len()
+                && !source_genres
+                    .intersection(&genres)
+                    .any(|genre| !matches!(genre.as_str(), "animation" | "anime"))
+            {
+                continue;
+            }
             candidates.push(Candidate {
                 recommendation_rank,
                 description: tokens(candidate.description.as_deref().unwrap_or_default()),
@@ -411,9 +427,9 @@ fn similar_titles_seed_genres(source: &MediaItem, supported: &[String]) -> Vec<S
     seeds.sort_by_key(|genre| {
         genre.eq_ignore_ascii_case("drama") || genre.eq_ignore_ascii_case("comedy")
     });
-    seeds.truncate(MAX_SEED_GENRES);
-    if seeds.is_empty() && anime {
-        // Animation is implied by the anime route and hidden from its browse menu.
+    seeds.truncate(MAX_SEED_GENRES - usize::from(anime));
+    if anime {
+        // Ordinary genre pages can contain no animated titles in their first page.
         seeds.push("Animation".to_string());
     }
     seeds
@@ -459,7 +475,11 @@ pub async fn get_recent_watch_seed(
         .iter()
         .map(|(media_type, id)| {
             let details = super::media_commands::fetch_media_details_shared_inner(
-                &app, &client, media_type, id,
+                &app,
+                &client,
+                media_type,
+                id,
+                super::addon_registry::MetaPreference::FirstValid,
             );
             async move { (id, details.await) }
         })
@@ -788,7 +808,8 @@ mod tests {
             {"id":"m0","name":"Match","type":"series","genres":["Animation","Mystery"]},
             {"id":"m1","name":"Match","type":"series","genres":["Animation","Mystery"]},
             {"id":"t0","name":"Match","type":"series","genres":["Animation","Thriller"]},
-            {"id":"t1","name":"Match","type":"series","genres":["Animation","Thriller"]}
+            {"id":"t1","name":"Match","type":"series","genres":["Animation","Thriller"]},
+            {"id":"unrelated","name":"Match","type":"series","genres":["Animation","Comedy"]}
         ]}"#;
         let server = TestHttpServer::new(vec![(200, body, None); 4]);
         let snapshot = [super::super::config_store::AddonConfig {
@@ -829,19 +850,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["m0", "t0", "m1", "t1"]
         );
-        let fallback =
+        let animation =
             fetch_genre_catalog_pages(&snapshot, &client, "anime", vec!["Animation".into()])
                 .await
                 .unwrap();
         assert_eq!(
-            fallback[0]
+            animation[0]
                 .as_ref()
                 .unwrap()
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["m0", "m1", "t0", "t1"]
+            ["m0", "m1", "t0", "t1", "unrelated"]
         );
+        let ranked = ranked_catalog_pages(&source, animation, &HashSet::new(), &[]).unwrap();
+        assert_eq!(ranked.len(), 4);
         let mut paths = server.finish();
         paths.sort();
         assert_eq!(
@@ -1213,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn anime_seeds_fall_back_to_animation_only_when_specific_seeds_are_missing() {
+    fn anime_seeds_reserve_an_animation_page_within_the_fetch_cap() {
         let genres = build_browse_genres(&[]);
         let supported = genres.anime.as_slice();
         assert!(!supported.iter().any(|genre| genre == "Animation"));
@@ -1229,10 +1252,14 @@ mod tests {
         }
         assert_eq!(
             similar_titles_seed_genres(
-                &item("specific", &["Animation", "Mystery"], None),
+                &item(
+                    "specific",
+                    &["Animation", "Drama", "Mystery", "Thriller"],
+                    None
+                ),
                 supported,
             ),
-            ["Mystery"],
+            ["Mystery", "Thriller", "Animation"],
         );
         assert!(
             similar_titles_seed_genres(&item("unknown", &["Unknown"], None), supported).is_empty()

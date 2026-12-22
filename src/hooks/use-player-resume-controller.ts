@@ -1,4 +1,4 @@
-import { useCallback, type RefObject, useEffect, useEffectEvent, useRef } from 'react';
+import { useCallback, type RefObject, useEffect, useRef } from 'react';
 import { api } from '@/lib/api';
 import { MIN_RESUME_POSITION_SECS } from '@/lib/history-playback';
 import { type PlayerSeekTarget, seekAbsoluteSeconds, setMpvProperty } from '@/lib/player-mpv';
@@ -20,23 +20,6 @@ function hasResumeReadinessSignal(currentTime: number, duration: number): boolea
   return (
     (Number.isFinite(duration) && duration > 0) || (Number.isFinite(currentTime) && currentTime > 0)
   );
-}
-
-// Watch progress is keyed by media only, so fetches stay valid across native loads.
-function buildResumeMediaKey(
-  mediaId?: string,
-  mediaType?: string,
-  absoluteSeason?: number,
-  absoluteEpisode?: number,
-  startTime?: number,
-) {
-  return [
-    mediaId ?? '',
-    mediaType ?? '',
-    absoluteSeason ?? '',
-    absoluteEpisode ?? '',
-    normalizeResumeTime(startTime),
-  ].join('|');
 }
 
 interface UsePlayerResumeControllerArgs {
@@ -85,7 +68,14 @@ export function usePlayerResumeController({
   const resumeSeekRetryTimerRef = useRef<number | null>(null);
   const resumePausePendingRef = useRef(false);
   const resumeOsdShownRef = useRef(false);
-  const resumeSessionKeyRef = useRef('');
+  const normalizedStartTime = normalizeResumeTime(startTime);
+  const mediaKey = JSON.stringify([
+    mediaId,
+    mediaType,
+    absoluteSeason,
+    absoluteEpisode,
+    normalizedStartTime,
+  ]);
   const resumeMediaKeyRef = useRef('');
   // Session changes and user seeks invalidate pending resume continuations.
   const resumeSessionEpochRef = useRef(0);
@@ -131,8 +121,6 @@ export function usePlayerResumeController({
     return owned;
   };
 
-  const notifyResumeMessage = useEffectEvent(onResumeMessage);
-
   const finalizeResume = useCallback(
     async (resumeTime: number, didSeek: boolean) => {
       resumeAppliedRef.current = true;
@@ -145,12 +133,12 @@ export function usePlayerResumeController({
       // Announce any applied resume — a plain Play silently jumping to a saved position needs the explanation.
       if (didSeek && resumeTime > 60 && !resumeOsdShownRef.current) {
         resumeOsdShownRef.current = true;
-        notifyResumeMessage(`Resuming from ${formatTime(resumeTime)}`);
+        onResumeMessage(`Resuming from ${formatTime(resumeTime)}`);
       }
 
       await releaseResumePause();
     },
-    [clearResumeRetryTimer, releaseResumePause],
+    [clearResumeRetryTimer, onResumeMessage, releaseResumePause],
   );
 
   const cancelAutomaticResume = () => {
@@ -241,22 +229,12 @@ export function usePlayerResumeController({
     } catch {
       // MPV may reject early seeks before metadata is ready.
       if (import.meta.env.DEV) console.warn('[player] resume seek deferred');
-    } finally {
-      // Only the issuing session may release the flag — a stale completion must not clear a newer seek.
-      if (resumeSessionEpochRef.current === seekEpoch) {
-        resumeSeekInFlightRef.current = false;
-      }
     }
 
-    // Cancellation or a session change invalidates the seek continuation.
-    if (
-      resumeSessionEpochRef.current !== seekEpoch ||
-      suspendedRef.current ||
-      !mountedRef.current ||
-      isDestroyedRef.current
-    ) {
-      return;
-    }
+    // A stale completion must not clear a newer seek.
+    if (resumeSessionEpochRef.current !== seekEpoch) return;
+    resumeSeekInFlightRef.current = false;
+    if (suspendedRef.current || !mountedRef.current || isDestroyedRef.current) return;
 
     if (currentTimeRef.current >= satisfiedResumeTime) {
       await finalizeResume(resumeTime, true);
@@ -293,21 +271,9 @@ export function usePlayerResumeController({
   }, [applyResumeIfReady]);
 
   useEffect(() => {
-    const normalizedStartTime = normalizeResumeTime(startTime);
-    const nextMediaKey = buildResumeMediaKey(
-      mediaId,
-      mediaType,
-      absoluteSeason,
-      absoluteEpisode,
-      startTime,
-    );
-    const nextResumeSessionKey = JSON.stringify([nextMediaKey, activeStreamLoadKey]);
-
-    // Same session: keep applied state so late fetches can't re-seek over the user's position.
-    if (nextResumeSessionKey === resumeSessionKeyRef.current) return;
-
-    const mediaChanged = nextMediaKey !== resumeMediaKeyRef.current;
+    const mediaChanged = mediaKey !== resumeMediaKeyRef.current;
     const streamKept = activeStreamLoadKeyRef.current === activeStreamLoadKey;
+    if (!mediaChanged && streamKept) return;
     // "Start over" on the still-loaded stream reloads nothing, so the sub-threshold sentinel must rewind here.
     const restartLoadedStream =
       mediaChanged &&
@@ -317,8 +283,7 @@ export function usePlayerResumeController({
       normalizedStartTime < MIN_RESUME_POSITION_SECS &&
       currentTimeRef.current >= MIN_RESUME_POSITION_SECS;
 
-    resumeSessionKeyRef.current = nextResumeSessionKey;
-    resumeMediaKeyRef.current = nextMediaKey;
+    resumeMediaKeyRef.current = mediaKey;
     resumeSessionEpochRef.current += 1;
     activeStreamUrlRef.current = activeStreamUrl;
     activeStreamLoadKeyRef.current = activeStreamLoadKey;
@@ -376,8 +341,6 @@ export function usePlayerResumeController({
       void applyResumeIfReadyRef.current();
     }
   }, [
-    absoluteEpisode,
-    absoluteSeason,
     activeStreamUrl,
     activeStreamLoadKey,
     clearResumeRetryTimer,
@@ -385,10 +348,9 @@ export function usePlayerResumeController({
     durationRef,
     failoverResumePositionRef,
     isDestroyedRef,
-    mediaId,
-    mediaType,
+    mediaKey,
     mountedRef,
-    startTime,
+    normalizedStartTime,
     trayPause,
   ]);
 
@@ -398,22 +360,15 @@ export function usePlayerResumeController({
     }
 
     // Deterministic discards skip the IPC: history-resume already refreshed progress, explicit start time wins, applied resume can't upgrade.
-    if (isHistoryResume || normalizeResumeTime(startTime) > 0) return;
+    if (isHistoryResume || normalizedStartTime > 0) return;
     if (resumeAppliedRef.current || automaticResumeCancelledRef.current) return;
 
     let cancelled = false;
-    const requestMediaKey = buildResumeMediaKey(
-      mediaId,
-      mediaType,
-      absoluteSeason,
-      absoluteEpisode,
-      startTime,
-    );
 
     void api
       .getResumePosition(mediaId, mediaType, absoluteSeason, absoluteEpisode)
       .then((candidate) => {
-        if (cancelled || requestMediaKey !== resumeMediaKeyRef.current || !candidate) {
+        if (cancelled || mediaKey !== resumeMediaKeyRef.current || !candidate) {
           return;
         }
         // Late history reads must not jump back over the user's position.
@@ -450,7 +405,8 @@ export function usePlayerResumeController({
     isHistoryResume,
     mediaId,
     mediaType,
-    startTime,
+    mediaKey,
+    normalizedStartTime,
   ]);
 
   useEffect(() => {

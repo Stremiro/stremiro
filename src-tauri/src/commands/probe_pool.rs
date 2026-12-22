@@ -16,6 +16,7 @@ use crate::providers::addons::{remaining_stream_cache_ttl_ms, AddonStream, Addon
 use crate::providers::lock_or_recover;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
@@ -293,17 +294,22 @@ impl<'a> StreamExclusions<'a> {
         }
     }
 
+    pub(super) fn exclude_probed(&self, requests: Vec<ProbeRequestIdentity>) {
+        lock_or_recover(&self.requests).extend(requests);
+    }
+
     fn matches_key(&self, stream: &AddonStream) -> bool {
         self.keys.contains(stream.stream_key.as_str())
             || (self.has_legacy_keys
                 && stream_dedup_key(stream).is_some_and(|key| self.keys.contains(key.as_str())))
     }
 
-    pub(crate) fn retain(&self, streams: &mut Vec<AddonStream>) {
+    pub(crate) fn retain<T: Borrow<AddonStream>>(&self, streams: &mut Vec<T>) {
         let mut requests = lock_or_recover(&self.requests);
         // Exact keys identify requests; legacy content keys retain their payload-only matching.
         for stream in streams
             .iter()
+            .map(Borrow::borrow)
             .filter(|stream| self.keys.contains(stream.stream_key.as_str()))
         {
             if let Some(request) = ProbeRequestIdentity::from_stream(stream) {
@@ -313,6 +319,7 @@ impl<'a> StreamExclusions<'a> {
             }
         }
         streams.retain(|stream| {
+            let stream = stream.borrow();
             if self.matches_key(stream) {
                 return false;
             }

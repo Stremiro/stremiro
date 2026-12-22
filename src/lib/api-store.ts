@@ -9,7 +9,7 @@ import type {
   AppUiPreferencesPatch,
   BootstrapSnapshot,
   DataStats,
-  Episode,
+  EpisodeCoordinates,
   EpisodesWatchedResult,
   ImportResult,
   LibraryFilters,
@@ -28,7 +28,6 @@ import {
   bumpWatchProgressEpoch,
   clearProviderDataCaches,
   trackWatchProgressEpochWrite,
-  withStreamingCacheClear,
 } from '@/lib/api-cache';
 import { safeInvoke, type InvokeApi } from '@/lib/api-core';
 import { trackPendingAppWrite } from '@/lib/pending-app-writes';
@@ -97,7 +96,7 @@ export const storeApi = {
     // Track the full write incl. cache-clear so a close/export during save waits on it — and sees failure.
     trackPendingAppWrite(
       // A failed save may still have applied the registry in memory.
-      withStreamingCacheClear(safeInvoke<AddonConfig[]>('update_addon_configs', { op })),
+      safeInvoke<AddonConfig[]>('update_addon_configs', { op }).finally(clearProviderDataCaches),
     ),
   getAppUiPreferences: () => safeInvoke<AppUiPreferences>('get_app_ui_preferences'),
   getDefaultPlayerKeybindings: () =>
@@ -206,8 +205,8 @@ export const storeApi = {
   bulkSetWatchStatus: (ids: string[], status: WatchStatus | null) =>
     write<number>('bulk_set_watch_status', { ids, status }),
   setEpisodesWatched: (
-    item: MediaItem & { episodes?: readonly Episode[] },
-    episodes: readonly { season: number; episode: number }[],
+    item: MediaItem & { episodes?: readonly EpisodeCoordinates[] },
+    episodes: readonly EpisodeCoordinates[],
     watched: boolean,
   ) =>
     trackWatchProgressEpochWrite(
@@ -226,7 +225,9 @@ export const storeApi = {
       staleTime: DATA_STATS_STALE_TIME_MS,
     }),
   clearWatchHistory: () =>
-    trackWatchProgressEpochWrite(withStreamingCacheClear(safeInvoke<void>('clear_watch_history'))),
+    trackWatchProgressEpochWrite(
+      safeInvoke<void>('clear_watch_history').finally(clearProviderDataCaches),
+    ),
   clearLibrary: () => write<void>('clear_library'),
   clearAllLists: () => write<void>('clear_all_lists'),
   clearAllWatchStatuses: () => write<void>('clear_all_watch_statuses'),

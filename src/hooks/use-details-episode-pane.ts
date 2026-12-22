@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 
 import { EPISODE_SEARCH_MIN_COUNT, useEpisodeSearch } from '@/hooks/use-item-search';
 import { type Episode, type MediaDetails } from '@/lib/api';
+import { episodesInSeason } from '@/lib/episode-stream-target';
 import { boundedMapSet, clamp, isSeriesLikeMediaType } from '@/lib/utils';
 
 const EPISODE_DISPLAY_PAGE_SIZE = 36;
@@ -22,17 +23,6 @@ interface EpisodePaneState {
 
 const episodePaneMemory = new Map<string, EpisodePaneState>();
 
-function episodesInSeason(episodes: Episode[], season: number) {
-  return episodes.filter((episode) => episode.season === season);
-}
-
-function useSeasonEpisodes(episodes: Episode[], season: number | null) {
-  return useMemo(
-    () => (season === null ? EMPTY_EPISODES : episodesInSeason(episodes, season)),
-    [episodes, season],
-  );
-}
-
 interface UseDetailsEpisodePaneArgs {
   item?: MediaDetails;
   effectiveRouteId: string;
@@ -42,6 +32,21 @@ interface UseDetailsEpisodePaneArgs {
   locationEpisode?: number | null;
   resumeSeason?: number;
   resumeEpisode?: number;
+}
+
+function useSeasonEpisodes(item: MediaDetails | undefined, selectedSeasonHint: number | null) {
+  // `item.seasons` is the backend summary of sorted `episodes`; numbers ascend.
+  const seasons = item?.seasons ?? EMPTY_SEASONS;
+  const selectedSeason =
+    selectedSeasonHint !== null && seasons.some((season) => season.number === selectedSeasonHint)
+      ? selectedSeasonHint
+      : ((seasons.find((season) => season.number > 0) ?? seasons[0])?.number ?? null);
+  const episodes = item?.episodes ?? EMPTY_EPISODES;
+  const seasonEpisodes = useMemo(
+    () => episodesInSeason(episodes, seasons, selectedSeason),
+    [episodes, seasons, selectedSeason],
+  );
+  return { episodes, seasons, selectedSeason, seasonEpisodes };
 }
 
 export function useDetailsEpisodePane({
@@ -73,12 +78,10 @@ export function useDetailsEpisodePane({
     locationSeason ??
     (typeof resumeSeason === 'number' ? resumeSeason : null);
 
-  // `item.seasons` is the backend summary of sorted `episodes`; numbers ascend.
-  const seasons = item?.seasons ?? EMPTY_SEASONS;
-  const selectedSeason =
-    selectedSeasonHint !== null && seasons.some((season) => season.number === selectedSeasonHint)
-      ? selectedSeasonHint
-      : ((seasons.find((season) => season.number > 0) ?? seasons[0])?.number ?? null);
+  const { episodes, seasons, selectedSeason, seasonEpisodes } = useSeasonEpisodes(
+    item,
+    selectedSeasonHint,
+  );
 
   const setEpisodeSearch = (value: React.SetStateAction<string>) =>
     updatePane((previous) => {
@@ -108,8 +111,6 @@ export function useDetailsEpisodePane({
   const episodeSeasonKey = (season: number | 'none') =>
     `${effectiveRouteId || 'unknown'}:${season}`;
   const currentEpisodeSeasonKey = episodeSeasonKey(selectedSeason ?? 'none');
-  const episodes = item?.episodes ?? EMPTY_EPISODES;
-  const seasonEpisodes = useSeasonEpisodes(episodes, selectedSeason);
   const shouldShowEpisodeSearch = seasonEpisodes.length > EPISODE_SEARCH_MIN_COUNT;
   const {
     effectiveSearch: effectiveEpisodeSearch,
@@ -196,7 +197,9 @@ export function useDetailsEpisodePane({
 
   const jumpToEpisode = (seasonNumber: number, episodeNumber: number) => {
     const targetEpisodes =
-      seasonNumber === selectedSeason ? seasonEpisodes : episodesInSeason(episodes, seasonNumber);
+      seasonNumber === selectedSeason
+        ? seasonEpisodes
+        : episodesInSeason(episodes, seasons, seasonNumber);
     const index = targetEpisodes.findIndex((episode) => episode.episode === episodeNumber);
     if (index < 0) return;
     const page = Math.floor(index / EPISODE_DISPLAY_PAGE_SIZE);

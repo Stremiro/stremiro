@@ -117,8 +117,8 @@ pub fn run() {
             commands::browse_genre_commands::get_browse_genres,
 
             commands::media_commands::get_media_details,
+            commands::media_commands::get_episode_artwork,
             commands::media_commands::get_title_credits,
-            commands::media_commands::open_title_credits_link,
             commands::episode_navigation::get_episode_navigation,
             commands::episode_navigation::get_unaired_episode_indices,
             commands::media_commands::search_episodes,
@@ -136,7 +136,6 @@ pub fn run() {
             commands::watch_history_commands::get_resume_position,
             commands::watch_history_commands::get_title_watch_progress,
             commands::watch_history_commands::get_total_watch_time_secs,
-            commands::watch_history_commands::remove_all_from_watch_history,
             commands::watch_history_commands::bulk_remove_from_watch_history,
             commands::watch_history_commands::set_continue_watching_dismissed,
             commands::addon_settings::get_addon_configs,

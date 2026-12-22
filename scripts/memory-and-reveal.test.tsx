@@ -11,6 +11,7 @@ import {
   runBestStreamRequest,
   stageResolvedPlayerLaunch,
   takeResolvedPlayerLaunch,
+  withBestStreamCacheClear,
 } from '../src/lib/api-cache';
 import { APP_UPDATE_STATE_QUERY_KEY } from '../src/lib/app-updater';
 import { registerMemoryTrimListener, trimFrontendMemory } from '../src/lib/memory-trim';
@@ -104,6 +105,29 @@ test('A stream aborted during IPC startup cannot own or repopulate the cache', a
     expect(load).toHaveBeenCalledTimes(1);
   } finally {
     old.resolve(sampleResolvedStream(0));
+    clearProviderDataCaches();
+  }
+});
+
+test('A playback write settling after stream selection invalidates reusable rankings only', async () => {
+  const key = 'playback-write-before-launch';
+  const previous = sampleResolvedStream(60_000);
+  const selected = sampleResolvedStream(0);
+  const write = Promise.withResolvers<void>();
+  try {
+    expect(await runBestStreamRequest(key, () => Promise.resolve(previous))).toBe(previous);
+    const settlement = withBestStreamCacheClear(write.promise);
+    const launchId = stageResolvedPlayerLaunch(selected);
+    write.resolve();
+    await settlement;
+
+    const load = mock(() => Promise.resolve(selected));
+    expect(await runBestStreamRequest(key, load)).toBe(selected);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(takeResolvedPlayerLaunch(launchId)).toBe(selected);
+    expect(takeResolvedPlayerLaunch(launchId)).toBeUndefined();
+  } finally {
+    write.resolve();
     clearProviderDataCaches();
   }
 });

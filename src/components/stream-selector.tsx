@@ -39,7 +39,6 @@ import {
   StreamResolveFeedbackToast,
   StreamResultsStatus,
   StreamSelectorHeader,
-  rovingListTarget,
 } from '@/components/stream-selector-panel';
 import { InlineMenu } from '@/components/inline-menu';
 import { Button } from '@/components/ui/button';
@@ -54,11 +53,12 @@ import {
   getErrorMessage,
   type AddonStream,
   type Episode,
+  type MediaDetails,
   type StreamMatchBadgeKind,
   type StreamMatchTier,
   type StreamSelectorSort,
 } from '@/lib/api';
-import { isEditableTarget, whenRowMounted } from '@/lib/dom';
+import { isEditableTarget, rovingListTarget, whenRowMounted } from '@/lib/dom';
 import { buildEpisodeStreamTarget, episodeMatchesCoordinates } from '@/lib/episode-stream-target';
 import { episodeProgressKey } from '@/lib/history-playback';
 import { copyText } from '@/lib/notify';
@@ -632,12 +632,7 @@ function StreamVirtualList({
 
   const handleListKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      const last = streams.length - 1;
-      const next = rovingListTarget(
-        event,
-        { count: streams.length, first: 0, last },
-        (distance, direction) => Math.min(last, Math.max(0, focusedIndex + direction * distance)),
-      );
+      const next = rovingListTarget(event, focusedIndex, streams.length);
       if (next !== null) focusRow(next);
     },
     [focusRow, focusedIndex, streams.length],
@@ -703,6 +698,7 @@ interface StreamSelectorProps {
   onClosed?: () => void;
   onBeforePlayerNavigation?: () => void | Promise<void>;
   target: StreamSelectorTarget;
+  artworkDetails?: MediaDetails;
   currentStreamKey?: string;
   /** Resume position read at pick time — a getter so live positions stay fresh. */
   getStartTime?: () => number | undefined;
@@ -714,6 +710,7 @@ export function StreamSelector({
   onClosed,
   onBeforePlayerNavigation,
   target,
+  artworkDetails,
   currentStreamKey,
   getStartTime,
 }: StreamSelectorProps) {
@@ -934,7 +931,7 @@ export function StreamSelector({
     // The selector's target episode keeps the live/resume getter; any other episode reads its own progress row.
     const isTargetEpisode = episodeMatchesCoordinates(ep, displaySeason, displayEpisode);
     handleSelectStream(packStream, {
-      ...buildEpisodeStreamTarget(lookupId, ep),
+      ...buildEpisodeStreamTarget(ep),
       getStartTime: () =>
         isTargetEpisode
           ? packPlaybackRef.current.getStartTime?.()
@@ -1124,6 +1121,7 @@ export function StreamSelector({
         {packStream && (
           <div className='animate-submenu-in motion-reduce:animate-none absolute inset-0 z-10 bg-zinc-950'>
             <StreamPackEpisodeList
+              artworkDetails={artworkDetails}
               backdrop={backdrop}
               disabled={isAnyResolving}
               error={packEpisodeError ? getErrorMessage(packEpisodeError) : null}

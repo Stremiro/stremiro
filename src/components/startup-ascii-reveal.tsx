@@ -33,9 +33,8 @@ interface GlyphGrid {
   angle: number;
   crossHalf: number;
   sheenBandPx: number;
-  count: number;
-  cellX: Float32Array;
-  cellY: Float32Array;
+  cols: number;
+  order: Uint32Array;
   cellDiag: Float32Array;
   cellSeed: Uint8Array;
 }
@@ -127,7 +126,8 @@ function buildGlyphAtlas(
   const ctx = canvas.getContext('2d', { alpha: true });
   if (!ctx) return null;
 
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const scale = spritePx / ATLAS_CELL_CSS_PX;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.font = '400 11px ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -148,45 +148,35 @@ function buildGrid(width: number, height: number, dpr: number): GlyphGrid {
   const cols = Math.max(1, Math.ceil(width / CELL_WIDTH_PX));
   const rows = Math.max(1, Math.ceil(height / CELL_HEIGHT_PX));
   const maxCells = cols * rows;
-  const cellX = new Float32Array(maxCells);
-  const cellY = new Float32Array(maxCells);
-  const cellDiag = new Float32Array(maxCells);
-  const cellSeed = new Uint8Array(maxCells);
+  const occupied = new Uint32Array(maxCells);
+  const diagonals = new Float32Array(maxCells);
+  const seeds = new Uint8Array(maxCells);
 
   let count = 0;
   for (let row = 0; row < rows; row += 1) {
     const v = rows > 1 ? row / (rows - 1) : 0;
-    const py = row * CELL_HEIGHT_PX + CELL_HEIGHT_PX * 0.5;
     for (let col = 0; col < cols; col += 1) {
       const hash = cellHash(col, row);
       // Sparse occupancy (~50%) keeps the sweep airy and unobtrusive.
       if (hash > 128) continue;
       const u = cols > 1 ? col / (cols - 1) : 0;
       const jitter = (hash / 255 - 0.5) * 0.022;
-      cellX[count] = col * CELL_WIDTH_PX + CELL_WIDTH_PX * 0.5;
-      cellY[count] = py;
-      cellDiag[count] = clamp01(u * 0.56 + v * 0.44 + jitter);
-      cellSeed[count] = hash;
-      count += 1;
+      const index = row * cols + col;
+      occupied[count++] = index;
+      diagonals[index] = clamp01(u * 0.56 + v * 0.44 + jitter);
+      seeds[index] = hash;
     }
   }
 
-  const order = new Int32Array(count);
-  for (let i = 0; i < count; i += 1) order[i] = i;
-  // Ascending diagonal order lets renderFrame advance a single sliding active window.
-  order.sort((a, b) => cellDiag[a]! - cellDiag[b]!);
-  const sortedX = new Float32Array(count);
-  const sortedY = new Float32Array(count);
-  const sortedDiag = new Float32Array(count);
-  const sortedSeed = new Uint8Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const source = order[i]!;
-    sortedX[i] = cellX[source]!;
-    sortedY[i] = cellY[source]!;
-    sortedDiag[i] = cellDiag[source]!;
-    sortedSeed[i] = cellSeed[source]!;
+  // Retain only occupied cells. The flat index gives both coordinates during the sweep.
+  const order = occupied.slice(0, count);
+  order.sort((a, b) => diagonals[a]! - diagonals[b]!);
+  const cellDiag = new Float32Array(count);
+  const cellSeed = new Uint8Array(count);
+  for (let i = 0; i < count; i++) {
+    cellDiag[i] = diagonals[order[i]!]!;
+    cellSeed[i] = seeds[order[i]!]!;
   }
-
   const diagLen = Math.hypot(width, height);
   return {
     width,
@@ -196,11 +186,10 @@ function buildGrid(width: number, height: number, dpr: number): GlyphGrid {
     angle: Math.atan2(height, width),
     crossHalf: diagLen > 0 ? (width * height) / diagLen + 2 : 2,
     sheenBandPx: Math.max(1, (TRAIL_BAND_WIDTH + SHEEN_HEAD_OVERHANG) * diagLen),
-    count,
-    cellX: sortedX,
-    cellY: sortedY,
-    cellDiag: sortedDiag,
-    cellSeed: sortedSeed,
+    cols,
+    order,
+    cellDiag,
+    cellSeed,
   };
 }
 
@@ -248,15 +237,9 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
     let activeStart = 0;
 
     // Precomputed per-band fill styles and sheen gradient so the RAF loop allocates zero objects/strings.
-    let accent = DEFAULT_ACCENT;
-    let crestRgb = mixHighlight(DEFAULT_ACCENT, 0.2);
-    let bandStyles: readonly [string, string, string, string] = [
-      'rgba(226, 232, 240, 0.34)',
-      'rgba(226, 232, 240, 0.19)',
-      'rgba(226, 232, 240, 0.10)',
-      'rgba(226, 232, 240, 0.045)',
-    ];
-    let sheenPeakAlpha = 0.075;
+    let accent: AccentRgb;
+    let bandStyles: readonly [string, string, string, string];
+    let sheenPeakAlpha: number;
 
     const rebuildSheenGradient = () => {
       if (!grid) return;
@@ -275,7 +258,7 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
     const refreshPalette = () => {
       const next = readAccentState();
       accent = next.rgb;
-      crestRgb = mixHighlight(accent, 0.2);
+      const crestRgb = mixHighlight(accent, 0.2);
       const g = next.glowFactor;
       sheenPeakAlpha = 0.075 * g;
       bandStyles = [
@@ -284,10 +267,6 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
         `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${(0.1 * g).toFixed(3)})`,
         `rgba(${accent.r}, ${accent.g}, ${accent.b}, ${(0.045 * g).toFixed(3)})`,
       ];
-      if (grid) {
-        atlas = buildGlyphAtlas(grid.dpr, bandStyles);
-        rebuildSheenGradient();
-      }
     };
 
     const syncGeometry = () => {
@@ -336,6 +315,7 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
         atlas = null;
       }
       sheenGradient = null;
+      grid = null;
       canvas.width = 0;
       canvas.height = 0;
     };
@@ -370,9 +350,8 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
         angle,
         crossHalf,
         sheenBandPx,
-        count,
-        cellX,
-        cellY,
+        cols,
+        order,
         cellDiag,
         cellSeed,
       } = grid;
@@ -393,60 +372,43 @@ export function StartupAsciiReveal({ revealReady }: { revealReady?: Promise<void
 
       // Advance the sliding diagonal window and blit pre-rasterized micro-glyphs.
       const tailEdge = front - TRAIL_BAND_WIDTH;
-      while (activeStart < count && cellDiag[activeStart]! <= tailEdge) {
+      while (activeStart < order.length && cellDiag[activeStart]! <= tailEdge) {
         activeStart += 1;
       }
 
       const halfSprite = ATLAS_CELL_CSS_PX * 0.5;
       const wakeSpan = TRAIL_BAND_WIDTH - CREST_WIDTH;
-      if (atlas) {
-        const { canvas: sheet, spritePx } = atlas;
-        for (let i = activeStart; i < count; i += 1) {
-          const diag = cellDiag[i]!;
-          if (diag > front) break;
-          const delta = front - diag;
-          const variant = (cellSeed[i]! + stepBucket) % GLYPH_VARIANTS;
-          let band: number;
-          if (delta < CREST_WIDTH) {
-            band = 0;
-          } else {
-            const trailRatio = (delta - CREST_WIDTH) / wakeSpan;
-            band = trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
-          }
+      let currentBand = -1;
+      for (let i = activeStart; i < order.length; i += 1) {
+        const index = order[i]!;
+        const diag = cellDiag[i]!;
+        if (diag > front) break;
+        const delta = front - diag;
+        const variant = (cellSeed[i]! + stepBucket) % GLYPH_VARIANTS;
+        const x = ((index % cols) + 0.5) * CELL_WIDTH_PX;
+        const y = (Math.floor(index / cols) + 0.5) * CELL_HEIGHT_PX;
+        const trailRatio = (delta - CREST_WIDTH) / wakeSpan;
+        const band = delta < CREST_WIDTH ? 0 : trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
+        if (atlas) {
+          const { canvas: sheet, spritePx } = atlas;
           ctx.drawImage(
             sheet,
             variant * spritePx,
             band * spritePx,
             spritePx,
             spritePx,
-            cellX[i]! - halfSprite,
-            cellY[i]! - halfSprite,
+            x - halfSprite,
+            y - halfSprite,
             ATLAS_CELL_CSS_PX,
             ATLAS_CELL_CSS_PX,
           );
-        }
-      } else {
-        let currentBand = -1;
-        for (let i = activeStart; i < count; i += 1) {
-          const diag = cellDiag[i]!;
-          if (diag > front) break;
-          const delta = front - diag;
-          const variant = (cellSeed[i]! + stepBucket) % GLYPH_VARIANTS;
-          let band: number;
-          let glyph: string;
-          if (delta < CREST_WIDTH) {
-            band = 0;
-            glyph = CREST_GLYPHS[variant]!;
-          } else {
-            const trailRatio = (delta - CREST_WIDTH) / wakeSpan;
-            band = trailRatio < 0.34 ? 1 : trailRatio < 0.68 ? 2 : 3;
-            glyph = WAKE_GLYPHS[variant]!;
-          }
+        } else {
           if (band !== currentBand) {
-            ctx.fillStyle = bandStyles[band]!;
+            ctx.fillStyle = bandStyles[band];
             currentBand = band;
           }
-          ctx.fillText(glyph, cellX[i]!, cellY[i]!);
+          const glyphs = band === 0 ? CREST_GLYPHS : WAKE_GLYPHS;
+          ctx.fillText(glyphs[variant]!, x, y);
         }
       }
 

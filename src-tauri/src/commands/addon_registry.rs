@@ -4,15 +4,16 @@ use super::config_store::{
 };
 use super::media_normalization::{normalize_media_details, normalize_media_item};
 use super::{js_trim, SETTINGS_STORE_FILE};
-use crate::providers::addon_manifest::snapshot_request_type;
+use crate::providers::addon_manifest::{snapshot_request_type, AddonCatalogCapability};
 use crate::providers::addon_resource::{
-    catalog_declares_extra, catalog_request_extras, snapshot_supports_catalog, AddonResourceClient,
-    AddonSubtitle, CatalogExtra, CatalogPage,
+    catalog_declares_extra, catalog_request_extras, declared_catalog, validate_catalog_extras,
+    AddonResourceClient, AddonSubtitle, CatalogExtra, CatalogPage,
 };
 use crate::providers::ttl_cache::hash_segment;
 use crate::providers::{lock_or_recover, MediaDetails, MediaItem};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +34,7 @@ const META_HEDGE_DELAY: Duration = Duration::from_millis(400);
 /// request timeout.
 const META_FALLBACK_GRACE: Duration = Duration::from_millis(2_500);
 pub(super) const CATALOG_STRAGGLER_GRACE: Duration = Duration::from_millis(1_500);
+const SEARCH_CATALOG_RETRY_BUDGET: Duration = Duration::from_secs(5);
 const SUBTITLE_STRAGGLER_GRACE: Duration = Duration::from_secs(10);
 /// Parsed enabled-registry memo, tagged with the addon-config generation.
 /// `save_addon_configs_to_store` bumps the generation on every write, so a
@@ -123,23 +125,12 @@ pub(super) async fn load_enabled_addons_snapshot(
     Ok(addons)
 }
 
-fn addon_allows_catalog(
-    addon: &AddonConfig,
-    type_: &str,
-    catalog_id: &str,
-    extras: &[CatalogExtra],
-) -> bool {
-    addon.capabilities.as_ref().is_none_or(|snapshot| {
-        snapshot_supports_catalog(snapshot, type_, catalog_id, extras).is_ok()
-    })
-}
-
 fn searchable_catalogs<'a>(
     addon: &'a AddonConfig,
     type_: &'a str,
-) -> impl Iterator<Item = (&'a str, &'a str, bool)> + 'a {
+) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a AddonCatalogCapability>)> + 'a {
     let (fallback, catalogs) = match addon.capabilities.as_ref() {
-        None => (Some((type_, "top", false)), &[][..]),
+        None => (Some((type_, "top", None)), &[][..]),
         Some(snapshot) => (None, snapshot.catalogs.as_slice()),
     };
     fallback.into_iter().chain(
@@ -149,13 +140,7 @@ fn searchable_catalogs<'a>(
                 catalog.type_.eq_ignore_ascii_case(type_)
                     && catalog_declares_extra(catalog, "search")
             })
-            .map(|catalog| {
-                (
-                    catalog.type_.as_str(),
-                    catalog.id.as_str(),
-                    catalog_declares_extra(catalog, "skip"),
-                )
-            }),
+            .map(|catalog| (catalog.type_.as_str(), catalog.id.as_str(), Some(catalog))),
     )
 }
 
@@ -193,15 +178,6 @@ pub(crate) fn catalog_dedup_key(type_: &str, id: &str) -> String {
     let mut key = format!("{}:{type_}:{}", type_.len(), js_trim(id));
     key.make_ascii_lowercase();
     key
-}
-
-fn extra_skip_value(extras: &[CatalogExtra]) -> u32 {
-    extras
-        .iter()
-        .rev()
-        .find(|extra| extra.name.eq_ignore_ascii_case("skip"))
-        .and_then(|extra| extra.value.trim().parse().ok())
-        .unwrap_or(0)
 }
 
 /// Continuation follows the addon catalog contract, not the `hasMore`
@@ -291,18 +267,15 @@ pub(crate) fn select_catalog_targets(
     let targets: Vec<CatalogTarget> = snapshot
         .iter()
         .filter_map(|addon| {
-            let extras = catalog_request_extras(
-                addon.capabilities.as_ref(),
-                type_,
-                catalog_id,
-                extras.to_vec(),
-            );
             let catalog = match addon.capabilities.as_ref() {
-                Some(snapshot) => {
-                    Some(snapshot_supports_catalog(snapshot, type_, catalog_id, &extras).ok()?)
-                }
+                Some(snapshot) => Some(declared_catalog(snapshot, type_, catalog_id)?),
                 None => None,
             };
+            let mut extras = extras.to_vec();
+            if let Some(catalog) = catalog {
+                extras = catalog_request_extras(catalog, extras);
+                validate_catalog_extras(catalog, &extras).ok()?;
+            }
             let supports_skip =
                 catalog.is_none_or(|catalog| catalog_declares_extra(catalog, "skip"));
             Some(CatalogTarget {
@@ -361,14 +334,9 @@ pub(crate) fn select_addon_catalog_targets(
                 ) {
                     return None;
                 }
-                let extras = catalog_request_extras(
-                    Some(snapshot),
-                    &catalog.type_,
-                    &catalog.id,
-                    extras.to_vec(),
-                );
+                let extras = catalog_request_extras(catalog, extras.to_vec());
                 let genre = extras.iter().find(|extra| extra.name == "genre")?;
-                snapshot_supports_catalog(snapshot, &catalog.type_, &catalog.id, &extras).ok()?;
+                validate_catalog_extras(catalog, &extras).ok()?;
                 Some(CatalogTarget {
                     url: url.clone(),
                     media_type: catalog.type_.clone(),
@@ -392,9 +360,8 @@ pub(crate) fn select_addon_catalog_targets(
     Ok(targets)
 }
 
-/// A target-selection result plus the extras it was chosen for, per group,
-/// in caller order.
-type CatalogGroupSelection = Result<(Vec<CatalogTarget>, Vec<CatalogExtra>), String>;
+/// A target-selection result and its requested offset, in caller order.
+type CatalogGroupSelection = Result<(Vec<CatalogTarget>, u32), String>;
 
 /// One unit of catalog work in a shared pool: `(group, order)` regroups
 /// interleaved results back into per-group, per-source order.
@@ -440,10 +407,29 @@ where
     collected
 }
 
-#[derive(Clone, Copy)]
 enum CatalogGraceStart {
     FirstResults,
     AllGroupsReady,
+    AfterSearchRetries(HashSet<(usize, usize)>),
+}
+
+/// Speculative offsets share both their deadline and the normal catalog fan-out limit.
+pub(crate) struct CatalogFetchWindow {
+    deadline: tokio::time::Instant,
+    permits: tokio::sync::Semaphore,
+}
+
+impl CatalogFetchWindow {
+    pub(crate) fn new(budget: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + budget,
+            permits: tokio::sync::Semaphore::new(ADDON_RESOURCE_CONCURRENCY),
+        }
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
+    }
 }
 
 type CatalogGroupOutcomes = Vec<(usize, Result<Arc<CatalogPage>, String>)>;
@@ -452,19 +438,25 @@ async fn collect_catalog_outcomes<S>(
     outcomes: S,
     mut remaining: Vec<usize>,
     grace: Duration,
-    grace_start: CatalogGraceStart,
+    mut grace_start: CatalogGraceStart,
 ) -> Vec<(usize, usize, Result<Arc<CatalogPage>, String>)>
 where
     S: stream::Stream<Item = (usize, usize, Result<Arc<CatalogPage>, String>)> + Unpin,
 {
     let mut succeeded = vec![false; remaining.len()];
-    collect_with_deadline(outcomes, grace, |(group, _, result)| {
+    collect_with_deadline(outcomes, grace, |(group, order, result)| {
         let usable = result.as_ref().is_ok_and(|page| !page.items.is_empty());
         if matches!(grace_start, CatalogGraceStart::FirstResults) {
             return usable;
         }
         remaining[*group] -= 1;
         succeeded[*group] |= usable;
+        if let CatalogGraceStart::AfterSearchRetries(retries) = &mut grace_start {
+            retries.remove(&(*group, *order));
+            if !retries.is_empty() {
+                return false;
+            }
+        }
         remaining
             .iter()
             .zip(&succeeded)
@@ -481,16 +473,22 @@ async fn run_catalog_work_pool(
     client: &AddonResourceClient,
     mut work: Vec<CatalogWorkItem>,
     group_count: usize,
-    deadline: Option<tokio::time::Instant>,
+    window: Option<&CatalogFetchWindow>,
     grace_start: CatalogGraceStart,
 ) -> Vec<CatalogGroupOutcomes> {
     let mut remaining = vec![0; group_count];
     for item in &work {
         remaining[item.group] += 1;
     }
-    // Start each group's primary before queuing secondary sources, while
-    // retaining the shared concurrency limit and source-order merge.
-    work.sort_by_key(|item| (item.order, item.group));
+    // Give retry work the head start; otherwise run each group's primary first.
+    work.sort_by_key(|item| {
+        let is_retry = matches!(
+            &grace_start,
+            CatalogGraceStart::AfterSearchRetries(retries)
+                if retries.contains(&(item.group, item.order))
+        );
+        (!is_retry, item.order, item.group)
+    });
     let outcomes = collect_catalog_outcomes(
         stream::iter(work.into_iter().map(|item| async move {
             let fetch = client.fetch_catalog(
@@ -500,10 +498,17 @@ async fn run_catalog_work_pool(
                 &item.extras,
                 normalize_media_item,
             );
-            let result = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, fetch)
-                    .await
-                    .unwrap_or_else(|_| Err("Catalog scan time budget reached.".into())),
+            let result = match window {
+                Some(window) => tokio::time::timeout_at(window.deadline, async {
+                    let _permit = window
+                        .permits
+                        .acquire()
+                        .await
+                        .expect("catalog window stays open");
+                    fetch.await
+                })
+                .await
+                .unwrap_or_else(|_| Err("Catalog scan time budget reached.".into())),
                 None => fetch.await,
             };
             (item.group, item.order, result)
@@ -531,7 +536,7 @@ async fn run_catalog_work_pool(
 pub(crate) async fn fetch_catalog_pages_for_target_groups(
     client: &AddonResourceClient,
     groups: Vec<CatalogGroupSelection>,
-    deadline: Option<tokio::time::Instant>,
+    window: Option<&CatalogFetchWindow>,
 ) -> Vec<Result<CatalogFetchPage, String>> {
     let group_count = groups.len();
     let mut work = Vec::new();
@@ -539,8 +544,7 @@ pub(crate) async fn fetch_catalog_pages_for_target_groups(
         .into_iter()
         .enumerate()
         .map(|(group, entry)| {
-            let (targets, extras) = entry?;
-            let skip = extra_skip_value(&extras);
+            let (targets, skip) = entry?;
             let targets = targets
                 .into_iter()
                 .filter(|target| skip == 0 || target.supports_skip);
@@ -564,7 +568,7 @@ pub(crate) async fn fetch_catalog_pages_for_target_groups(
         client,
         work,
         group_count,
-        deadline,
+        window,
         CatalogGraceStart::AllGroupsReady,
     )
     .await
@@ -577,7 +581,7 @@ pub(crate) async fn fetch_catalog_pages_for_target_groups(
         }
         // Dropped stragglers have no outcome to carry the partial flag.
         let incomplete = bucket.len() != target_meta.len();
-        if deadline.is_some() && (incomplete || bucket.iter().any(|(_, result)| result.is_err())) {
+        if window.is_some() && (incomplete || bucket.iter().any(|(_, result)| result.is_err())) {
             return Err("Catalog scan incomplete.".into());
         }
         let total_items: usize = bucket
@@ -645,10 +649,10 @@ fn search_source_key(
 /// only the fixed types — their `top` fallback must not fan out per extra type.
 fn addon_search_types<'a>(
     addon: &'a AddonConfig,
-    media_types: &[&'a str],
+    media_types: &'a [&'a str],
     include_custom_types: bool,
-) -> Vec<&'a str> {
-    let mut types = media_types.to_vec();
+) -> Cow<'a, [&'a str]> {
+    let mut types = Cow::Borrowed(media_types);
     let Some(snapshot) = addon.capabilities.as_ref() else {
         return types;
     };
@@ -659,7 +663,7 @@ fn addon_search_types<'a>(
                     .iter()
                     .any(|item| item.eq_ignore_ascii_case(&catalog.type_))
             {
-                types.push(catalog.type_.as_str());
+                types.to_mut().push(catalog.type_.as_str());
             }
         }
     }
@@ -688,22 +692,20 @@ fn select_search_catalog_work(
         let mut group_sources = Vec::new();
         'addons: for addon in snapshot {
             let cinemeta = is_default_cinemeta_url(&addon.url);
-            for media_type in addon_search_types(addon, media_types, include_custom_types) {
-                for (catalog_type, catalog_id, supports_skip) in
-                    searchable_catalogs(addon, media_type)
-                {
+            for &media_type in addon_search_types(addon, media_types, include_custom_types).iter() {
+                for (catalog_type, catalog_id, catalog) in searchable_catalogs(addon, media_type) {
                     // Cinemeta's top text search ignores genre. Rust verifies genre after merging.
                     let genre = if cinemeta && catalog_id == "top" {
                         None
                     } else {
                         genre.as_deref()
                     };
-                    let mut extras = catalog_request_extras(
-                        addon.capabilities.as_ref(),
-                        catalog_type,
-                        catalog_id,
-                        catalog_search_extras(query, genre, 0),
-                    );
+                    let mut extras = catalog_search_extras(query, genre);
+                    if let Some(catalog) = catalog {
+                        extras = catalog_request_extras(catalog, extras);
+                    }
+                    let supports_skip =
+                        catalog.is_some_and(|catalog| catalog_declares_extra(catalog, "skip"));
                     let sent_genre = extras
                         .iter()
                         .find(|extra| extra.name == "genre")
@@ -732,7 +734,8 @@ fn select_search_catalog_work(
                             cursor.skip,
                         ));
                     }
-                    if !addon_allows_catalog(addon, catalog_type, catalog_id, &extras)
+                    if catalog
+                        .is_some_and(|catalog| validate_catalog_extras(catalog, &extras).is_err())
                         || !selected_keys.insert(cursor.key.clone())
                     {
                         continue;
@@ -786,25 +789,38 @@ pub(crate) async fn search_catalog_pages_for_genres(
             "catalog",
         ));
     }
-    // A continuation can wait for a missed genre while the first page stays visible.
-    let grace_start = if cursors.is_some_and(|cursors| cursors.iter().any(|cursor| cursor.retry)) {
-        CatalogGraceStart::AllGroupsReady
+    // Each missed source gets one real retry while the settled page stays visible.
+    let retries: HashSet<_> = sources
+        .iter()
+        .enumerate()
+        .flat_map(|(group, sources)| {
+            sources
+                .iter()
+                .enumerate()
+                .filter_map(move |(order, source)| source.cursor.retry.then_some((group, order)))
+        })
+        .collect();
+    let (window, grace_start) = if retries.is_empty() {
+        (None, CatalogGraceStart::FirstResults)
     } else {
-        CatalogGraceStart::FirstResults
+        (
+            Some(CatalogFetchWindow::new(SEARCH_CATALOG_RETRY_BUDGET)),
+            CatalogGraceStart::AfterSearchRetries(retries),
+        )
     };
     merge_search_catalog_pages(
         sources,
-        run_catalog_work_pool(client, work, genres.len(), None, grace_start).await,
+        run_catalog_work_pool(client, work, genres.len(), window.as_ref(), grace_start).await,
         cursors.is_none(),
     )
 }
 
-fn catalog_search_extras(query: &str, genre: Option<&str>, skip: u32) -> Vec<CatalogExtra> {
+fn catalog_search_extras(query: &str, genre: Option<&str>) -> Vec<CatalogExtra> {
     let mut extras = vec![CatalogExtra {
         name: "search".to_string(),
         value: query.to_string(),
     }];
-    extras.extend(super::search_commands::catalog_browse_extras(genre, skip));
+    extras.extend(super::search_commands::catalog_browse_extras(genre, 0));
     extras
 }
 
@@ -859,9 +875,11 @@ fn merge_search_catalog_pages(
             }
         }
     }
-    if first_page && (!succeeded || (pages.is_empty() && first_error.is_some())) {
+    if first_page && !succeeded {
         return Err(first_error.unwrap_or_else(|| "Failed to search catalog.".into()));
     }
+    // A healthy empty response can still seed query recovery. Failed sources keep retry cursors.
+    partial |= first_page && pages.is_empty() && first_error.is_some();
     Ok(SearchCatalogFetchPage {
         items: interleave_catalog_items(pages.iter().map(|page| page.items.iter().cloned())),
         cursors,
@@ -894,9 +912,10 @@ pub(super) async fn fetch_meta_details(
     client: &AddonResourceClient,
     type_: &str,
     id: &str,
+    preference: MetaPreference,
 ) -> Result<Arc<MediaDetails>, String> {
     let snapshot = load_enabled_addons_snapshot(app).await?;
-    fetch_meta_details_from_addons(client, &snapshot, type_, id, None).await
+    fetch_meta_details_from_addons(client, &snapshot, type_, id, preference).await
 }
 
 async fn fetch_ranked_meta(
@@ -906,44 +925,18 @@ async fn fetch_ranked_meta(
     id: &str,
     rank: usize,
 ) -> (usize, Result<Arc<MediaDetails>, String>) {
-    let result = client
-        .fetch_meta(url, type_, id, normalize_media_details)
-        .await
-        .and_then(|details| {
-            validate_meta_identity(&details, type_, id)?;
-            Ok(details)
-        });
-    (rank, result)
+    (
+        rank,
+        client
+            .fetch_meta(url, type_, id, normalize_media_details)
+            .await,
+    )
 }
 
-fn validate_meta_identity(
-    details: &MediaDetails,
-    type_: &str,
-    id: &str,
-) -> Result<(), &'static str> {
-    use crate::providers::skip_times::normalize_imdb_id;
-    if let Some(requested) = normalize_imdb_id(id) {
-        let actual = details
-            .imdb_id
-            .as_deref()
-            .and_then(normalize_imdb_id)
-            .or_else(|| {
-                details
-                    .imdb_id
-                    .is_none()
-                    .then(|| normalize_imdb_id(&details.id))
-                    .flatten()
-            });
-        if actual.is_some_and(|actual| actual != requested) {
-            return Err("Metadata IMDb ID does not match the requested title.");
-        }
-    }
-    let response_type = super::normalize_watch_progress_type(&details.type_);
-    if response_type.is_some() && response_type == super::normalize_watch_progress_type(type_) {
-        Ok(())
-    } else {
-        Err("Metadata type does not match the requested media type.")
-    }
+pub(super) enum MetaPreference {
+    FirstValid,
+    GenresBy(tokio::time::Instant),
+    PreferEpisodes,
 }
 
 pub(super) async fn fetch_meta_details_from_addons(
@@ -951,9 +944,20 @@ pub(super) async fn fetch_meta_details_from_addons(
     snapshot: &[AddonConfig],
     type_: &str,
     id: &str,
-    genres_deadline: Option<tokio::time::Instant>,
+    preference: MetaPreference,
 ) -> Result<Arc<MediaDetails>, String> {
-    let require_genres = genres_deadline.is_some();
+    let genres_deadline = match preference {
+        MetaPreference::GenresBy(deadline) => Some(deadline),
+        _ => None,
+    };
+    let preferred = |details: &MediaDetails| match preference {
+        MetaPreference::FirstValid => true,
+        MetaPreference::GenresBy(_) => details.genres.is_some(),
+        MetaPreference::PreferEpisodes => details
+            .episodes
+            .as_ref()
+            .is_some_and(|episodes| !episodes.is_empty()),
+    };
     let targets: Vec<_> = snapshot
         .iter()
         .filter_map(|addon| {
@@ -969,6 +973,13 @@ pub(super) async fn fetch_meta_details_from_addons(
         ));
     };
 
+    // A lone source has no fallback to race. Genre verification keeps its own deadline.
+    if targets.len() == 1 && genres_deadline.is_none() {
+        return client
+            .fetch_meta(&first.url, first_type, id, normalize_media_details)
+            .await;
+    }
+
     let generation = client.cache_generation();
     let first_recent_straggler = client.meta_is_recent_straggler(&first.url, first_type, id);
     if first_recent_straggler {
@@ -976,9 +987,7 @@ pub(super) async fn fetch_meta_details_from_addons(
         // Stop at the first healthy source so cold higher-priority sources still get a turn.
         for (addon, request_type) in &targets {
             if let Some(details) = client.cached_meta(&addon.url, request_type, id) {
-                if (!require_genres || details.genres.is_some())
-                    && validate_meta_identity(&details, request_type, id).is_ok()
-                {
+                if preferred(&details) {
                     return Ok(details);
                 }
             }
@@ -999,10 +1008,17 @@ pub(super) async fn fetch_meta_details_from_addons(
     // the hedge window expires, then the rest of the registry joins. A recently
     // stalled source still gets polled first, but cannot hold a ready fallback.
     let mut best_error = None;
+    let mut best_summary = None;
+    let mut grace_deadline = None;
     let hedged = tokio::select! {
         biased;
         (_, result) = &mut first_fetch => match result {
-            Ok(details) if !require_genres || details.genres.is_some() => return Ok(details),
+            Ok(details) if preferred(&details) => return Ok(details),
+            Ok(details) if matches!(preference, MetaPreference::PreferEpisodes) => {
+                best_summary = Some((0, details));
+                grace_deadline = Some(tokio::time::Instant::now() + META_FALLBACK_GRACE);
+                false
+            }
             Ok(_) => false,
             Err(error) => {
                 best_error = Some((0, error));
@@ -1038,7 +1054,6 @@ pub(super) async fn fetch_meta_details_from_addons(
     }
 
     let mut best_ok: Option<(usize, Arc<MediaDetails>)> = None;
-    let mut grace_deadline: Option<tokio::time::Instant> = None;
     let mut grace_expired = false;
 
     while !outcomes.is_empty() {
@@ -1056,7 +1071,7 @@ pub(super) async fn fetch_meta_details_from_addons(
                 let Some((index, result)) = next else { break };
                 waiting_for_preferred[index] = false;
                 match result {
-                    Ok(details) if !require_genres || details.genres.is_some() => {
+                    Ok(details) if preferred(&details) => {
                         let is_better = best_ok
                             .as_ref()
                             .is_none_or(|(best_index, _)| index < *best_index);
@@ -1066,6 +1081,14 @@ pub(super) async fn fetch_meta_details_from_addons(
                                 tokio::time::Instant::now() + META_FALLBACK_GRACE
                             });
                         }
+                    }
+                    Ok(details) if matches!(preference, MetaPreference::PreferEpisodes)
+                        && best_summary.as_ref().is_none_or(|(rank, _)| index < *rank) =>
+                    {
+                        best_summary = Some((index, details));
+                        grace_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + META_FALLBACK_GRACE
+                        });
                     }
                     Err(error) if best_error.as_ref().is_none_or(|(rank, _)| index < *rank) => {
                         best_error = Some((index, error));
@@ -1100,6 +1123,9 @@ pub(super) async fn fetch_meta_details_from_addons(
             }
         }
         return Ok(details);
+    }
+    if let Some((_, summary)) = best_summary {
+        return Ok(summary);
     }
 
     Err(best_error.map_or_else(|| "Metadata not found.".to_string(), |(_, error)| error))
@@ -1181,7 +1207,6 @@ async fn fetch_subtitles_from_addons(
     outcomes.sort_by_key(|(index, _, _)| *index);
 
     let mut subtitles = Vec::new();
-    let mut seen = HashSet::new();
     let mut had_success = false;
     let mut last_error: Option<String> = None;
 
@@ -1189,12 +1214,13 @@ async fn fetch_subtitles_from_addons(
         match result {
             Ok(items) => {
                 had_success = true;
-                for item in items.iter() {
-                    add_subtitle_if_unique(&mut subtitles, &mut seen, addon, item);
-                    if subtitles.len() >= MAX_SUBTITLES_TOTAL {
-                        break;
-                    }
-                }
+                // One deduplicated response per unique addon id, including disk hits.
+                subtitles.extend(
+                    items
+                        .iter()
+                        .take(MAX_SUBTITLES_TOTAL - subtitles.len())
+                        .map(|item| sourced_subtitle(addon, item)),
+                );
             }
             Err(error) => last_error = Some(error),
         }
@@ -1256,21 +1282,13 @@ async fn fetch_subtitles_for_addon(
     Ok(Arc::default())
 }
 
-fn add_subtitle_if_unique(
-    subtitles: &mut Vec<SourcedAddonSubtitle>,
-    seen: &mut HashSet<String>,
-    addon: &AddonConfig,
-    item: &AddonSubtitle,
-) {
+fn sourced_subtitle(addon: &AddonConfig, item: &AddonSubtitle) -> SourcedAddonSubtitle {
     let (id, url, lang) = item.dedup_identity();
     let selection_key = serde_json::to_string(&(&addon.id, id, url, lang))
         .expect("subtitle identity contains only strings");
-    if !seen.insert(selection_key.clone()) {
-        return;
-    }
 
     let label = item.label.as_deref().map(js_trim);
-    subtitles.push(SourcedAddonSubtitle {
+    SourcedAddonSubtitle {
         detail: label
             .map(|label| {
                 let detail = label
@@ -1296,7 +1314,7 @@ fn add_subtitle_if_unique(
         label: item.label.clone(),
         source_id: addon.id.clone(),
         source_name: addon.name.clone(),
-    });
+    }
 }
 
 #[cfg(test)]

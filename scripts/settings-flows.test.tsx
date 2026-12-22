@@ -18,6 +18,7 @@ import * as appUiPreferences from '../src/hooks/use-app-ui-preferences';
 import { api, DEFAULT_APP_UI_PREFERENCES } from '../src/lib/api';
 import { claimOptimisticQueryWrite, runOptimisticQueryMutation } from '../src/lib/optimistic-query';
 import {
+  addonUrlInspectionQueryKey,
   APP_UI_PREFERENCES_QUERY_KEY,
   PLAYBACK_LANGUAGE_PREFERENCES_QUERY_KEY,
   PROFILE_PREFERENCES_QUERY_KEY,
@@ -45,6 +46,15 @@ function findElement(tree: React.ReactNode, predicate: (element: Element) => boo
 
 const spyOn = spyFixture();
 const createClient = queryClientFixture();
+test('addon inspection isolates drafts without putting manifest credentials in query keys', () => {
+  const draft = { url: 'https://example.com/private-token/manifest.json' };
+  const key = addonUrlInspectionQueryKey(draft, ['b', 'a']);
+  expect(JSON.stringify(key)).not.toContain('private-token');
+  expect(addonUrlInspectionQueryKey(draft, ['a', 'b'])).toEqual(key);
+  expect(addonUrlInspectionQueryKey({ ...draft }, ['a', 'b'])).not.toEqual(key);
+  expect(addonUrlInspectionQueryKey(draft, ['a', 'b'], 'a')).not.toEqual(key);
+});
+
 function testClient() {
   const client = createClient({
     defaultOptions: {

@@ -186,8 +186,7 @@ fn build_player_route(
     absolute_season: Option<u32>,
     absolute_episode: Option<u32>,
 ) -> String {
-    // Media ids are opaque addon strings: encode so `/`, `?` or `#` stay
-    // inside the one route segment.
+    let media_type = encode_uri_component(media_type);
     let media_id = encode_uri_component(media_id);
     match (absolute_season, absolute_episode) {
         (Some(season), Some(episode)) => {
@@ -203,12 +202,12 @@ fn build_details_plan(item: &WatchProgress, from: Option<String>) -> HistoryPlay
         reason: Some(HistoryPlaybackPlanReason::MissingEpisodeContext),
         target: format!(
             "/details/{}/{}",
-            normalize_history_media_type(item),
+            encode_uri_component(&normalize_history_media_type(item)),
             encode_uri_component(&item.id)
         ),
         state: HistoryPlaybackRouteState {
             from,
-            season: get_episode_context(item).absolute_season,
+            season: watch_progress_absolute_season(item),
             ..HistoryPlaybackRouteState::default()
         },
         warm_resolve_request: None,
@@ -292,14 +291,10 @@ fn get_latest_history_playback_item(
     playback_state: &PlaybackStateService,
     item: WatchProgress,
 ) -> Result<WatchProgress, String> {
-    let context = get_episode_context(&item);
+    let season = watch_progress_absolute_season(&item);
+    let episode = watch_progress_absolute_episode(&item);
     let items = resume_rows(playback_state.with_resume_store(app, |store| {
-        store.load_entries_for_scope(
-            &item.type_,
-            &item.id,
-            context.absolute_season,
-            context.absolute_episode,
-        )
+        store.load_entries_for_scope(&item.type_, &item.id, season, episode)
     })?);
     // Health only ranks series donors; movies and singleton titles have none.
     let source_health = (items.len() > 1 && is_series_like_watch_progress(&item)).then(|| {
@@ -314,8 +309,8 @@ fn get_latest_history_playback_item(
         HistoryEntryQuery::Exact {
             media_id: &item.id,
             media_type: &item.type_,
-            season: context.absolute_season,
-            episode: context.absolute_episode,
+            season,
+            episode,
         },
         source_health.as_ref(),
     ) {
@@ -548,6 +543,14 @@ mod tests {
         completed.duration = 600.0;
         let plan = build_player_plan(&completed, None, context_for(&completed));
         assert_eq!(plan.state.start_time, None);
+    }
+
+    #[test]
+    fn player_plan_keeps_custom_catalog_types_in_one_route_segment() {
+        let item = progress_item("channel:42", "live/tv?#");
+        let plan = build_player_plan(&item, None, context_for(&item));
+        assert_eq!(plan.target, "/player/live%2Ftv%3F%23/channel%3A42");
+        assert_eq!(plan.warm_resolve_request.unwrap().media_type, "live/tv?#");
     }
 
     #[test]

@@ -86,7 +86,7 @@ interface UsePlayerMpvLifecycleArgs {
   setIsLoading: Dispatch<SetStateAction<boolean>>;
   setError: (value: string | null) => void;
   setStreamError: (value: string) => void;
-  setDuration: Dispatch<SetStateAction<number>>;
+  setDuration: (seconds: number) => void;
   setIsPlaying: Dispatch<SetStateAction<boolean>>;
   applyNativeVolume: (value: number) => void;
   applyNativeMute: (muted: boolean) => void;
@@ -199,6 +199,12 @@ export function usePlayerMpvLifecycle({
   const isBufferingRef = useRef(false);
   const [nextEpisodePrefetchDue, setNextEpisodePrefetchDue] = useState(false);
   const nativeInstanceActiveRef = useRef(false);
+  // Recheck ownership when dequeued. A failed init may have finished teardown during unmount.
+  const destroyInstance = useCallback(async () => {
+    if (!nativeInstanceActiveRef.current) return;
+    await mpvDestroy();
+    nativeInstanceActiveRef.current = false;
+  }, []);
   const refreshPositionRef = useRef<(() => void) | null>(null);
   const requestPositionRefresh = useCallback(() => refreshPositionRef.current?.(), []);
   const applyAudioSettings = useEffectEvent(
@@ -317,7 +323,6 @@ export function usePlayerMpvLifecycle({
     let seeking = false;
     let playbackRestarted = false;
     let pendingEof = false;
-    let eofGeneration = 0;
     let lastTimePublishAt = 0;
     let lastBufferedPublishAt = 0;
     let pausedPollGraceUntil = 0;
@@ -342,7 +347,7 @@ export function usePlayerMpvLifecycle({
 
     const clearTransientTimers = () => {
       pendingEof = false;
-      eofGeneration += 1;
+      positionGeneration += 1;
       trackRefreshTimer = clearTimer(trackRefreshTimer);
       if (surfaceRefreshFrame !== null) {
         window.cancelAnimationFrame(surfaceRefreshFrame);
@@ -374,7 +379,6 @@ export function usePlayerMpvLifecycle({
 
     const handleIdleActive = () => {
       if (streamGone() || !idleActive || errorRef.current) return;
-      if (isLoadingNow() && !loadfileSent) return;
 
       const verifiedAt = playbackVerifiedAtRef.current;
       const graceRemaining = IDLE_GRACE_MS - (performance.now() - verifiedAt);
@@ -453,19 +457,20 @@ export function usePlayerMpvLifecycle({
       seekFailed: boolean,
       prematureEof: boolean,
     ) => {
+      const player = getCallbacks();
       const now = performance.now();
-      const seekPending = getCallbacks().isSeekPending();
+      const seekPending = player.isSeekPending();
       if (seekPending) {
         previousNativePosition = null;
       }
       // A pending optimistic seek owns the displayed position — swallow stale pre-seek ticks.
-      if (getCallbacks().observeTimeUpdate(data, now) || seeking) return;
+      if (player.observeTimeUpdate(data, now) || seeking) return;
       if (seekFailed || prematureEof) {
-        const target = getCallbacks().getSeekTarget();
+        const target = player.getSeekTarget();
         if (target && seekFailed) target.failed = true;
         pendingEof = false;
-        eofGeneration += 1;
-        if (target && getCallbacks().retryFailedSeek(target.seconds)) return;
+        positionGeneration += 1;
+        if (target && player.retryFailedSeek(target.seconds)) return;
         if (!errorRef.current)
           setStreamError(
             target
@@ -473,7 +478,7 @@ export function usePlayerMpvLifecycle({
               : 'This stream ended unexpectedly. Retry playback or choose another stream.',
           );
         if (prematureEof)
-          getCallbacks().reportStreamFailure('disconnected', activeStreamUrl, activeStreamKey);
+          player.reportStreamFailure('disconnected', activeStreamUrl, activeStreamKey);
         return;
       }
 
@@ -491,19 +496,18 @@ export function usePlayerMpvLifecycle({
       if (
         playbackRestarted &&
         !isBufferingRef.current &&
-        !getCallbacks().isResumePending() &&
+        !player.isResumePending() &&
         isLoadingNow()
       )
-        getCallbacks().markPlaybackReady();
+        player.markPlaybackReady();
       const previous = previousNativePosition;
       const streamError = recoverableStreamErrorRef.current;
       if (
         generation === positionGeneration &&
-        loadfileSent &&
         isPlayingRef.current &&
         !isBufferingRef.current &&
         !seekPending &&
-        !getCallbacks().isResumePending()
+        !player.isResumePending()
       ) {
         // Seeks and native timeline jumps cannot prove playback.
         if (
@@ -512,8 +516,8 @@ export function usePlayerMpvLifecycle({
           data - previous.time > 0.01 &&
           data - previous.time <= ((now - previous.at) / 1000) * playbackSpeedRef.current + 1
         ) {
-          if (isLoadingNow()) getCallbacks().markPlaybackReady();
-          getCallbacks().markPlaybackVerified();
+          if (isLoadingNow()) player.markPlaybackReady();
+          player.markPlaybackVerified();
         }
         previousNativePosition = { time: data, at: now, streamError };
       } else {
@@ -525,7 +529,7 @@ export function usePlayerMpvLifecycle({
         void saveProgressRef.current?.();
       }
       // Resume needs at most one check per poll.
-      if (getCallbacks().isResumePending()) void getCallbacks().applyResumeIfReady();
+      if (player.isResumePending()) void player.applyResumeIfReady();
     };
 
     // Seconds buffered ahead (seekbar adds live position, clamps on duration); skip publishing when the band hasn't visibly moved.
@@ -546,60 +550,57 @@ export function usePlayerMpvLifecycle({
       }
     };
 
-    const nextPollDelay = () => {
-      if (
-        isLoadingNow() ||
-        seeking ||
-        getCallbacks().isSeekPending() ||
-        getCallbacks().isResumePending() ||
-        pendingEof ||
-        isBufferingRef.current ||
-        performance.now() <= pausedPollGraceUntil
-      ) {
-        return POSITION_POLL_MS;
-      }
-      return !isPlayingRef.current || (document.hidden && playbackVerifiedAtRef.current > 0)
-        ? POSITION_MAINTENANCE_POLL_MS
-        : POSITION_POLL_MS;
-    };
-
-    const shouldPollPosition = () => {
-      if (streamGone() || !loadfileSent || !mpvInitializedRef.current) return false;
+    const positionPollDelay = () => {
+      if (streamGone() || !loadfileSent || !mpvInitializedRef.current) return null;
+      const loading = isLoadingNow();
       if (
         !pendingEof &&
         errorRef.current &&
         !recoverableStreamErrorRef.current &&
         !isResolvingRef.current &&
-        !isLoadingNow()
+        !loading
       )
-        return false;
-      // Idle gate: a paused/EOF stream can't move on its own; grace covers settle ticks and a pending optimistic seek.
-      return (
-        isPlayingRef.current ||
-        isLoadingNow() ||
-        pendingEof ||
+        return null;
+
+      if (
+        loading ||
         seeking ||
+        pendingEof ||
         getCallbacks().isSeekPending() ||
         getCallbacks().isResumePending() ||
         performance.now() <= pausedPollGraceUntil
+      )
+        return POSITION_POLL_MS;
+      if (!isPlayingRef.current) return null;
+      return document.hidden && playbackVerifiedAtRef.current > 0 && !isBufferingRef.current
+        ? POSITION_MAINTENANCE_POLL_MS
+        : POSITION_POLL_MS;
+    };
+
+    const schedulePositionPoll = (elapsed = 0) => {
+      positionPollTimer = clearTimer(positionPollTimer);
+      if (positionPollInFlight) return;
+      const delay = positionPollDelay();
+      if (delay === null) {
+        // Time spent deliberately idle is outside the IPC failure budget.
+        probeFailuresSince = null;
+        return;
+      }
+      positionPollTimer = window.setTimeout(
+        () => {
+          positionPollTimer = null;
+          void pollPlaybackPosition();
+        },
+        Math.max(0, delay - elapsed),
       );
     };
 
-    const schedulePositionPoll = (delay = nextPollDelay()) => {
-      positionPollTimer = clearTimer(positionPollTimer);
-      if (positionPollInFlight || !shouldPollPosition()) return;
-      positionPollTimer = window.setTimeout(() => {
-        positionPollTimer = null;
-        void pollPlaybackPosition();
-      }, delay);
-    };
-
-    const pollPlaybackPosition = async (force = false) => {
+    const pollPlaybackPosition = (force = false) => {
       if (positionPollInFlight) {
         if (force) positionPollRequested = true;
         return;
       }
-      if (!shouldPollPosition()) {
+      if (positionPollDelay() === null) {
         probeFailuresSince = null;
         return;
       }
@@ -608,7 +609,6 @@ export function usePlayerMpvLifecycle({
       const startedAt = performance.now();
       let retryPolling = true;
       const generation = positionGeneration;
-      const eofReadGeneration = eofGeneration;
       const streamError = recoverableStreamErrorRef.current;
       const seekTarget = getCallbacks().getSeekTarget();
       return (async () => {
@@ -632,7 +632,6 @@ export function usePlayerMpvLifecycle({
         if (
           streamGone() ||
           generation !== positionGeneration ||
-          eofReadGeneration !== eofGeneration ||
           seekTarget !== getCallbacks().getSeekTarget() ||
           committedStreamUrlRef.current !== activeStreamUrl ||
           streamError !== recoverableStreamErrorRef.current
@@ -642,7 +641,9 @@ export function usePlayerMpvLifecycle({
         if (typeof timePos === 'number' && Number.isFinite(timePos)) {
           handleTimePos(timePos, nearCompletion, prefetchDue, generation, seekFailed, prematureEof);
         }
-        if (typeof bufferedAhead === 'number') handleBufferedAhead(bufferedAhead);
+        if (typeof bufferedAhead === 'number' && !seeking && !getCallbacks().isSeekPending()) {
+          handleBufferedAhead(bufferedAhead);
+        }
         if (
           pendingEof &&
           eofReached &&
@@ -683,7 +684,7 @@ export function usePlayerMpvLifecycle({
           void pollPlaybackPosition(true);
         } else if (retryPolling) {
           // Keep the normal cadence while leaving no timer running during a slow native read.
-          schedulePositionPoll(Math.max(0, nextPollDelay() - (performance.now() - startedAt)));
+          schedulePositionPoll(performance.now() - startedAt);
         }
       });
     };
@@ -730,8 +731,8 @@ export function usePlayerMpvLifecycle({
               previousNativePosition = null;
               positionGeneration += 1;
               seeking = true;
+              bufferedClock.publish(0);
               pendingEof = false;
-              eofGeneration += 1;
               refreshPositionRef.current?.();
             } else if (event.event === 'playback-restart') {
               previousNativePosition = null;
@@ -765,7 +766,7 @@ export function usePlayerMpvLifecycle({
 
           switch (name) {
             case 'duration':
-              if (typeof data === 'number') {
+              if (typeof data === 'number' && Number.isFinite(data) && data >= 0) {
                 setDuration(data);
                 durationRef.current = data;
                 void getCallbacks().applyResumeIfReady();
@@ -801,13 +802,13 @@ export function usePlayerMpvLifecycle({
             case 'eof-reached':
               if (data === false) {
                 pendingEof = false;
-                eofGeneration += 1;
+                positionGeneration += 1;
                 getCallbacks().onEndedChange(false);
                 break;
               }
               if (data === true) {
                 pendingEof = true;
-                eofGeneration += 1;
+                positionGeneration += 1;
                 refreshPositionRef.current?.();
               }
               break;
@@ -915,14 +916,9 @@ export function usePlayerMpvLifecycle({
         isPlayingRef.current = false;
         setIsPlaying(false);
         setMpvSurfaceReady(false);
-        await mpvDestroy().then(
-          () => {
-            nativeInstanceActiveRef.current = false;
-          },
-          () => {
-            if (isDev) console.warn('[player] mpv init-failure destroy best-effort failed');
-          },
-        );
+        await destroyInstance().catch(() => {
+          if (isDev) console.warn('[player] mpv init-failure destroy best-effort failed');
+        });
         if (cancelled) return;
         if (mountedRef.current) {
           setError(`Failed to initialize player: ${getErrorMessage(error)}`);
@@ -956,12 +952,11 @@ export function usePlayerMpvLifecycle({
   useEffect(() => {
     return () => {
       if (!nativeInstanceActiveRef.current) return;
-      nativeInstanceActiveRef.current = false;
-      void enqueuePlayerLifecycle(mpvDestroy).catch(() => {
+      void enqueuePlayerLifecycle(destroyInstance).catch(() => {
         if (isDev) console.warn('[player] mpv unmount destroy best-effort failed');
       });
     };
-  }, [isDev]);
+  }, [destroyInstance, isDev]);
 
   return { isBuffering, nextEpisodePrefetchDue };
 }

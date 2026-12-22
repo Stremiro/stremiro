@@ -185,7 +185,7 @@ function canMorphToDetails(): boolean {
   );
 }
 
-/** Opens details while the clicked hover card or artwork expands seamlessly into the details hero. */
+/** Opens details while the clicked artwork expands seamlessly into the details backdrop. */
 export function navigateToDetailsMorph(
   event: ReactMouseEvent<HTMLAnchorElement>,
   to: To,

@@ -165,6 +165,7 @@ fn failed_range_seek_is_not_natural_completion() {
             read_playback_position(120.0, target, true, |name, format| match (name, format) {
                 ("time-pos", "double") => Some(json!(position)),
                 ("eof-reached", "flag") => Some(json!(eof)),
+                ("seeking", "flag") => Some(json!(0)),
                 ("core-idle", "flag") => Some(json!(eof)),
                 _ => None,
             });
@@ -178,14 +179,15 @@ fn failed_range_seek_is_not_natural_completion() {
 #[test]
 fn eof_verdicts_wait_for_seek_settlement() {
     for (check_eof, seeking, idle) in [
-        (false, false, true),
-        (true, true, true),
-        (true, false, false),
+        (false, Some(false), true),
+        (true, Some(true), true),
+        (true, None, true),
+        (true, Some(false), false),
     ] {
         let probe = read_playback_position(120.0, Some(10.0), check_eof, |name, _| match name {
             "time-pos" => Some(json!(120.0)),
             "eof-reached" => Some(json!(true)),
-            "seeking" => Some(json!(seeking)),
+            "seeking" => seeking.map(Value::Bool),
             "core-idle" => Some(json!(idle)),
             _ => None,
         });
@@ -212,6 +214,7 @@ fn premature_eof_is_a_stream_failure_instead_of_completion() {
         let probe = read_playback_position(duration, None, true, |name, _| match name {
             "time-pos" => Some(json!(position)),
             "eof-reached" => Some(json!(eof)),
+            "seeking" => Some(json!(false)),
             "core-idle" => Some(json!(eof)),
             _ => None,
         });
@@ -543,12 +546,12 @@ fn newer_mute_intent_revokes_pending_unmute_but_never_suppresses_muting() {
 }
 
 #[test]
-fn property_batch_preserves_order_and_continues_after_native_failure() {
+fn audio_presets_clamp_delay_and_restrict_filters() {
     assert!(mpv_audio_properties(None, None).is_empty());
     for (delay, expected) in [(-9.0, -5.0), (0.26, 0.3), (9.0, 5.0), (f64::NAN, 0.0)] {
         assert_eq!(
             mpv_audio_properties(Some(delay), None),
-            vec![("audio-delay".to_string(), json!(expected))]
+            [("audio-delay", json!(expected))]
         );
     }
     for (enabled, filter) in [
@@ -557,9 +560,16 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
     ] {
         assert_eq!(
             mpv_audio_properties(None, Some(enabled)),
-            vec![("af".to_string(), json!(filter))]
+            [("af", json!(filter))]
         );
     }
+    assert!(
+        validate_mpv_properties(&[("af".to_string(), json!("lavfi=[amovie=secret]"))]).is_err()
+    );
+}
+
+#[test]
+fn subtitle_presets_keep_stored_tokens_and_native_values() {
     let stock = mpv_subtitle_appearance_properties(
         SubtitleFont::Default,
         SubtitleColor::White,
@@ -580,8 +590,10 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
             ("sub-shadow-offset", json!(0.0)),
             ("sub-back-color", json!("#AF000000")),
         ]
-        .map(|(name, value)| (name.to_string(), value))
     );
+    assert!(stock
+        .iter()
+        .all(|(name, _)| !MPV_SETTABLE_PROPERTIES.contains(name)));
     for (font, stored, family) in [
         (SubtitleFont::Modern, "modern", "Segoe UI Variable Text"),
         (
@@ -605,7 +617,7 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
             false,
             false,
         );
-        assert_eq!(properties[1], ("sub-font".to_string(), json!(family)));
+        assert_eq!(properties[1], ("sub-font", json!(family)));
     }
     // Retired tokens alias onto a surviving face instead of resetting to Default.
     for (retired, expected) in [
@@ -626,6 +638,9 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
         (SubtitleColor::Lavender, "lavender", "#FFE3D5FF"),
         (SubtitleColor::Mint, "mint", "#FFC4F0D9"),
         (SubtitleColor::Amber, "amber", "#FFFFD89B"),
+        (SubtitleColor::Yellow, "yellow", "#FFFFE000"),
+        (SubtitleColor::Red, "red", "#FFFF5147"),
+        (SubtitleColor::Pink, "pink", "#FFFF7AC6"),
     ] {
         assert_eq!(serde_json::to_value(color).unwrap(), json!(stored));
         let properties = mpv_subtitle_appearance_properties(
@@ -635,89 +650,56 @@ fn property_batch_preserves_order_and_continues_after_native_failure() {
             false,
             false,
         );
-        assert_eq!(properties[2], ("sub-color".to_string(), json!(hex)));
+        assert_eq!(properties[2], ("sub-color", json!(hex)));
     }
-    for ((font, color, edge, bold, italic), changed) in [
+    for (edge, border, outline, shadow, back) in [
         (
-            (
-                SubtitleFont::Mono,
-                SubtitleColor::Yellow,
-                SubtitleEdge::Outline,
-                false,
-                false,
-            ),
-            ["sub-font", "sub-color"].as_slice(),
+            SubtitleEdge::None,
+            "outline-and-shadow",
+            0.0,
+            0.0,
+            "#AF000000",
         ),
         (
-            (
-                SubtitleFont::Rounded,
-                SubtitleColor::Red,
-                SubtitleEdge::Outline,
-                true,
-                true,
-            ),
-            &["sub-font", "sub-color", "sub-bold", "sub-italic"],
+            SubtitleEdge::Thick,
+            "outline-and-shadow",
+            3.0,
+            0.0,
+            "#AF000000",
         ),
         (
-            (
-                SubtitleFont::Classic,
-                SubtitleColor::Pink,
-                SubtitleEdge::Outline,
-                false,
-                false,
-            ),
-            &["sub-font", "sub-color"],
+            SubtitleEdge::Shadow,
+            "outline-and-shadow",
+            0.6,
+            2.5,
+            "#E6000000",
         ),
-        (
-            (
-                SubtitleFont::Default,
-                SubtitleColor::White,
-                SubtitleEdge::None,
-                false,
-                false,
-            ),
-            &["sub-outline-size"],
-        ),
-        (
-            (
-                SubtitleFont::Default,
-                SubtitleColor::White,
-                SubtitleEdge::Shadow,
-                false,
-                false,
-            ),
-            &["sub-outline-size", "sub-shadow-offset", "sub-back-color"],
-        ),
-        (
-            (
-                SubtitleFont::Serif,
-                SubtitleColor::White,
-                SubtitleEdge::Box,
-                false,
-                false,
-            ),
-            &[
-                "sub-font",
-                "sub-border-style",
-                "sub-outline-size",
-                "sub-shadow-offset",
-                "sub-back-color",
-            ],
-        ),
+        (SubtitleEdge::Box, "background-box", 0.0, 4.0, "#B3000000"),
     ] {
-        let properties = mpv_subtitle_appearance_properties(font, color, edge, bold, italic);
-        let differing = properties
-            .iter()
-            .zip(&stock)
-            .filter(|(property, stock)| property != stock)
-            .map(|((name, _), _)| name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(differing, changed);
-        assert!(validate_mpv_properties(&properties).is_err());
+        let props = mpv_subtitle_appearance_properties(
+            SubtitleFont::Default,
+            SubtitleColor::White,
+            edge,
+            true,
+            true,
+        );
+        assert_eq!(&props[..3], &stock[..3]);
+        assert_eq!(
+            &props[3..],
+            &[
+                ("sub-bold", json!("yes")),
+                ("sub-italic", json!("yes")),
+                ("sub-border-style", json!(border)),
+                ("sub-outline-size", json!(outline)),
+                ("sub-shadow-offset", json!(shadow)),
+                ("sub-back-color", json!(back)),
+            ]
+        );
     }
-    assert!(
-        validate_mpv_properties(&[("af".to_string(), json!("lavfi=[amovie=secret]"))]).is_err()
-    );
+}
+
+#[test]
+fn property_batch_preserves_order_and_continues_after_native_failure() {
     let properties = vec![
         ("sub-delay".to_string(), json!(0.2)),
         ("sub-pos".to_string(), json!(90)),
@@ -847,4 +829,55 @@ fn reused_mpv_reset_properties_restore_stock_defaults_and_language_preferences()
     assert_eq!(off_map.get("alang"), Some(&json!("")));
     assert_eq!(off_map.get("slang"), Some(&json!("")));
     assert_eq!(off_map.get("subs-fallback"), Some(&json!("default")));
+}
+
+#[test]
+fn numeric_property_ranges_apply_to_batches() {
+    for (name, valid, invalid) in [
+        ("volume", [0.0, 75.5, 100.0], [-0.01, 100.01]),
+        ("speed", [0.25, 1.0, 4.0], [0.24, 4.01]),
+    ] {
+        for number in valid {
+            for value in [Value::from(number), Value::String(number.to_string())] {
+                assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_ok());
+            }
+        }
+        let invalid_values = invalid
+            .into_iter()
+            .flat_map(|number| [Value::from(number), Value::String(number.to_string())])
+            .chain(["NaN", "inf", "-inf", "1e999", "yes", ""].map(Value::from))
+            .chain([Value::Bool(true), Value::Null]);
+        for value in invalid_values {
+            assert!(validate_mpv_properties(&[(name.to_string(), value)]).is_err());
+        }
+    }
+}
+
+#[test]
+fn classify_playback_active_distinguishes_missing_instance_idle_paused_and_errors() {
+    assert_eq!(
+        classify_playback_active(|_| Err(MpvError::InstanceNotFound("main".into()))),
+        Ok(false)
+    );
+    assert_eq!(
+        classify_playback_active(|name| match name {
+            "pause" => Ok(Value::Bool(true)),
+            _ => unreachable!("idle-active should not be queried while paused"),
+        }),
+        Ok(false)
+    );
+    for (idle, active) in [(Some(true), false), (Some(false), true), (None, false)] {
+        let result = classify_playback_active(|name| match name {
+            "pause" => Ok(json!(0)),
+            "idle-active" => idle
+                .map(Value::Bool)
+                .ok_or_else(|| MpvError::InstanceNotFound("main".into())),
+            _ => unreachable!(),
+        });
+        assert_eq!(result, Ok(active));
+    }
+    assert!(
+        classify_playback_active(|_| Err(MpvError::InvalidConfig("transient".into()))).is_err(),
+        "unexpected mpv errors must bubble up so is_playback_active fails safe"
+    );
 }

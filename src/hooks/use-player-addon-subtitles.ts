@@ -131,32 +131,28 @@ export function usePlayerAddonSubtitles({
     if (automatic) autoLoadedLanguageRef.current = autoLoadLanguage;
     const subtitleKey = subtitle.selectionKey;
     const epoch = subtitleSessionEpochRef.current;
-    let selected = false;
     setAddonSubtitleLoadingId(subtitleKey);
+    let selected = false;
+    let failure: unknown;
     try {
-      // The controller owns track reuse and preferences; Rust owns download and native confirmation.
       selected = await selectAddonSubtitle(subtitle, { automatic });
-      if (!mountedRef.current || epoch !== subtitleSessionEpochRef.current) return;
-      if (!selected) {
-        if (!automatic) toast.error('Failed to load addon subtitle');
-        return false;
-      }
-      setPickedAddonSubtitleId(subtitleKey);
-      if (!automatic) announce(`Subtitles: ${nonBlank(subtitle.label) || 'External'}`, 'subtitles');
-      return true;
     } catch (error) {
-      if (!mountedRef.current || epoch !== subtitleSessionEpochRef.current) return;
-      if (!automatic) {
-        toast.error('Failed to load addon subtitle', { description: getErrorMessage(error) });
-      }
-      return false;
-    } finally {
-      if (mountedRef.current && epoch === subtitleSessionEpochRef.current) {
-        if (automatic && !selected) autoLoadedLanguageRef.current = null;
-        subtitleLoadingRef.current = false;
-        setAddonSubtitleLoadingId(null);
-      }
+      failure = error;
     }
+    if (!mountedRef.current || epoch !== subtitleSessionEpochRef.current) return;
+    subtitleLoadingRef.current = false;
+    setAddonSubtitleLoadingId(null);
+    if (!selected) {
+      if (automatic) autoLoadedLanguageRef.current = null;
+      else
+        toast.error('Failed to load addon subtitle', {
+          description: failure === undefined ? undefined : getErrorMessage(failure),
+        });
+      return false;
+    }
+    setPickedAddonSubtitleId(subtitleKey);
+    if (!automatic) announce(`Subtitles: ${nonBlank(subtitle.label) || 'External'}`, 'subtitles');
+    return true;
   };
 
   // A manual pick clears `autoLoadLanguage`, so a late resolution never overrides it.
@@ -185,37 +181,32 @@ export function usePlayerAddonSubtitles({
     const language = autoLoadLanguage;
     const subtitles = loadedAddonSubtitles;
     const stillCurrent = () => !cancelled && epoch === subtitleSessionEpochRef.current;
-    const markExhausted = () => {
-      if (stillCurrent()) exhaustedAutoLoadRef.current = { language, subtitles };
-    };
-    let candidates = subtitles.map((subtitle, index) => ({
+    const candidates = subtitles.map((subtitle, index) => ({
       id: index,
       lang: subtitle.lang,
       title: subtitle.label,
     }));
-    const tryPreferredSubtitle = async (attemptsLeft: number): Promise<void> => {
-      if (!stillCurrent() || !candidates.length || autoLoadedLanguageRef.current === language) {
-        return;
+    const tryPreferredSubtitle = async () => {
+      const { matchedTrackId, alternativeTrackIds = [] } = await api.resolvePreferredTrackSelection(
+        candidates,
+        language,
+        undefined,
+        true,
+      );
+      if (!stillCurrent() || autoLoadedLanguageRef.current === language) return;
+      const attempted = new Set<string>();
+      for (const trackId of [matchedTrackId, ...alternativeTrackIds]) {
+        const subtitle = trackId === undefined ? undefined : subtitles[trackId];
+        if (!subtitle || attempted.has(subtitle.url)) continue;
+        attempted.add(subtitle.url);
+        // eslint-disable-next-line no-await-in-loop -- Only a failed selection may start the next download.
+        const selected = await selectAutoLoadedSubtitle(subtitle, activeStreamLoadKey, language);
+        if (!stillCurrent() || selected !== false) return;
+        if (attempted.size === MAX_AUTO_SUBTITLE_ATTEMPTS) break;
       }
-      const { matchedTrackId } = await api.resolvePreferredTrackSelection(candidates, language);
-      const subtitle = matchedTrackId === undefined ? undefined : subtitles[matchedTrackId];
-      if (!stillCurrent()) return;
-      if (!subtitle) {
-        markExhausted();
-        return;
-      }
-      const selected = await selectAutoLoadedSubtitle(subtitle, activeStreamLoadKey, language);
-      if (selected === false && attemptsLeft > 1) {
-        candidates = candidates.filter(
-          (candidate) => subtitles[candidate.id]?.url !== subtitle.url,
-        );
-        if (candidates.length) await tryPreferredSubtitle(attemptsLeft - 1);
-        else markExhausted();
-      } else if (selected === false) {
-        markExhausted();
-      }
+      exhaustedAutoLoadRef.current = { language, subtitles };
     };
-    void tryPreferredSubtitle(MAX_AUTO_SUBTITLE_ATTEMPTS).catch(() => undefined);
+    void tryPreferredSubtitle().catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -241,7 +232,7 @@ export function usePlayerAddonSubtitles({
   if (selectedExternal) {
     for (const subtitle of addonSubtitles) {
       if (!isExternalSubtitleTrack(selectedExternal, subtitle)) continue;
-      activeAddonSubtitleId ??= subtitle.selectionKey;
+      if (activeAddonSubtitleId === null) activeAddonSubtitleId = subtitle.selectionKey;
       if (subtitle.selectionKey === pickedAddonSubtitleId) {
         activeAddonSubtitleId = pickedAddonSubtitleId;
         break;

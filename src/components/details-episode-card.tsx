@@ -7,8 +7,7 @@ import { WatchProgressStrip } from '@/components/watch-progress-strip';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import { useInlineMenu } from '@/hooks/use-inline-menu';
 import { copyText } from '@/lib/notify';
-import { warmStreamSelectorChunk } from '@/lib/route-chunks';
-import { formatAirDate, parseLocalScheduleDate, SHORT_DATE_FORMATTER } from '@/lib/schedule-dates';
+import { formatAirDate, parseScheduleDay, SHORT_DATE_FORMATTER } from '@/lib/schedule-dates';
 import { cn, formatSeasonEpisode, getEpisodeTitle } from '@/lib/utils';
 
 export type EpisodeEmphasis = 'resume' | 'next' | null;
@@ -17,7 +16,8 @@ const EMPHASIS_LABELS = { resume: 'Resume', next: 'Up next' } as const;
 
 interface EpisodeCardProps {
   episode: Episode;
-  localDay: Date;
+  artworkThumbnail?: string;
+  localDay: Temporal.PlainDate;
   emphasis: EpisodeEmphasis;
   isSpoiler: boolean;
   isWatched: boolean;
@@ -37,6 +37,7 @@ interface EpisodeCardProps {
 
 export function EpisodeCard({
   episode,
+  artworkThumbnail,
   localDay,
   emphasis,
   isSpoiler,
@@ -53,7 +54,7 @@ export function EpisodeCard({
   onToggleWatched,
   onMarkWatchedThrough,
 }: EpisodeCardProps) {
-  const [thumbnail, onThumbnailError] = useFailedSrc(episode.thumbnail);
+  const [thumbnail, onThumbnailError] = useFailedSrc(artworkThumbnail ?? episode.thumbnail);
   const descriptionId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const menu = useInlineMenu({
@@ -67,7 +68,7 @@ export function EpisodeCard({
     : episode.overview?.trim() || null;
   const title = getEpisodeTitle(isSpoiler ? undefined : episode.title, episode.episode);
   const coordinates = formatSeasonEpisode(episode.season, episode.episode);
-  const releaseDate = !isAired ? parseLocalScheduleDate(episode.releaseDate) : null;
+  const releaseDate = !isAired ? parseScheduleDay(episode.releaseDate) : null;
   const releaseLabel = isAired
     ? formatAirDate(episode.releaseDate, localDay)
     : releaseDate
@@ -82,8 +83,6 @@ export function EpisodeCard({
         ref={resumeRef}
         data-episode-season={episode.season}
         data-episode-number={episode.episode}
-        onPointerEnter={warmStreamSelectorChunk}
-        onFocus={warmStreamSelectorChunk}
         onClick={() => onPlay(episode)}
         aria-label={watchButtonLabel}
         aria-describedby={description ? descriptionId : undefined}

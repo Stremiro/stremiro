@@ -71,7 +71,7 @@ export function WatchProgressCard({
         isEpisodeRow && !item.is_watched
           ? () => {
               if (!episodeWatchedPending) {
-                setEpisodesWatched({ episodes: [{ id: '', season, episode }], watched: true });
+                setEpisodesWatched({ episodes: [{ season, episode }], watched: true });
               }
             }
           : undefined

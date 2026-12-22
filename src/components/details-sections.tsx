@@ -1,4 +1,5 @@
-import { type ComponentProps, type ReactNode, useEffect, useRef, useState } from 'react';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { CalendarClock, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router';
 import { toast } from 'sonner';
@@ -9,17 +10,10 @@ import {
   useHorizontalDragScroll,
   useScrollEdgeIndicators,
 } from '@/hooks/use-scroll-edge-indicators';
-import {
-  api,
-  getErrorMessage,
-  type MediaDetails,
-  type NextAiringEpisode,
-  type TitleCredits,
-} from '@/lib/api';
+import type { MediaDetails, NextAiringEpisode, TitleCredits } from '@/lib/api';
 import { isTauriDesktopRuntime } from '@/lib/app-updater';
 import { cn, scrollBehavior } from '@/lib/utils';
 
-// Link validation re-reads the cached credits, so it must use the query's media type.
 export const creditsMediaType = ({ type, isAnime }: Pick<MediaDetails, 'type' | 'isAnime'>) =>
   type !== 'movie' && isAnime ? 'anime' : type;
 
@@ -34,26 +28,17 @@ function CreditLink({ name }: { name: string }) {
   );
 }
 
-function ExternalLink({
-  item,
-  href,
-  onClick,
-  children,
-  ...props
-}: ComponentProps<'a'> & { href: string; item: MediaDetails }) {
+function AttributionLink({ href, children }: { href: string; children: ReactNode }) {
   return (
     <a
-      {...props}
+      className={SOURCE_LINK_CLASS}
       href={href}
       target='_blank'
       rel='noopener noreferrer'
       onClick={(event) => {
-        onClick?.(event);
         if (event.defaultPrevented || !isTauriDesktopRuntime()) return;
         event.preventDefault();
-        void api
-          .openTitleCreditsLink(creditsMediaType(item), item.id, item.imdbId, href)
-          .catch((error) => toast.error(getErrorMessage(error)));
+        void openUrl(href).catch(() => toast.error('Could not open this link in your browser.'));
       }}
     >
       {children}
@@ -231,22 +216,14 @@ export function DetailsSections({
           Data:
           {data.source === 'tvmaze' ? (
             <>
-              <ExternalLink item={item} href='https://www.tvmaze.com' className={SOURCE_LINK_CLASS}>
-                TVmaze
-              </ExternalLink>
+              <AttributionLink href='https://www.tvmaze.com'>TVmaze</AttributionLink>
               <span aria-hidden='true'>&middot;</span>
-              <ExternalLink
-                item={item}
-                href='https://creativecommons.org/licenses/by-sa/4.0/'
-                className={SOURCE_LINK_CLASS}
-              >
+              <AttributionLink href='https://creativecommons.org/licenses/by-sa/4.0/'>
                 CC BY-SA
-              </ExternalLink>
+              </AttributionLink>
             </>
           ) : (
-            <ExternalLink item={item} href='https://anilist.co' className={SOURCE_LINK_CLASS}>
-              AniList
-            </ExternalLink>
+            <AttributionLink href='https://anilist.co'>AniList</AttributionLink>
           )}
         </p>
       )}

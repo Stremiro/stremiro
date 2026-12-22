@@ -16,13 +16,15 @@ import {
   type RefObject,
   lazy,
   Suspense,
+  useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { useSearchParams } from 'react-router';
+import { useLocation, useSearchParams } from 'react-router';
 import { ACCENT_PRESET_LABELS } from '@/components/accent-controls';
 import { SearchInput } from '@/components/ui/search-input';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -511,6 +513,7 @@ function SettingsSearchResults({
 
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { key: locationKey, state } = useLocation();
   const { currentVersion, isUpdateAvailable } = useAppUpdater({ includeCurrentVersion: true });
   const activeSection = resolveSection(searchParams.get(SETTINGS_SECTION_QUERY_PARAM));
   const active = activeSection.id;
@@ -518,7 +521,8 @@ export function Settings() {
   const shownSection = useDeferredValue(activeSection);
   const ActiveSection = shownSection.component;
   const [query, setQuery] = useState('');
-  const [searchTarget, setSearchTarget] = useState<SearchTarget | null>(null);
+  const searchTarget = (state as { settingsSearchTarget?: SearchTarget } | null)
+    ?.settingsSearchTarget;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const firstSearchMatchRef = useRef<SettingsSearchItem | null>(null);
   const sectionRef = useRef<HTMLDivElement>(null);
@@ -548,16 +552,18 @@ export function Settings() {
   useFindShortcut(() => searchInputRef.current);
 
   // Same-path replaces are skipped by the route scroll manager — land at top.
-  const resetSectionScroll = () => {
+  const resetSectionScroll = useCallback(() => {
     sectionRef.current?.scrollTo({ top: 0 });
     if (window.scrollY > 0) window.scrollTo(0, 0);
-  };
+  }, []);
 
-  const handleSectionChange = (sectionId: SectionId) => {
-    if (sectionId === active && !query && !searchTarget) return;
+  useLayoutEffect(() => {
     setQuery('');
-    setSearchTarget(null);
     resetSectionScroll();
+  }, [locationKey, resetSectionScroll]);
+
+  const handleSectionChange = (sectionId: SectionId, targetId?: string) => {
+    if (sectionId === active && !query && !searchTarget && !targetId) return;
     setSearchParams(
       (currentParams) => {
         const nextParams = new URLSearchParams(currentParams);
@@ -570,7 +576,10 @@ export function Settings() {
 
         return nextParams;
       },
-      { replace: true },
+      {
+        replace: true,
+        state: targetId ? { settingsSearchTarget: { sectionId, id: targetId } } : null,
+      },
     );
   };
 
@@ -584,9 +593,9 @@ export function Settings() {
   };
 
   const openSearchResult = (result: (typeof SEARCH_ITEMS)[number]) => {
-    handleSectionChange(result.section.id);
-    if (result.target) setSearchTarget({ sectionId: result.section.id, id: result.target });
-    else window.requestAnimationFrame(() => sectionRef.current?.focus({ preventScroll: true }));
+    handleSectionChange(result.section.id, result.target);
+    if (!result.target)
+      window.requestAnimationFrame(() => sectionRef.current?.focus({ preventScroll: true }));
   };
 
   return (
@@ -722,6 +731,7 @@ export function Settings() {
               WebView2, reading as a blur on every tab swap. */}
           <div
             ref={sectionRef}
+            data-settings-scroll
             tabIndex={-1}
             aria-label={isSearching ? 'Settings search results' : `${shownSection.label} settings`}
             role='region'

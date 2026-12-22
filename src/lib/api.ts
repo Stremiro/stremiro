@@ -30,21 +30,24 @@ export interface MediaItem {
   type: 'movie' | 'series' | (string & {});
 }
 
-export interface Episode {
-  id: string;
-  title?: string;
+export interface EpisodeCoordinates {
   season: number;
   episode: number;
+}
+
+export interface Episode extends EpisodeCoordinates {
+  id: string;
+  title?: string;
   /** Backend-normalized local air day (`YYYY-MM-DD`). */
   releaseDate?: string;
   overview?: string;
   thumbnail?: string;
   /** Backend-normalized playback lookup ID for this episode. */
-  streamLookupId?: string;
+  streamLookupId: string;
   /** Backend-normalized source season for stream resolution. */
-  streamSeason?: number;
+  streamSeason: number;
   /** Backend-normalized source episode for stream resolution. */
-  streamEpisode?: number;
+  streamEpisode: number;
 }
 
 /** Pack picker row from Rust; `index` points into the submitted episode list. */
@@ -64,6 +67,7 @@ export interface UnairedEpisodesRequest {
 
 interface MediaSeason {
   number: number;
+  startIndex: number;
   episodeCount: number;
 }
 
@@ -81,6 +85,7 @@ export interface MediaDetails extends MediaItem {
   /** Backend-ordered by (season, episode); coordinate ties preserve addon
       order. */
   episodes?: Episode[];
+  episodeArtwork?: { imdbId: string; candidates: number[] };
   /** Backend summary of `episodes`' sorted season runs; absent iff
       `episodes` is (card payloads drop both). */
   seasons?: MediaSeason[];
@@ -274,9 +279,10 @@ export interface StreamSelectorStats {
   playableCount: number;
   p2pCount: number;
   cachedCount: number;
+  totalBatchCount: number;
   batchCount: number;
   episodeLikeCount: number;
-  sourceHealth: { degraded: number; offline: number; pending: number };
+  sourceHealth: { returned: number; degraded: number; offline: number; pending: number };
 }
 
 export interface StreamSelectorData {
@@ -640,6 +646,7 @@ export interface TrackLanguageCandidate {
 export interface TrackLanguageSelectionResolution {
   selectedMatches: boolean;
   matchedTrackId?: number;
+  alternativeTrackIds?: number[];
 }
 
 export interface SearchCatalogContinuation {
@@ -821,33 +828,15 @@ interface TitlePerson {
   voiceActor?: string;
 }
 
-/** Optional title facts; absent fields are simply omitted by the backend. */
-interface TitleFacts {
-  network?: string;
-  studio?: string;
-  status?: string;
-  schedule?: string;
-  format?: string;
-  runtimeMinutes?: number;
-}
-
 /** Next airing episode for currently-airing anime. */
 export interface NextAiringEpisode {
   episode: number;
   airingAt: number;
 }
 
-/** Provider streaming link; first valid URL per site only. */
-interface StreamingLink {
-  site: string;
-  url: string;
-}
-
 /** Credits payload from `get_title_credits`; empty shape on a definitive miss. */
 export interface TitleCredits {
   source?: 'tvmaze' | 'anilist';
   people: TitlePerson[];
-  facts: TitleFacts;
   nextAiringEpisode?: NextAiringEpisode;
-  streamingLinks: StreamingLink[];
 }

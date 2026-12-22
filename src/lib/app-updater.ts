@@ -158,6 +158,22 @@ export async function getAppReleaseNotes(version: string): Promise<AppUpdateHand
   return invoke<AppUpdateHandle | null>('get_app_release_notes', { version });
 }
 
+async function fetchAppUpdate() {
+  const update = await invoke<AppUpdateHandle | null>('check_for_app_update');
+  if (update && notifiedVersions.has(update.version)) update.notificationEligible = false;
+  return update;
+}
+
+function retryCheckOnReconnect(error: unknown) {
+  return (
+    !navigator.onLine ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'retryOnReconnect' in error &&
+      error.retryOnReconnect === true)
+  );
+}
+
 export async function runAppUpdateCheck(queryClient: QueryClient): Promise<AppUpdateHandle | null> {
   if (!supportsAppUpdates()) {
     writeAppUpdateState(queryClient, () => getInitialAppUpdateState());
@@ -180,8 +196,7 @@ export async function runAppUpdateCheck(queryClient: QueryClient): Promise<AppUp
 
   activeCheckPromise = (async () => {
     try {
-      const update = await invoke<AppUpdateHandle | null>('check_for_app_update');
-      if (update && notifiedVersions.has(update.version)) update.notificationEligible = false;
+      const update = await fetchAppUpdate();
 
       // A late check must not stomp an in-progress install's status/progress/handle.
       writeAppUpdateState(
@@ -205,12 +220,7 @@ export async function runAppUpdateCheck(queryClient: QueryClient): Promise<AppUp
           lastCheckedAt: Date.now(),
           errorMessage: message,
           errorOperation: 'check',
-          retryOnReconnect:
-            !navigator.onLine ||
-            (typeof error === 'object' &&
-              error !== null &&
-              'retryOnReconnect' in error &&
-              error.retryOnReconnect === true),
+          retryOnReconnect: retryCheckOnReconnect(error),
         }),
         true,
       );
@@ -278,14 +288,11 @@ export async function runAppUpdateInstall(
     } catch (error) {
       const message = getErrorMessage(error);
       let recoveredUpdate: AppUpdateHandle | null = null;
-
+      let retryOnReconnect = false;
       try {
-        recoveredUpdate = await invoke<AppUpdateHandle | null>('check_for_app_update');
-        if (recoveredUpdate && notifiedVersions.has(recoveredUpdate.version)) {
-          recoveredUpdate.notificationEligible = false;
-        }
-      } catch {
-        recoveredUpdate = null;
+        recoveredUpdate = await fetchAppUpdate();
+      } catch (checkError) {
+        retryOnReconnect = retryCheckOnReconnect(checkError);
       }
 
       // A failed install consumes the backend handle — only a fresh recovery check can re-arm retry.
@@ -295,6 +302,7 @@ export async function runAppUpdateInstall(
         lastCheckedAt: Date.now(),
         errorMessage: message,
         errorOperation: 'install',
+        retryOnReconnect,
       });
 
       throw error;

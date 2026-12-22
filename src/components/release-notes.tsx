@@ -1,15 +1,6 @@
 import type { ReleaseNoteBlock } from '@/lib/app-updater';
-import { cn } from '@/lib/utils';
 
-/** Structured render of a GitHub release body: heading eyebrows, dotted
-    bullets, and plain paragraphs — replaces raw whitespace-pre-wrap dumps. */
-export function ReleaseNotes({
-  notes,
-  className,
-}: {
-  notes?: readonly ReleaseNoteBlock[] | null;
-  className?: string;
-}) {
+export function ReleaseNotes({ notes }: { notes?: readonly ReleaseNoteBlock[] | null }) {
   if (!notes?.length) {
     return (
       <p className='text-[13px] leading-relaxed text-zinc-500'>
@@ -19,7 +10,7 @@ export function ReleaseNotes({
   }
 
   return (
-    <div className={cn('space-y-2', className)}>
+    <div className='space-y-2'>
       {notes.map((block) =>
         block.kind === 'heading' ? (
           <p

@@ -1,14 +1,13 @@
 use log::{error, info, trace, warn};
 use once_cell::sync::OnceCell;
 use raw_window_handle::HasWindowHandle;
-use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::NonNull;
 use std::sync::{mpsc, Arc, Mutex};
 use tauri::Emitter;
-use tauri::{plugin::PluginApi, AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 #[cfg(windows)]
 use libloading::os::windows::{
@@ -27,16 +26,12 @@ use crate::Result;
 /// receives malformed input, so the whole init payload is checked before the
 /// FFI call. Semantic validity (real mpv option names) is the caller's
 /// responsibility.
-fn valid_mpv_option_name(name: &str) -> bool {
-    let mut chars = name.chars();
+fn valid_mpv_name(name: &str, allow_path: bool) -> bool {
+    let mut chars = name.bytes();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-fn valid_observed_property_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
+        && chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') || (allow_path && c == b'/')
+        })
 }
 
 /// Property formats the wrapper accepts for observation.
@@ -44,14 +39,15 @@ const OBSERVED_PROPERTY_FORMATS: &[&str] = &["string", "flag", "int64", "double"
 
 fn decode_response(wrapper: &LibmpvWrapper, pointer: NonNull<c_char>) -> Result<FfiResponse> {
     // The wrapper returns an owned, nul-terminated JSON buffer. Decode to owned data before freeing it.
-    let response = serde_json::from_str(&unsafe { CStr::from_ptr(pointer.as_ptr()) }.to_string_lossy());
+    let response =
+        serde_json::from_str(&unsafe { CStr::from_ptr(pointer.as_ptr()) }.to_string_lossy());
     unsafe { wrapper.mpv_wrapper_free(pointer.as_ptr()) };
     Ok(response?)
 }
 
 pub fn validate_mpv_config(mpv_config: &MpvConfig) -> Result<()> {
     for (name, value) in &mpv_config.initial_options {
-        if !valid_mpv_option_name(name) {
+        if !valid_mpv_name(name, false) {
             return Err(Error::InvalidConfig(format!(
                 "invalid option name '{name}'"
             )));
@@ -68,7 +64,7 @@ pub fn validate_mpv_config(mpv_config: &MpvConfig) -> Result<()> {
         }
     }
     for (name, format) in &mpv_config.observed_properties {
-        if !valid_observed_property_name(name) {
+        if !valid_mpv_name(name, true) {
             return Err(Error::InvalidConfig(format!(
                 "invalid observed property name '{name}'"
             )));
@@ -82,22 +78,9 @@ pub fn validate_mpv_config(mpv_config: &MpvConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn init<R: Runtime, C: DeserializeOwned>(
-    app: &AppHandle<R>,
-    _api: PluginApi<R, C>,
-) -> crate::Result<Mpv<R>> {
-    info!("Plugin registered.");
-    let mpv = Mpv {
-        app: app.clone(),
-        instances: Mutex::new(HashMap::new()),
-        libraries: OnceCell::new(),
-    };
-    Ok(mpv)
-}
-
 pub struct Mpv<R: Runtime> {
     app: AppHandle<R>,
-    pub instances: Mutex<HashMap<String, MpvInstance>>,
+    instances: Mutex<HashMap<String, MpvInstance>>,
     libraries: OnceCell<Arc<MpvLibraries>>,
 }
 
@@ -171,8 +154,12 @@ fn forward_events(
 }
 
 impl<R: Runtime> Mpv<R> {
-    pub fn init(&self, mpv_config: MpvConfig, window_label: &str) -> Result<String> {
-        self.init_wid_mode(mpv_config, window_label)
+    pub(super) fn new(app: &AppHandle<R>) -> Self {
+        Self {
+            app: app.clone(),
+            instances: Mutex::new(HashMap::new()),
+            libraries: OnceCell::new(),
+        }
     }
 
     pub fn warm_libraries(&self) -> Result<()> {
@@ -185,9 +172,7 @@ impl<R: Runtime> Mpv<R> {
             .is_none_or(|instances| instances.contains_key(window_label))
     }
 
-    fn init_wid_mode(&self, mpv_config: MpvConfig, window_label: &str) -> Result<String> {
-        let app = self.app.clone();
-
+    pub fn init(&self, mpv_config: MpvConfig, window_label: &str) -> Result<()> {
         validate_mpv_config(&mpv_config)?;
 
         let wrapper = self.get_wrapper()?;
@@ -196,9 +181,10 @@ impl<R: Runtime> Mpv<R> {
 
         let mut initial_options = mpv_config.initial_options;
 
-        let audio_only = initial_options.iter().any(|(key, value)| {
-            (key == "video" && (value == "no" || value == false))
-                || (key == "vid" && (value == "no" || value == false))
+        let audio_only = ["video", "vid"].iter().any(|key| {
+            initial_options
+                .get(*key)
+                .is_some_and(|value| value == "no" || value == false)
         });
 
         if audio_only {
@@ -221,7 +207,7 @@ impl<R: Runtime> Mpv<R> {
         }
 
         let Some(mut instances_lock) = self.lock_and_check_existence(window_label)? else {
-            return Ok(window_label.to_string());
+            return Ok(());
         };
         if self.app.get_webview_window(window_label).is_none() {
             return Err(crate::Error::WindowNotFound(window_label.to_string()));
@@ -256,6 +242,7 @@ impl<R: Runtime> Mpv<R> {
             return Err(crate::Error::CreateInstance);
         }
 
+        let app = self.app.clone();
         let window_label_owned = window_label.to_string();
         tauri::async_runtime::spawn_blocking(move || {
             let event_name = format!("mpv-event-{}", window_label_owned);
@@ -276,9 +263,7 @@ impl<R: Runtime> Mpv<R> {
 
         instances_lock.insert(window_label.to_string(), instance);
 
-        info!("Wid mode initialized for window '{}'.", window_label);
-
-        Ok(window_label.to_string())
+        Ok(())
     }
 
     pub fn destroy(&self, window_label: &str) -> Result<()> {
@@ -448,18 +433,23 @@ impl<R: Runtime> Mpv<R> {
         window_label: &str,
     ) -> crate::Result<serde_json::Value> {
         // The v0.1.1 wrapper's synchronous node getter is incompatible with libmpv's output ABI.
-        if !matches!(format, "string" | "flag" | "int64" | "double") {
-            return Err(Error::GetProperty {
-                window_label: window_label.to_string(),
-                message: format!("Unsupported property read format '{format}'"),
-            });
-        }
+        let c_format = match format {
+            "string" => c"string",
+            "flag" => c"flag",
+            "int64" => c"int64",
+            "double" => c"double",
+            _ => {
+                return Err(Error::GetProperty {
+                    window_label: window_label.to_string(),
+                    message: format!("Unsupported property read format '{format}'"),
+                })
+            }
+        };
         self.with_instance(window_label, |instance| {
             let wrapper = self.get_wrapper()?;
 
             trace!("GET PROPERTY '{}'", name.as_ref());
             let c_name = CString::new(name)?;
-            let c_format = CString::new(format)?;
 
             let result_ptr = unsafe {
                 wrapper.mpv_wrapper_get_property(
@@ -577,7 +567,7 @@ impl<R: Runtime> Mpv<R> {
     /// in `lock_instances` is correct on IPC paths (the caller can time out
     /// and leave the blocking thread parked), but the event loop must never
     /// park on a wedged native call.
-    fn lock_instances_bounded(
+    pub(super) fn lock_instances_bounded(
         &self,
         budget: std::time::Duration,
     ) -> Option<std::sync::MutexGuard<'_, HashMap<String, MpvInstance>>> {
@@ -590,10 +580,11 @@ impl<R: Runtime> Mpv<R> {
                     return Some(poisoned.into_inner());
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
                         return None;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
                 }
             }
         }

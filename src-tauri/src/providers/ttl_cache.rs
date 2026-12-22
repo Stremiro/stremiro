@@ -112,21 +112,20 @@ impl<V: Clone> TtlCache<V> {
         let entries = &mut state.entries;
         if let Some(existing) = entries.get_mut(key) {
             *existing = entry;
-        } else {
-            entries.insert(key.to_string(), entry);
+            return;
         }
-        // Enforce the bound without evicting the entry just stored.
-        while entries.len() > self.max_entries {
+        // Evict before insertion so a full table need not grow for a temporary extra entry.
+        if entries.len() >= self.max_entries {
             let Some(victim) = entries
                 .iter()
-                .filter(|(candidate, _)| *candidate != key)
                 .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(candidate, _)| candidate.clone())
             else {
-                break;
+                return;
             };
             entries.remove(&victim);
         }
+        entries.insert(key.to_string(), entry);
     }
 
     pub(crate) fn purge_expired(&self) {
@@ -143,9 +142,8 @@ impl<V: Clone> TtlCache<V> {
             return;
         }
         let before = state.entries.len();
-        state.entries.retain(|_, entry| keep(&entry.value));
+        Self::retain_entries(&mut state, |entry| keep(&entry.value));
         if state.entries.len() != before {
-            state.next_expiry = state.entries.values().map(|entry| entry.expires_at).min();
             Self::shrink_if_sparse(&mut state.entries);
         }
     }
@@ -163,9 +161,20 @@ impl<V: Clone> TtlCache<V> {
         // Calendar keeps thousands of schedules; scanning on every insertion
         // makes filling an entirely fresh cache quadratic.
         if state.next_expiry.is_some_and(|expiry| expiry <= now) {
-            state.entries.retain(|_, entry| entry.expires_at > now);
-            state.next_expiry = state.entries.values().map(|entry| entry.expires_at).min();
+            Self::retain_entries(state, |entry| entry.expires_at > now);
         }
+    }
+
+    fn retain_entries(state: &mut CacheState<V>, mut keep: impl FnMut(&TtlEntry<V>) -> bool) {
+        let mut next: Option<Instant> = None;
+        state.entries.retain(|_, entry| {
+            if !keep(entry) {
+                return false;
+            }
+            next = Some(next.map_or(entry.expires_at, |expiry| expiry.min(entry.expires_at)));
+            true
+        });
+        state.next_expiry = next;
     }
 }
 
@@ -538,13 +547,6 @@ impl FetchContract<'_> {
         if let Some(error) = self.failure_cache.get(key) {
             return Err(error);
         }
-        // Inside the window a single probe rides through; the rest fast-fail.
-        let mut probe_guard = match self.fetch_failures.gate(addon_key) {
-            CooldownGate::Cooldown => return Err(self.cooldown_message.to_string()),
-            CooldownGate::Open => None,
-            CooldownGate::Probe(guard) => Some(guard),
-        };
-
         // Single-flight: wait on the leader, then re-read its cached result.
         let key_lock = self.in_flight.claim(key);
         let _fetch_permit = key_lock.lock().await;
@@ -557,14 +559,13 @@ impl FetchContract<'_> {
         if let Some(error) = self.failure_cache.get(key) {
             return Err(error);
         }
-        // The leader may have marked the addon while this caller waited.
-        if probe_guard.is_none() {
-            match self.fetch_failures.gate(addon_key) {
-                CooldownGate::Cooldown => return Err(self.cooldown_message.to_string()),
-                CooldownGate::Open => {}
-                CooldownGate::Probe(guard) => probe_guard = Some(guard),
-            }
-        }
+        // Only the caller doing the fetch needs a cooldown permit. Followers
+        // for the same resource can consume a successful recovery probe.
+        let probe_guard = match self.fetch_failures.gate(addon_key) {
+            CooldownGate::Cooldown => return Err(self.cooldown_message.to_string()),
+            CooldownGate::Open => None,
+            CooldownGate::Probe(guard) => Some(guard),
+        };
         let mut attempt = 0u8;
         loop {
             if attempt > 0 {
@@ -990,6 +991,39 @@ mod tests {
             .run(&h.cache, "k3", "addon", |_| false, || async { Ok(9u32) })
             .await;
         assert_eq!(after, Ok(9));
+    }
+
+    #[tokio::test]
+    async fn matching_requests_share_an_active_recovery_probe() {
+        let h = Harness::new();
+        let contract = h.contract(Duration::from_secs(20));
+        h.cooldown.note("addon", &h.generation, 0);
+        let finish = tokio::sync::Notify::new();
+        let mut probe = std::pin::pin!(contract.run(
+            &h.cache,
+            "title",
+            "addon",
+            |_| false,
+            || async {
+                finish.notified().await;
+                Ok(7)
+            }
+        ));
+        assert!(futures_util::poll!(probe.as_mut()).is_pending());
+
+        let unexpected_fetch = || async { panic!("must reuse the recovery probe") };
+        let mut follower =
+            std::pin::pin!(contract.run(&h.cache, "title", "addon", |_| false, unexpected_fetch));
+        assert!(futures_util::poll!(follower.as_mut()).is_pending());
+        assert_eq!(
+            contract
+                .run(&h.cache, "other", "addon", |_| false, unexpected_fetch)
+                .await,
+            Err("cooling".into())
+        );
+        finish.notify_one();
+        assert_eq!(probe.await, Ok(7));
+        assert_eq!(follower.await, Ok(7));
     }
 
     #[tokio::test]

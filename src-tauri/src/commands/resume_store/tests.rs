@@ -1,6 +1,7 @@
 use super::{ProgressWrite, ResumeStore};
 use crate::commands::history_helpers::{
-    build_history_key, should_skip_watch_progress_save, WATCH_PROGRESS_FUTURE_SKEW_MS,
+    build_history_key, history_storage_key, prepare_live_watch_progress,
+    should_skip_watch_progress_save, WATCH_PROGRESS_FUTURE_SKEW_MS,
 };
 use crate::commands::watch_history_commands::{
     prepare_episode_watch_changes, validate_history_batch, WatchedEpisode,
@@ -773,6 +774,75 @@ fn history_title_count_collapses_episodes_but_keeps_media_types_distinct() {
 }
 
 #[test]
+fn live_progress_keeps_remapped_history_and_both_rows_survive_restore() {
+    let path = TempPath::file("live-episode-key");
+    let mut store = ResumeStore::open(&path).unwrap();
+    let remapped = WatchProgress {
+        type_: "series".into(),
+        season: Some(1),
+        episode: Some(4),
+        absolute_season: Some(1),
+        absolute_episode: Some(14),
+        ..sample_progress(1_000, 550.0)
+    };
+    let ordinary_key = "series:tt1234567:1:4";
+    store.upsert_progress(ordinary_key, &remapped).unwrap();
+    store.rekey_legacy_episode_aliases().unwrap();
+    store
+        .upsert_progress(
+            ordinary_key,
+            &WatchProgress {
+                last_watched: 800,
+                position: 400.0,
+                ..remapped.clone()
+            },
+        )
+        .unwrap();
+    store.rekey_legacy_episode_aliases().unwrap();
+    let live = prepare_live_watch_progress(
+        WatchProgress {
+            absolute_episode: Some(4),
+            position: 80.0,
+            last_watched: 2_000,
+            ..remapped.clone()
+        },
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(history_storage_key(&live), ordinary_key);
+    store.upsert_progress(ordinary_key, &live).unwrap();
+    assert_eq!(read_entry(&mut store, ordinary_key).position, 80.0);
+    let remapped_key = history_storage_key(&remapped);
+    assert_eq!(read_entry(&mut store, &remapped_key).position, 550.0);
+    let rows: Vec<_> = store
+        .load_entries()
+        .unwrap()
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+    let exported = serde_json::to_string(&rows).unwrap();
+    for backup in [false, true] {
+        let destination = TempPath::file("restore-episode-key");
+        let mut restored = ResumeStore::open(&destination).unwrap();
+        let decoded: Vec<WatchProgress> = serde_json::from_str(&exported).unwrap();
+        restored
+            .merge_entries(
+                decoded
+                    .into_iter()
+                    .map(|row| (history_storage_key(&row), row))
+                    .collect(),
+                backup,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(read_entry(&mut restored, &remapped_key).position, 550.0);
+        assert_eq!(read_entry(&mut restored, ordinary_key).position, 80.0);
+        assert_eq!(restored.counts().unwrap().0, 2);
+    }
+}
+
+#[test]
 fn watched_marks_do_not_overwrite_another_canonical_episode_at_a_raw_key() {
     let prior = WatchProgress {
         type_: "series".to_string(),
@@ -918,7 +988,7 @@ fn season_watch_undo_restores_every_raw_episode_donor() {
                 ..sample_progress(1_000 + u64::from(episode), f64::from(episode) * 10.0)
             };
             store
-                .upsert_progress(&format!("series:tt1234567:1:{episode}"), &row)
+                .upsert_progress(&history_storage_key(&row), &row)
                 .expect("seed episode");
         }
         let before = store.load_entries().expect("read raw rows");
@@ -964,12 +1034,7 @@ fn season_watch_undo_restores_every_raw_episode_donor() {
             .into_iter()
             .map(|row| {
                 let row = crate::commands::history_helpers::sanitize_watch_progress(row).unwrap();
-                let key = crate::commands::history_helpers::build_history_key(
-                    &row.type_,
-                    &row.id,
-                    row.season,
-                    row.episode,
-                );
+                let key = history_storage_key(&row);
                 (key, row)
             })
             .collect();
@@ -1708,7 +1773,7 @@ fn query_step_error_fails_history_read() {
     assert!(
         super::query_progress_rows(
             &store.connection,
-            "ORDER BY abs(-9223372036854775808)",
+            "WHERE abs(-9223372036854775808) > 0",
             [],
             "",
         )

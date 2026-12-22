@@ -2,7 +2,7 @@ use super::addon_registry::load_enabled_addons_snapshot;
 use super::config_store::AddonConfig;
 use crate::providers::addon_manifest::AddonCatalogCapability;
 use crate::providers::addon_resource::{
-    catalog_request_extras, snapshot_supports_catalog, CatalogExtra,
+    catalog_request_extras, validate_catalog_extras, CatalogExtra,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -82,14 +82,9 @@ fn collect_catalog_genres(
     let catalogs = addons
         .iter()
         .filter_map(|addon| addon.capabilities.as_ref())
-        .flat_map(|manifest| {
-            manifest
-                .catalogs
-                .iter()
-                .map(move |catalog| (manifest, catalog))
-        })
-        .filter(|(_, catalog)| include(catalog));
-    for (manifest, catalog) in catalogs {
+        .flat_map(|manifest| &manifest.catalogs)
+        .filter(|catalog| include(catalog));
+    for catalog in catalogs {
         let genre_options = catalog
             .extras
             .iter()
@@ -101,15 +96,13 @@ fn collect_catalog_genres(
                 continue;
             }
             let extras = catalog_request_extras(
-                Some(manifest),
-                &catalog.type_,
-                &catalog.id,
+                catalog,
                 vec![CatalogExtra {
                     name: "genre".to_string(),
                     value: option.to_string(),
                 }],
             );
-            if snapshot_supports_catalog(manifest, &catalog.type_, &catalog.id, &extras).is_err() {
+            if validate_catalog_extras(catalog, &extras).is_err() {
                 continue;
             }
             if seen.insert(option.to_ascii_lowercase()) {

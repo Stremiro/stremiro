@@ -31,13 +31,12 @@ impl<R: Runtime, T: Manager<R>> crate::MpvExt<R> for T {
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("libmpv")
-        .setup(|app, api| {
+        .setup(|app, _| {
             unsafe {
                 libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
             }
 
-            let mpv = desktop::init(app, api)?;
-            app.manage(mpv);
+            app.manage(Mpv::new(app));
             Ok(())
         })
         .on_event(|app_handle, run_event| {
@@ -58,32 +57,18 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                     log::error!("Failed to destroy mpv for '{}': {}", label, error);
                 }
             } else if matches!(run_event, RunEvent::Exit) {
-                let mpv_state = app_handle.state::<Mpv<R>>();
-                let labels: Vec<String> = {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    let collected = loop {
-                        match mpv_state.instances.try_lock() {
-                            Ok(guard) => break Some(guard.keys().cloned().collect()),
-                            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                                break Some(poisoned.into_inner().keys().cloned().collect())
-                            }
-                            Err(std::sync::TryLockError::WouldBlock) => {
-                                if std::time::Instant::now() >= deadline {
-                                    break None;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(20));
-                            }
-                        }
-                    };
-                    match collected {
-                        Some(labels) => labels,
-                        // A wedged native call holds the lock forever; exit anyway.
-                        None => return,
-                    }
+                let mpv = app_handle.mpv();
+                let started = std::time::Instant::now();
+                let budget = std::time::Duration::from_secs(2);
+                let Some(labels) = mpv
+                    .lock_instances_bounded(budget)
+                    .map(|instances| instances.keys().cloned().collect::<Vec<_>>())
+                else {
+                    return;
                 };
                 for label in labels {
                     if let Err(error) =
-                        mpv_state.destroy_bounded(&label, std::time::Duration::from_secs(2))
+                        mpv.destroy_bounded(&label, budget.saturating_sub(started.elapsed()))
                     {
                         log::error!("Failed to destroy mpv on exit for '{}': {}", label, error);
                     }

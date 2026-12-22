@@ -1,12 +1,16 @@
-use super::super::media_schedule::build_media_schedule;
+use super::super::media_schedule::{build_media_schedule, ScheduleKind};
 use super::{
-    enrich_episode_targets, episode_search_indices, search_episodes, subtitle_lookup_ids,
-    DetailsPrefetchBundle, EpisodeSearchFields, PlaybackEpisodeMappingSnapshot,
+    enrich_episode_targets, search_episodes, subtitle_lookup_ids, DetailsPrefetchBundle,
+    EpisodeSearchFields, PlaybackEpisodeMappingSnapshot,
 };
 use crate::commands::media_normalization::{normalize_media_details, normalize_media_item};
 use crate::commands::watch_history_commands::TitleWatchProgress;
 use crate::providers::{Episode, MediaDetails, MediaSeason};
 use crate::test_helpers::{test_details, test_episode};
+
+fn episode_search_indices(query: &str, episodes: &[EpisodeSearchFields]) -> Vec<u32> {
+    search_episodes(query.into(), episodes.to_vec()).unwrap()
+}
 
 fn search_episode(
     season: u32,
@@ -284,7 +288,7 @@ fn episode(id: &str, season: u32, episode: u32, release_date: Option<&str>) -> E
 fn episode_targets_retain_metadata_and_fall_back_when_the_mapping_hop_fails() {
     let plain = episode("addon-episode", 1, 2, Some("2024-01-01"));
     let mut remapped = episode("remapped", 2, 3, None);
-    remapped.stream_lookup_id = Some("source:123".into());
+    remapped.stream_lookup_id = Some("\u{feff} source:123 ".into());
     remapped.stream_season = Some(4);
     remapped.stream_episode = Some(5);
     let mut blank = episode("blank", 0, 1, None);
@@ -294,6 +298,7 @@ fn episode_targets_retain_metadata_and_fall_back_when_the_mapping_hop_fails() {
     expected[0].stream_lookup_id = Some("tt123".into());
     expected[0].stream_season = Some(1);
     expected[0].stream_episode = Some(2);
+    expected[1].stream_lookup_id = Some("source:123".into());
     expected[2].stream_lookup_id = Some("tt123".into());
     expected[2].stream_season = Some(0);
     expected[2].stream_episode = Some(1);
@@ -303,6 +308,7 @@ fn episode_targets_retain_metadata_and_fall_back_when_the_mapping_hop_fails() {
         Err("Background persistence task failed.".into()),
         Err("Mapping store unavailable.".into()),
         Ok(None),
+        Ok(Some(Vec::new())),
     ] {
         let enriched = enrich_episode_targets(episodes.clone(), "tt123", result);
         assert_eq!(serde_json::to_value(enriched).unwrap(), expected);
@@ -347,6 +353,7 @@ fn intrinsic_normalization_is_idempotent_and_requested_identity_stays_outside_sh
         }]),
         seasons: Some(vec![MediaSeason {
             number: 1,
+            start_index: 0,
             episode_count: 1,
         }]),
         ..test_details("tt1", "series")
@@ -408,12 +415,15 @@ fn build_media_schedule_sorts_dated_episodes_first_and_keeps_undated_ones() {
         ]),
         seasons: Some(vec![MediaSeason {
             number: 1,
+            start_index: 0,
             episode_count: 5,
         }]),
         ..test_details("tt123", "series")
     };
     let original = serde_json::to_value(&details).unwrap();
-    let schedule = build_media_schedule(&details, "kitsu:123", true);
+    let schedule = build_media_schedule(&details, "kitsu:123", ScheduleKind::UpNext);
+    let calendar = build_media_schedule(&details, "kitsu:123", ScheduleKind::Calendar);
+    assert_eq!(calendar.episodes, schedule.episodes[..2]);
     assert_eq!(schedule.id, "kitsu:123");
     assert_eq!(serde_json::to_value(&details).unwrap(), original);
     assert_eq!(schedule.episodes[0].season, 1);
@@ -448,7 +458,7 @@ fn build_media_schedule_keeps_movie_release_date_without_episode_payload() {
         episodes: Some(vec![episode("unexpected", 1, 1, Some("2024-01-01"))]),
         ..test_details("tt999", "movie")
     };
-    let schedule = build_media_schedule(&details, "requested-movie", false);
+    let schedule = build_media_schedule(&details, "requested-movie", ScheduleKind::Movie);
 
     assert_eq!(schedule.id, "requested-movie");
     assert_eq!(schedule.release_date.as_deref(), Some("2024-01-01"));

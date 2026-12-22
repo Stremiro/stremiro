@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
-import { type RefObject, useEffect, useEffectEvent, useId, useRef, useState } from 'react';
+import { type RefObject, useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -24,48 +24,40 @@ interface ListEditorValues {
 }
 
 interface ListEditorDialogProps {
-  initialIcon?: string;
-  initialName: string;
+  list?: UserList;
   isPending: boolean;
   onOpenChange: (open: boolean) => void;
   onSubmit: (values: ListEditorValues) => void;
   open: boolean;
   returnFocusRef?: RefObject<HTMLElement | null>;
-  submitLabel: string;
-  submitReady: (values: { icon: string; trimmedName: string }) => boolean;
-  title: string;
 }
 
 function ListEditorDialog({
-  initialIcon = DEFAULT_LIST_ICON,
-  initialName,
+  list,
   isPending,
   onOpenChange,
   onSubmit,
   open,
   returnFocusRef,
-  submitLabel,
-  submitReady,
-  title,
 }: ListEditorDialogProps) {
   const contentRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
-  const [name, setName] = useState(initialName);
-  const [selectedIcon, setSelectedIcon] = useState(initialIcon);
+  const [name, setName] = useState(list?.name ?? '');
+  const [selectedIcon, setSelectedIcon] = useState(list?.icon || DEFAULT_LIST_ICON);
   const nameInputId = useId();
-  const resetDraft = useEffectEvent(() => {
-    setName(initialName);
-    setSelectedIcon(initialIcon);
-  });
 
   useEffect(() => {
-    if (!open) return;
-    resetDraft();
-  }, [open]);
+    if (!open || list) return;
+    setName('');
+    setSelectedIcon(DEFAULT_LIST_ICON);
+  }, [open, list]);
 
   const trimmedName = name.trim();
   const nameLength = [...name].length;
-  const canSubmit = nameLength <= 64 && submitReady({ icon: selectedIcon, trimmedName });
+  const canSubmit =
+    trimmedName.length > 0 &&
+    nameLength <= 64 &&
+    (!list || trimmedName !== list.name || selectedIcon !== list.icon);
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -98,7 +90,7 @@ function ListEditorDialog({
       >
         <DialogHeader>
           <DialogTitle className='text-[15px] font-semibold tracking-tight text-white'>
-            {title}
+            {list ? 'Edit List' : 'Create New List'}
           </DialogTitle>
           <DialogDescription className='text-[13px] leading-relaxed text-zinc-400'>
             A home for your next obsession, favourites, or movie night.
@@ -186,7 +178,9 @@ function ListEditorDialog({
                   className='absolute size-4 animate-spin motion-reduce:animate-none'
                 />
               )}
-              <span className={cn(isPending && 'opacity-0')}>{submitLabel}</span>
+              <span className={cn(isPending && 'opacity-0')}>
+                {list ? 'Save Changes' : 'Create List'}
+              </span>
             </Button>
           </DialogFooter>
         </form>
@@ -194,6 +188,7 @@ function ListEditorDialog({
     </Dialog>
   );
 }
+
 interface CreateListDialogProps {
   onCreated?: (list: UserList) => Promise<void> | void;
   onOpenChange: (open: boolean) => void;
@@ -228,15 +223,11 @@ export function CreateListDialog({
 
   return (
     <ListEditorDialog
-      initialName=''
       isPending={createList.isPending}
       onOpenChange={onOpenChange}
       onSubmit={(values) => createList.mutate(values)}
       open={open}
       returnFocusRef={returnFocusRef}
-      submitLabel='Create List'
-      submitReady={({ trimmedName }) => Boolean(trimmedName)}
-      title='Create New List'
     />
   );
 }
@@ -244,10 +235,9 @@ export function CreateListDialog({
 interface RenameListDialogProps {
   list: UserList;
   onOpenChange: (open: boolean) => void;
-  open: boolean;
 }
 
-export function RenameListDialog({ list, open, onOpenChange }: RenameListDialogProps) {
+export function RenameListDialog({ list, onOpenChange }: RenameListDialogProps) {
   const queryClient = useQueryClient();
   const mountedRef = useMountedRef();
 
@@ -264,17 +254,11 @@ export function RenameListDialog({ list, open, onOpenChange }: RenameListDialogP
 
   return (
     <ListEditorDialog
-      initialIcon={list.icon || undefined}
-      initialName={list.name}
+      list={list}
       isPending={renameList.isPending}
       onOpenChange={onOpenChange}
       onSubmit={(values) => renameList.mutate(values)}
-      open={open}
-      submitLabel='Save Changes'
-      submitReady={({ icon, trimmedName }) =>
-        Boolean(trimmedName) && (trimmedName !== list.name || icon !== list.icon)
-      }
-      title='Edit List'
+      open
     />
   );
 }

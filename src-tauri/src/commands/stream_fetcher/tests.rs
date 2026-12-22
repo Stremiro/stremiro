@@ -101,6 +101,7 @@ fn recommendation_inputs<'a>(
     families: &'a HashMap<String, u8>,
 ) -> StreamRecommendationInputs<'a> {
     StreamRecommendationInputs {
+        resolve_only: false,
         addon_source_priorities: addon_priorities,
         source_health_priorities: health,
         stream_family_priorities: families,
@@ -201,7 +202,10 @@ fn resolve_prefilter_preserves_selector_rows_and_all_p2p_vs_empty() {
             .map(|stream| stream.stream_key.clone())
             .collect();
         let mut selector = streams.clone();
-        retain_rankable_streams(&mut selector, false);
+        assert_eq!(
+            retain_rankable_streams(&mut selector, false),
+            !urls.is_empty()
+        );
         assert_eq!(selector.len(), urls.len());
         assert_eq!(
             selector
@@ -212,7 +216,7 @@ fn resolve_prefilter_preserves_selector_rows_and_all_p2p_vs_empty() {
         );
         let has_direct = streams.iter().any(is_probeable_stream);
         let mut resolve = streams;
-        retain_rankable_streams(&mut resolve, true);
+        assert_eq!(retain_rankable_streams(&mut resolve, true), has_direct);
         if has_direct {
             assert_eq!(resolve.len(), 1);
             assert!(resolve.iter().all(is_probeable_stream));
@@ -280,7 +284,14 @@ fn mixed_pool_http_ranking_matches_full_pool_then_filtering() {
         let mut actual = streams.clone();
         retain_rankable_streams(&mut actual, true);
         assert_eq!(actual.len(), 12);
-        sort_streams_by_recommendation(&mut actual, inputs, &mut StreamSignalCache::default());
+        sort_streams_by_recommendation(
+            &mut actual,
+            StreamRecommendationInputs {
+                resolve_only: true,
+                ..inputs
+            },
+            &mut StreamSignalCache::default(),
+        );
         assert_eq!(
             actual
                 .iter()
@@ -293,10 +304,8 @@ fn mixed_pool_http_ranking_matches_full_pool_then_filtering() {
         );
         for (actual, expected) in actual.iter().zip(&expected) {
             assert_eq!(actual.selection_priority, expected.selection_priority);
-            assert_eq!(
-                actual.recommendation_reasons,
-                expected.recommendation_reasons
-            );
+            assert!(actual.recommendation_reasons.is_empty());
+            assert!(actual.match_badge_kinds.is_empty());
         }
     }
 }
@@ -512,12 +521,11 @@ async fn one_piece_alternate_video_ids_keep_absolute_anime_releases_eligible() {
     };
     use crate::test_helpers::test_episode;
     for (season, episode, video_season, absolute) in [(10, 1, 7, 196), (22, 4, 22, 1089)] {
-        let ep = crate::providers::Episode {
-            alternate_video_id: Some(format!("tt0388629:{video_season}:{absolute}")),
-            ..test_episode(&format!("tt0388629:{season}:{episode}"), season, episode)
-        };
+        let ep = test_episode(&format!("tt0388629:{season}:{episode}"), season, episode);
         let source = build_source_episode_coordinates(&ep, "tt0388629");
-        let video_id = additional_episode_video_id(&ep, &source).unwrap();
+        let video_id =
+            additional_episode_video_id(&format!("tt0388629:{video_season}:{absolute}"), &source)
+                .unwrap();
         let query = StreamQueryRequest {
             id: "tt0388629",
             ..series_query(season, episode, None)
@@ -544,9 +552,7 @@ async fn one_piece_alternate_video_ids_keep_absolute_anime_releases_eligible() {
             &targets,
             None
         ));
-        let mut wrong = ep;
-        wrong.alternate_video_id = Some("tt9999999:7:196".into());
-        assert!(additional_episode_video_id(&wrong, &source).is_none());
+        assert!(additional_episode_video_id("tt9999999:7:196", &source).is_none());
     }
 }
 
@@ -757,6 +763,45 @@ async fn first_supported_stream_query_gets_the_primary_timeout() {
         outcome.error_message
     );
     assert_eq!(outcome.streams.len(), 1);
+}
+
+#[tokio::test]
+async fn resolve_keeps_direct_candidates_and_distinguishes_p2p_only_from_empty() {
+    let addon = test_addon("https://addon.example", "Example Addon");
+    let provider = AddonTransport::new();
+    let ids = ["tt123:2:3".to_string(), "tt123:1:27".to_string()];
+    let p2p = AddonStream {
+        content_hash: Some("abc123".into()),
+        ..test_stream()
+    };
+    seed_prepared(&provider, "series", &ids[0], &addon, vec![p2p.clone(); 10]);
+    seed_prepared(
+        &provider,
+        "series",
+        &ids[1],
+        &addon,
+        vec![p2p, episode_stream("Show.S01E27")],
+    );
+    for (ids, resolve, count, direct) in [
+        (&ids[..1], true, 1, false),
+        (&ids[..], true, 1, true),
+        (&ids[1..], false, 2, true),
+    ] {
+        let outcome = fetch_addon_stream_outcome(
+            &provider,
+            "series",
+            ids,
+            &addon,
+            Some(EpisodeEligibility {
+                resolve,
+                ..episode_eligibility(&[(2, 3), (1, 27)])
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.streams.len(), count);
+        assert_eq!(outcome.streams.iter().any(is_probeable_stream), direct);
+    }
 }
 
 #[tokio::test]
@@ -1228,14 +1273,15 @@ fn selector_snapshot_serializes_like_selector_data() {
     for (sources, expected) in [
         (
             vec![],
-            serde_json::json!({"degraded": 0, "offline": 0, "pending": 0}),
+            serde_json::json!({"returned": 0, "degraded": 0, "offline": 0, "pending": 0}),
         ),
         (
             vec![StreamSourceSummary {
                 status: StreamSourceStatus::Pending,
+                stream_count: 0,
                 ..summary.clone()
             }],
-            serde_json::json!({"degraded": 0, "offline": 0, "pending": 1}),
+            serde_json::json!({"returned": 0, "degraded": 0, "offline": 0, "pending": 1}),
         ),
     ] {
         let stats = StreamSelectorStats::from_snapshot(&[], &sources);
@@ -1261,6 +1307,10 @@ fn selector_snapshot_serializes_like_selector_data() {
             ]
             .into_iter()
             .map(|status| StreamSourceSummary {
+                stream_count: usize::from(matches!(
+                    status,
+                    StreamSourceStatus::Healthy | StreamSourceStatus::Degraded
+                )),
                 status,
                 ..summary.clone()
             })
@@ -1282,8 +1332,8 @@ fn selector_snapshot_serializes_like_selector_data() {
             serde_json::json!({
                 "resCounts": {"4k": 0, "1080p": 1, "720p": 1, "sd": 0},
                 "playableCount": 2, "p2pCount": 1, "cachedCount": 1,
-                "batchCount": 1, "episodeLikeCount": 1,
-                "sourceHealth": {"degraded": 1, "offline": 2, "pending": 3},
+                "totalBatchCount": 2, "batchCount": 1, "episodeLikeCount": 1,
+                "sourceHealth": {"returned": 2, "degraded": 1, "offline": 2, "pending": 3},
             })
         );
     }

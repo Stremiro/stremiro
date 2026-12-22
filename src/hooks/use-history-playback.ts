@@ -7,7 +7,6 @@ import { isSameMediaKind, openHistoryPlaybackPlan } from '@/lib/history-playback
 import { boundNavigate, currentPathWithSearch } from '@/lib/navigation';
 import { claimPlaybackLaunch, isCurrentPlaybackLaunch } from '@/lib/player-navigation';
 import { expandedSessionState, usePlayerSession } from '@/lib/player-session';
-import { toLocalDate } from '@/lib/schedule-dates';
 import { isSeriesLikeMediaType } from '@/lib/utils';
 
 // Resume-from-history click: resolves the Rust playback plan before navigating. Ref guard blocks double-fires; late completion is dropped after unmount.
@@ -65,7 +64,7 @@ export function useHistoryPlayback(item: WatchProgress, errorTitle: string) {
   const playNext = async () => {
     await launch(async (isCancelled) => {
       try {
-        const next = await api.getNextEpisodeRow(item, toLocalDate(new Date()).toString());
+        const next = await api.getNextEpisodeRow(item, Temporal.Now.plainDateISO().toString());
         if (isCancelled()) return null;
         if (!next) toast.info('No next episode has aired yet');
         return next;

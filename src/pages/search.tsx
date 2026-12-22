@@ -383,15 +383,7 @@ function SearchResults({
   }
 
   return (
-    // Old results also stand in during the debounce/composition interval,
-    // before keepPreviousData takes over. Background refreshes stay full-opacity.
-    <div
-      aria-busy={(isOnline && isPending) || undefined}
-      className={cn(
-        'transition-opacity duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
-        isRefining && 'opacity-60 delay-200',
-      )}
-    >
+    <div aria-busy={(isOnline && isPending) || undefined}>
       {!isOnline && (
         <div role='status' className={cn(PAGE_NOTICE_CLASS, 'mb-5')}>
           <WifiOff aria-hidden='true' className='h-4 w-4 shrink-0 text-zinc-500' />
@@ -540,7 +532,7 @@ export function Search() {
   } = useSearchPageState();
   // The `new` feed is the provider `year` catalog. `useLocalDay` re-keys after
   // a midnight rollover; a one-time `getFullYear()` would pin the mount day.
-  const localDay = useLocalDay();
+  const { date: localDay } = useLocalDay();
   const {
     data,
     error: errorObj,
@@ -562,7 +554,7 @@ export function Search() {
         feed: activeFeed,
         genres: activeGenres,
       },
-      localDay.getFullYear(),
+      localDay.year,
     ),
     // Keep previous facet results visible during switches; offline switches
     // must not show them as cached results.
@@ -863,14 +855,12 @@ export function Search() {
             onFocus={() => setSearchFieldFocused(true)}
             onBlur={(event) => {
               if (
-                !(
-                  event.relatedTarget instanceof Node &&
-                  event.currentTarget.contains(event.relatedTarget)
-                )
-              ) {
-                setSearchFieldFocused(false);
-                setActiveSuggestion(null);
-              }
+                event.relatedTarget instanceof Node &&
+                event.currentTarget.contains(event.relatedTarget)
+              )
+                return;
+              setSearchFieldFocused(false);
+              setActiveSuggestion(null);
             }}
           >
             {/* eslint-disable jsx-a11y/no-autofocus -- the field is this

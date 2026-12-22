@@ -119,7 +119,7 @@ async fn retry_after_numeric_and_fixdate_drive_the_cooldown() {
     let server = TestHttpServer::with_headers(vec![
         (429, "{}", vec![("Retry-After", "45")]),
         (
-            429,
+            503,
             "{}",
             vec![("Retry-After", "Wed, 21 Oct 2099 07:28:00 GMT")],
         ),
@@ -136,7 +136,7 @@ async fn retry_after_numeric_and_fixdate_drive_the_cooldown() {
     let gap = until.duration_since(Instant::now());
     assert!(gap >= Duration::from_secs(44) && gap <= Duration::from_secs(46));
 
-    // A fresh client (clean cooldowns) consumes the IMF-fixdate 429.
+    // A fresh client (clean cooldowns) consumes the IMF-fixdate 503.
     let mut client2 = EnrichmentClient::new(None);
     client2.set_base_url(Source::Kitsu, server.url.clone());
     assert!(client2

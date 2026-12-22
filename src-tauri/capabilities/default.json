@@ -9,15 +9,16 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         { "url": "https://github.com/stremiro/stremiro/releases/tag/*" },
-        { "url": "https://www.youtube.com/watch[?]v=*" }
+        { "url": "https://www.youtube.com/watch[?]v=*" },
+        { "url": "https://www.tvmaze.com" },
+        { "url": "https://anilist.co" },
+        { "url": "https://creativecommons.org/licenses/by-sa/4.0/" }
       ]
     },
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
     "core:window:allow-maximize",
-    "core:window:allow-unmaximize",
     "core:window:allow-toggle-maximize",
-    "core:window:allow-set-fullscreen",
     "core:window:allow-close",
     "core:window:allow-destroy"
   ]

@@ -7,7 +7,7 @@ import {
   restoreSpies,
   spyFixture,
 } from './render-helpers';
-import type { CloseRequestedEvent, Window as TauriWindow } from '@tauri-apps/api/window';
+import type { Window as TauriWindow } from '@tauri-apps/api/window';
 import type { ComponentProps, ComponentType, DependencyList, EffectCallback } from 'react';
 import type {
   CalendarSchedule,
@@ -104,8 +104,13 @@ const {
   STREAM_SELECTOR_PREFERENCES_QUERY_KEY,
   titleWatchProgressQueryKey,
 } = await import('../src/lib/query-invalidation');
-const { pendingDetailsPrefetch, prefetchDetailsOnOpen, prefetchDetailsRouteData } =
-  await import('../src/lib/details-prefetch');
+const {
+  pendingDetailsPrefetch,
+  prefetchDetailsOnOpen,
+  prefetchDetailsRouteData,
+  prefetchFullDetailsData,
+} = await import('../src/lib/details-prefetch');
+const { loadRouteChunk, routeChunks } = await import('../src/lib/route-chunks');
 const { applyResolvedStreamToSession, playerStreamRankingOptions } =
   await import('../src/lib/resolve-player-stream');
 const { buildStreamRankingCacheKey } = await import('../src/lib/api-cache');
@@ -117,6 +122,7 @@ const { AddTitlesDialog } = await import('../src/components/list/add-titles-dial
 const { SaveToCollectionPanel } = await import('../src/components/list/save-to-collection');
 const { DetailsSections, NextAiringChip } = await import('../src/components/details-sections');
 const { useNearViewport } = await import('../src/hooks/use-near-viewport');
+const { useEpisodeArtwork } = await import('../src/hooks/use-episode-artwork');
 const detailsSelector = await import('../src/hooks/use-details-stream-selector');
 const detailsPane = await import('../src/hooks/use-details-episode-pane');
 const { useWindowRelease } = await import('../src/hooks/use-window-release');
@@ -129,6 +135,7 @@ const {
   useSetEpisodesWatched,
   useMediaCollectionActions,
   useResumeRail,
+  useTitleWatchProgress,
 } = await import('../src/hooks/use-media-library');
 const { useDetailsWatchStatus } = await import('../src/hooks/use-details-watch-status');
 const { flushPendingAppWrites } = await import('../src/lib/pending-app-writes');
@@ -141,6 +148,7 @@ const { RetryBanner } = await import('../src/components/retry-banner');
 const { useCollectionSelection } = await import('../src/components/profile-library-controls');
 const { PlayerSessionProvider, usePlayerSession } = await import('../src/lib/player-session');
 const { useOptimisticSeek } = await import('../src/hooks/use-optimistic-seek');
+const { findSkipSegment } = await import('../src/lib/player-skip');
 const { usePlayerAutoResolve } = await import('../src/hooks/use-player-auto-resolve');
 const { usePlaybackProgressPersistence } =
   await import('../src/hooks/use-playback-progress-persistence');
@@ -153,7 +161,8 @@ const { PlayerUpNextCard } = await import('../src/components/player-state-overla
 const { isActiveResumeRow } = await import('../src/components/resume-section');
 const { useTitleSearch } = await import('../src/hooks/use-item-search');
 const { useSearchPageState } = await import('../src/hooks/use-search-page-state');
-const { searchCatalogQueryOptions } = await import('../src/lib/search-catalog');
+const { searchCatalogQueryOptions, prefetchSearchCatalog } =
+  await import('../src/lib/search-catalog');
 const { usePlayerAddonSubtitles } = await import('../src/hooks/use-player-addon-subtitles');
 const { useStreamSelectorController } = await import('../src/hooks/use-stream-selector-controller');
 const { DEFAULT_FILTERS } = await import('../src/lib/stream-selector-utils');
@@ -373,19 +382,25 @@ test.each([
     expect(ordinaryKey.defaultPrevented).toBe(false);
     if (!active) return;
 
-    const veto = mock(() => {});
     if (!closeRequested) throw new Error('Missing close listener');
-    closing = closeRequested({ preventDefault: veto } as CloseRequestedEvent);
+    const closeEvent = () =>
+      new tauriWindow.CloseRequestedEvent({
+        event: 'tauri://close-requested',
+        id: 1,
+        payload: null,
+      });
+    const first = closeEvent();
+    closing = closeRequested(first);
     await Bun.sleep(0);
     expect(hide).toHaveBeenCalledTimes(1);
-    expect(veto).toHaveBeenCalledTimes(1);
+    expect(first.isPreventDefault()).toBe(true);
     expect(trayPause.getSnapshot()).toBe(true);
     expect(pause).toHaveBeenCalledWith('pause', true);
     expect(flush).toHaveBeenCalledTimes(1);
     expect(destroy).not.toHaveBeenCalled();
-    const repeatVeto = mock(() => {});
-    await closeRequested({ preventDefault: repeatVeto } as CloseRequestedEvent);
-    expect(repeatVeto).toHaveBeenCalledTimes(1);
+    const repeat = closeEvent();
+    await closeRequested(repeat);
+    expect(repeat.isPreventDefault()).toBe(true);
     expect(flush).toHaveBeenCalledTimes(1);
     quitRequested?.();
     quitRequested?.();
@@ -401,24 +416,27 @@ test.each([
         description: 'Close again to quit anyway.',
       });
       flush.mockResolvedValue(undefined);
-      await closeRequested({ preventDefault: veto } as CloseRequestedEvent);
+      await closeRequested(closeEvent());
       expect(destroy).toHaveBeenCalledTimes(1);
       return;
     }
     expect(appWindow.close).toHaveBeenCalledTimes(1);
-    await closeRequested({ preventDefault: veto } as CloseRequestedEvent);
+    const quit = closeEvent();
+    await closeRequested(quit);
     expect(hide).toHaveBeenCalledTimes(1);
     expect(destroy).toHaveBeenCalledTimes(1);
-    expect(veto).toHaveBeenCalledTimes(1);
+    expect(quit.isPreventDefault()).toBe(false);
 
     flush.mockRejectedValue(new Error('Disk unavailable'));
-    await closeRequested({ preventDefault: veto } as CloseRequestedEvent);
-    expect(veto).toHaveBeenCalledTimes(2);
+    const failed = closeEvent();
+    await closeRequested(failed);
+    expect(failed.isPreventDefault()).toBe(true);
     expect(notice).toHaveBeenCalledWith('Could not save playback progress.', {
       description: 'Close again to quit anyway.',
     });
-    await closeRequested({ preventDefault: veto } as CloseRequestedEvent);
-    expect(veto).toHaveBeenCalledTimes(2);
+    const retry = closeEvent();
+    await closeRequested(retry);
+    expect(retry.isPreventDefault()).toBe(false);
   } finally {
     saved.resolve();
     await closing;
@@ -584,7 +602,7 @@ test('Opening Details starts the full metadata read before navigation and shares
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(invoke).toHaveBeenCalledWith(
       'get_media_details',
-      { mediaType: 'series', id: 'tt1', includeEpisodes: true },
+      { mediaType: 'series', id: 'tt1', includeEpisodes: true, deferEpisodeArtwork: true },
       undefined,
     );
 
@@ -602,6 +620,41 @@ test('Opening Details starts the full metadata read before navigation and shares
     appNavigation.bindAppNavigate(null);
     restoreWindow();
   }
+});
+
+test('A loaded page chunk answers lazy() without suspending', async () => {
+  await loadRouteChunk('/calendar?week=1');
+  let page: unknown;
+  void routeChunks.calendar().then((module) => {
+    page = module.default;
+  });
+  expect(page).toBe(Calendar);
+});
+
+test('Anime movies skip the episode metadata prefetch that legacy anime rows need', () => {
+  const client = createClient();
+  const prefetch = spyOn(client, 'prefetchQuery').mockResolvedValue(undefined);
+  prefetchFullDetailsData(client, { mediaId: 'kitsu:1', mediaType: 'movie' });
+  expect(prefetch).not.toHaveBeenCalled();
+  prefetchFullDetailsData(client, { mediaId: 'kitsu:1' });
+  expect(prefetch).toHaveBeenCalledTimes(1);
+});
+
+test('Similar titles cache follows changes to the synopsis used for ranking', () => {
+  const client = createClient();
+  const source: MediaItem = { id: 'tt1', type: 'series', title: 'Title', genres: ['Mystery'] };
+  const previewKey = api.similarTitlesQueryOptions({
+    ...source,
+    description: 'Catalog synopsis',
+  }).queryKey;
+  client.setQueryData(previewKey, [source]);
+  const detailsKey = api.similarTitlesQueryOptions({
+    ...source,
+    description: 'Full synopsis',
+  }).queryKey;
+  expect(client.getQueryData(detailsKey)).toBeUndefined();
+  expect(detailsKey.slice(0, 4)).toEqual(previewKey.slice(0, 4));
+  client.clear();
 });
 
 test('Browse hotkeys map Alt sections/history and yield to owned contexts', async () => {
@@ -785,6 +838,17 @@ test('Genre deep links are bounded and equivalent selections share a catalog req
   expect(fetch.mock.calls[0]?.[0].genres).toEqual(['Action', 'Comedy', 'Sci-Fi']);
 });
 
+test('Search prefetch leaves app links out of the catalog cache', async () => {
+  const client = createClient();
+  await prefetchSearchCatalog(client, {
+    query: ' STREMIRO://addon.example/private/manifest.json',
+    type: 'all',
+    feed: 'popular',
+    genres: [],
+  });
+  expect(client.getQueryCache().getAll()).toHaveLength(0);
+});
+
 test('Case-only text shares the catalog cache and stale first pages refresh in place', async () => {
   const client = createClient();
   const options = caseInsensitiveCatalogOptions('Dune', 'Drama');
@@ -800,6 +864,7 @@ test('Case-only text shares the catalog cache and stale first pages refresh in p
   expect(fetch).toHaveBeenCalledTimes(1);
 
   const cached = client.getQueryData(options.queryKey);
+  expect(cached?.pages[0]?.continuation).toBeUndefined();
   client.setQueryData(options.queryKey, cached, { updatedAt: Date.now() - 31_000 });
   const refresh = client.prefetchInfiniteQuery(options);
   expect(client.getQueryData(options.queryKey)).toBe(cached);
@@ -990,10 +1055,11 @@ test('Automatic subtitles try the next ranked file when the first download fails
   const first = addonSubtitleFixture('eng', 'https://subs.test/unavailable.srt');
   const backup = addonSubtitleFixture('eng', 'https://subs.test/backup.srt');
   client.setQueryData(key, [first, { ...first, id: 'same-file' }, backup]);
-  const rank = spyOn(api, 'resolvePreferredTrackSelection').mockImplementation(async (tracks) => ({
+  const rank = spyOn(api, 'resolvePreferredTrackSelection').mockResolvedValue({
     selectedMatches: false,
-    matchedTrackId: tracks[0]?.id,
-  }));
+    matchedTrackId: 0,
+    alternativeTrackIds: [1, 2],
+  });
   const selected = Promise.withResolvers<void>();
   const attempts: string[] = [];
   const cleanups: (() => void)[] = [];
@@ -1017,7 +1083,8 @@ test('Automatic subtitles try the next ranked file when the first download fails
     );
     await selected.promise;
     expect(attempts).toEqual([first.url, backup.url]);
-    expect(rank).toHaveBeenCalledTimes(2);
+    expect(rank).toHaveBeenCalledTimes(1);
+    expect(rank.mock.calls[0]?.[3]).toBe(true);
   } finally {
     cleanupEffects(cleanups);
     rank.mockRestore();
@@ -1284,6 +1351,18 @@ test.each([
   },
 );
 
+test('Seekbar and skip action agree at adjacent segment boundaries', () => {
+  const segments = [
+    { type: 'recap', start_time: 3, end_time: 32 },
+    { type: 'intro', start_time: 32, end_time: 90 },
+  ] as const;
+  expect(findSkipSegment(segments, 2)).toBeNull();
+  expect(findSkipSegment(segments, 2, 1)).toBe(segments[0]);
+  expect(findSkipSegment(segments, 31.9, 1)).toBe(segments[0]);
+  expect(findSkipSegment(segments, 32)).toBe(segments[1]);
+  expect(findSkipSegment(segments, 90)).toBeNull();
+});
+
 test('Startup seeks leave pending resume and the playback clock untouched until mpv is ready', async () => {
   const nativeSeek = spyOn(playerMpv, 'seekAbsoluteSeconds').mockResolvedValue();
   const nativeCommand = spyOn(playerMpv, 'mpvCommand').mockResolvedValue();
@@ -1351,11 +1430,116 @@ test('Startup seeks leave pending resume and the playback clock untouched until 
   expect(onConfirmed).toHaveBeenCalledTimes(2);
 });
 
+test('Rapid seek failures roll back to the last ack and never reuse a rejected recovery target', async () => {
+  const nativeSeek = spyOn(playerMpv, 'seekAbsoluteSeconds').mockResolvedValue();
+  const clock = createPlaybackClock();
+  clock.publish(40);
+  const { Fixture, captured } = captureHook(() =>
+    useOptimisticSeek({
+      clock,
+      durationRef: { current: 100 },
+      mpvInitializedRef: { current: true },
+      onUserSeek: () => {},
+      triggerOsd: () => {},
+    }),
+  );
+  renderToStaticMarkup(<Fixture />);
+  const seeking = await captured.promise;
+  expect(await seeking.seek(Number.NaN)).toBe(false);
+  expect(nativeSeek).not.toHaveBeenCalled();
+  nativeSeek
+    .mockResolvedValueOnce()
+    .mockRejectedValueOnce(new Error('second'))
+    .mockRejectedValueOnce(new Error('third'));
+  const results = await Promise.allSettled([
+    seeking.seekRelative(10),
+    seeking.seekRelative(10),
+    seeking.seekRelative(10),
+  ]);
+  expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected', 'rejected']);
+  expect(clock.getSnapshot()).toBe(50);
+  const late = Promise.withResolvers<void>();
+  nativeSeek.mockReturnValueOnce(late.promise);
+  const seek = seeking.seek(100);
+  expect(await seeking.seekRelative(10)).toBe(false);
+  expect(seeking.observeTimeUpdate(99.5, performance.now())).toBe(false);
+  clock.publish(99.5);
+  late.reject(new Error('late'));
+  await expect(seek).rejects.toThrow('late');
+  expect(clock.getSnapshot()).toBe(99.5);
+  expect(seeking.getSeekTarget()).toBeNull();
+});
+
+test('pointer activity keeps one timer and waits for the last movement', async () => {
+  const { usePointerIdle } = await import('../src/hooks/use-pointer-idle');
+  const { Fixture, captured } = captureHook(() => usePointerIdle());
+  renderToStaticMarkup(<Fixture />);
+  const { wake } = await captured.promise;
+  const now = spyOn(performance, 'now').mockReturnValue(0);
+  const timers: { run: () => void; delay: number }[] = [];
+  const restore = stubGlobal('setTimeout', (run: () => void, delay: number) =>
+    timers.push({ run, delay }),
+  );
+  try {
+    wake();
+    const delay = timers[0].delay;
+    now.mockReturnValue(150);
+    wake();
+    expect(timers).toHaveLength(1);
+    now.mockReturnValue(delay);
+    timers[0].run();
+    expect(timers[1]?.delay).toBe(150);
+    now.mockReturnValue(delay + 150);
+    timers[1].run();
+    expect(timers).toHaveLength(2);
+  } finally {
+    restore();
+    now.mockRestore();
+  }
+});
+
+test('expired player messages stay hidden when animation frames resume', async () => {
+  const { usePlayerUiTimers } = await import('../src/hooks/use-player-ui-timers');
+  let frame: (() => void) | undefined;
+  const timers: (() => void)[] = [];
+  const restore = stubGlobal('window', {
+    requestAnimationFrame: (callback: () => void) => {
+      frame = callback;
+      return 1;
+    },
+    setTimeout: (callback: () => void) => timers.push(callback),
+  });
+  const restoreFrame = stubGlobal('cancelAnimationFrame', () => {
+    frame = undefined;
+  });
+  try {
+    const { Fixture, captured } = captureHook(() =>
+      usePlayerUiTimers({
+        mountedRef: { current: true },
+        isPlayingRef: { current: true },
+        controlsHideDelayMs: 1000,
+        osdEnabled: true,
+        setShowControls: () => {},
+      }),
+    );
+    renderToStaticMarkup(<Fixture />);
+    const { announce, osdStore } = await captured.promise;
+    announce('Delayed');
+    for (const timer of timers) timer();
+    frame?.();
+    expect(osdStore.getSnapshot()).toEqual({ action: null, visible: false });
+  } finally {
+    restoreFrame();
+    restore();
+  }
+});
+
 test('progress saves preserve playback identity and recency during pauses and replacements', async () => {
   const restoreWindow = stubGlobal('window', new EventTarget());
   const restoreDocument = stubGlobal('document', new EventTarget());
   const client = testClient();
   const save = spyOn(api, 'saveWatchProgress').mockResolvedValue(undefined);
+  const invalidate = spyOn(client, 'invalidateQueries');
   const now = spyOn(Date, 'now').mockReturnValue(1_000_000);
   const stream: Parameters<typeof usePlaybackProgressPersistence>[0]['stream'] = {
     activeStreamUrl: 'https://example.com/a',
@@ -1391,7 +1575,17 @@ test('progress saves preserve playback identity and recency during pauses and re
     const [, effects] = captureRenderEffects(() => markupWithClient(client, <Fixture />));
     runEffects(effects, cleanups);
     const { saveProgress } = await captured.promise;
-    await saveProgress();
+    const firstWrite = Promise.withResolvers<void>();
+    save.mockImplementationOnce(() => firstWrite.promise);
+    const paused = saveProgress();
+    const exited = saveProgress({ refreshCollections: true });
+    firstWrite.resolve();
+    await Promise.all([paused, exited]);
+    expect(save).toHaveBeenCalledTimes(1);
+    const refreshed = invalidate.mock.calls.map(([filters]) => filters?.queryKey);
+    expect(refreshed.filter((key) => key?.[0] === 'resume-rail')).toHaveLength(1);
+    expect(refreshed.filter((key) => key?.[0] === 'title-watch-progress')).toHaveLength(1);
+    expect(refreshed).toContainEqual(['watchlist']);
     now.mockReturnValue(1_060_000);
     applyResolvedStreamToSession(stream, {
       url: 'https://example.com/b',
@@ -1402,7 +1596,11 @@ test('progress saves preserve playback identity and recency during pauses and re
       streamFamily: 'family:b',
     });
     stream.streamLookupIdRef.current = 'tt-updated-lookup';
+    invalidate.mockClear();
     await saveProgress();
+    const pauseKeys = invalidate.mock.calls.map(([filters]) => filters?.queryKey);
+    expect(pauseKeys).toContainEqual(['watchlist']);
+    expect(pauseKeys).toContainEqual(['dataStats']);
     expect(save).toHaveBeenLastCalledWith(
       expect.objectContaining({
         position: 120,
@@ -1434,7 +1632,7 @@ test('progress saves preserve playback identity and recency during pauses and re
     );
   } finally {
     cleanupEffects(cleanups);
-    restoreSpies(save, now);
+    restoreSpies(save, invalidate, now);
     restoreWindow();
     restoreDocument();
   }
@@ -1518,7 +1716,9 @@ const mpvLifecycleModes = [
   'failed-load',
   'late-listener',
   'init-cleanup-failure',
+  'unmount-during-cleanup',
   'slow-probe',
+  'idle-probe',
   'cancel-before-init',
   'stream-swap',
 ] as const;
@@ -1552,14 +1752,14 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     if (startup) callback({ event: 'property-change', name: 'idle-active', data: true });
     return unlisten;
   });
-  const loadAck = Promise.withResolvers<void>();
+  const commandAck = Promise.withResolvers<void>();
   const recover = mock(async () => false);
   const command = spyOn(playerMpv, 'mpvCommand').mockImplementation(async ({ kind }) => {
     if (kind !== 'load') return;
     if (mode === 'stream-swap') {
       emit?.({ event: 'property-change', name: 'duration', data: 999 });
       emit?.({ event: 'playback-restart' });
-      await loadAck.promise;
+      await commandAck.promise;
     }
     emit?.({ event: 'start-file', playlist_entry_id: 1 });
     if (startup) {
@@ -1567,16 +1767,19 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       emit?.({ event: 'property-change', name: 'idle-active', data: false });
       if (mode === 'failed-load')
         emit?.({ event: 'property-change', name: 'idle-active', data: true });
-      await loadAck.promise;
+      await commandAck.promise;
     }
   });
   const init = spyOn(playerMpv, 'mpvInit').mockImplementation(async () =>
     mode === 'late-listener' ? lateInit.promise : mode === 'stream-swap',
   );
   const destroy = spyOn(playerMpv, 'mpvDestroy').mockResolvedValue();
-  if (mode === 'init-cleanup-failure') {
+  const initFailed = mode === 'init-cleanup-failure' || mode === 'unmount-during-cleanup';
+  if (initFailed) {
     init.mockRejectedValueOnce(new Error('init failed'));
-    destroy.mockRejectedValueOnce(new Error('destroy timed out'));
+    if (mode === 'init-cleanup-failure')
+      destroy.mockRejectedValueOnce(new Error('destroy timed out'));
+    else destroy.mockReturnValueOnce(commandAck.promise);
   }
   const properties = spyOn(playerMpv, 'setMpvProperties').mockResolvedValue([]);
   const audio = spyOn(playerMpv, 'setMpvAudioSettings').mockResolvedValue();
@@ -1592,8 +1795,10 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     eofReached: false,
   };
   const probe = spyOn(playerMpv, 'readPlaybackPositionProbe').mockResolvedValue(snapshot);
+  const playerError = mock((_message: string | null) => {});
   const now = spyOn(performance, 'now').mockReturnValue(1000);
   const clock = createPlaybackClock();
+  const bufferedClock = createPlaybackClock();
   const durationRef = { current: 120 };
   const mpvInitializedRef = { current: false };
   const errorRef = { current: null as string | null };
@@ -1643,7 +1848,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       isPlayingRef: { current: true },
       clock,
       observedPositionRef: { current: null },
-      bufferedClock: createPlaybackClock(),
+      bufferedClock,
       durationRef,
       playbackVerifiedAtRef: { current: startup ? 0 : 1000 },
       errorRef,
@@ -1651,7 +1856,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       forceShowTimeoutRef,
       saveProgressRef: { current: save },
       setIsLoading: () => {},
-      setError: () => {},
+      setError: playerError,
       setStreamError,
       setDuration: () => {},
       setIsPlaying: () => {},
@@ -1710,7 +1915,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     if (mode === 'late-listener') {
       expect(listen).toHaveBeenCalledTimes(1);
       expect(init).toHaveBeenCalledTimes(1);
-      for (const cleanup of cleanups.splice(0).toReversed()) cleanup();
+      cleanupEffects(cleanups.splice(0).toReversed());
       lateListener.resolve(unlisten);
       await Bun.sleep(0);
       expect(unlisten).toHaveBeenCalledTimes(1);
@@ -1723,14 +1928,14 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       expect(destroy).toHaveBeenCalledTimes(1);
       return;
     }
-    if (mode === 'init-cleanup-failure') {
-      await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
+    if (initFailed) {
       expect(command).not.toHaveBeenCalled();
       expect(unlisten).toHaveBeenCalledTimes(1);
       expect(destroy).toHaveBeenCalledTimes(1);
       cleanupEffects(cleanups.splice(0).toReversed());
+      commandAck.resolve();
       await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
-      expect(destroy).toHaveBeenCalledTimes(2);
+      expect(destroy).toHaveBeenCalledTimes(mode === 'init-cleanup-failure' ? 2 : 1);
       return;
     }
     expect(mpvInitializedRef.current).toBe(true);
@@ -1744,7 +1949,7 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     if (mode === 'stream-swap') {
       expect(subtitles).toHaveBeenCalledTimes(1);
       expect(durationRef.current).toBe(0);
-      loadAck.resolve();
+      commandAck.resolve();
       await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
       property('duration', 120);
       expect(durationRef.current).toBe(120);
@@ -1761,6 +1966,22 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
       return;
     }
     expect(subtitles).not.toHaveBeenCalled();
+    if (mode === 'idle-probe') {
+      probe.mockResolvedValue({ ...snapshot, timePos: null, bufferedAhead: null });
+      property('pause', true);
+      // The native read completes after the pause grace, so polling goes idle immediately.
+      now.mockReturnValue(2600);
+      await Bun.sleep(0);
+      now.mockReturnValue(20_000);
+      property('pause', false);
+      await Bun.sleep(0);
+      expect(playerError).toHaveBeenLastCalledWith(null);
+      now.mockReturnValue(28_000);
+      property('pause', false);
+      await Bun.sleep(0);
+      expect(playerError).toHaveBeenLastCalledWith('The player stopped responding. Try again.');
+      return;
+    }
     if (mode === 'slow-probe') {
       const pending = Promise.withResolvers<typeof snapshot>();
       probe.mockReturnValueOnce(pending.promise);
@@ -1806,11 +2027,13 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
         expect(recover).not.toHaveBeenCalled();
         expect(setStreamError).not.toHaveBeenCalled();
       }
-      loadAck.resolve();
+      commandAck.resolve();
       await Bun.sleep(0);
       return;
     }
     property('duration', 120);
+    property('duration', Number.NaN);
+    expect(durationRef.current).toBe(120);
     await seeking!.seek(90);
     const old = Promise.withResolvers<typeof snapshot>();
     probe.mockReturnValueOnce(old.promise);
@@ -1823,7 +2046,9 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     const ack = Promise.withResolvers<void>();
     nativeSeek.mockReturnValueOnce(ack.promise);
     const slowSeek = seeking.seek(40);
+    bufferedClock.publish(20);
     emit?.({ event: 'seek' });
+    expect(bufferedClock.getSnapshot()).toBe(0);
     now.mockReturnValue(5000);
     expect(seeking.isSeekPending()).toBe(false);
     expect(seeking.getSeekTarget()?.commandPending).toBe(true);
@@ -1869,11 +2094,10 @@ test.each(mpvLifecycleModes)('mpv lifecycle (%s)', async (mode) => {
     expect(onEndedChange).toHaveBeenCalledWith(true);
     expect(save).toHaveBeenCalledTimes(1);
   } finally {
-    capturedEffects = null;
-    loadAck.resolve();
+    commandAck.resolve();
     lateListener.resolve(unlisten);
     lateInit.resolve(false);
-    for (const cleanup of cleanups.toReversed()) if (typeof cleanup === 'function') cleanup();
+    cleanupEffects(cleanups.toReversed());
     if (forceShowTimeoutRef.current !== null) clearTimeout(forceShowTimeoutRef.current);
     await playerMpv.enqueuePlayerLifecycle(() => Promise.resolve());
     restoreSpies(
@@ -1912,6 +2136,11 @@ test.each([false, true])(
       },
     };
     client.setQueryData(railKey, [railEntry]);
+    const priorDay = resumeRailQueryKey('2023-12-31');
+    client.setQueryData(priorDay, [{ row: { ...railEntry.row, id: 'another-title' } }]);
+    const priorWrites = client.getQueryState(priorDay)?.dataUpdateCount;
+    const refreshedDay = resumeRailQueryKey('2024-01-02');
+    client.setQueryData(refreshedDay, [railEntry]);
     client.setQueryData(['library'], new Set(['unrelated']));
     const request = Promise.withResolvers<MediaItem | null>();
     const setStatus = spyOn(api, 'setWatchStatus').mockImplementation(() => request.promise);
@@ -1919,6 +2148,8 @@ test.each([false, true])(
     const pending = controller.watchStatusMutation.mutateAsync({ item, status: 'watched' });
     await Bun.sleep(0);
     expect(client.getQueryData(railKey)).toEqual([]);
+    const newer = { row: { ...railEntry.row, episode: 2, last_watched: 2 } };
+    client.setQueryData(refreshedDay, [newer]);
     expect(client.getQueryData(['library'])).toEqual(new Set(['unrelated', item.id]));
     if (success) request.resolve(item);
     else request.reject(new Error('write failed'));
@@ -1926,11 +2157,17 @@ test.each([false, true])(
     else await expect(pending).rejects.toThrow('write failed');
     expect(setStatus).toHaveBeenCalledWith(item, 'watched');
     expect(client.getQueryData(railKey)).toEqual(success ? [] : [railEntry]);
+    expect(client.getQueryState(priorDay)?.dataUpdateCount).toBe(priorWrites);
+    expect(client.getQueryData(refreshedDay)).toEqual([newer]);
     expect(client.getQueryData(['library'])).toEqual(
       new Set(success ? ['unrelated', item.id] : ['unrelated']),
     );
   },
 );
+
+function seasonOneEpisode(streamLookupId: string, episode: number, id = `e${episode}`) {
+  return { id, season: 1, episode, streamLookupId, streamSeason: 1, streamEpisode: episode };
+}
 
 test.each([null, 'watched'] as const)(
   'Season completion refreshes library relations and Undo restores status %s',
@@ -1941,7 +2178,7 @@ test.each([null, 'watched'] as const)(
       title: 'One season',
       type: 'series',
       isAnime: false,
-      episodes: [{ id: 'e1', season: 1, episode: 1 }],
+      episodes: [seasonOneEpisode('season-library', 1)],
     };
     const progress = { episodeProgress: {}, watchedEpisodeCeiling: {} };
     const mark = spyOn(api, 'setEpisodesWatched').mockResolvedValue([
@@ -2354,10 +2591,23 @@ const DETAILS_FLOW_ITEM: MediaDetails = {
   title: 'Details flow',
   description: 'Series summary',
   episodes: [
-    { id: 'e1', season: 1, episode: 1, title: 'Pilot', overview: 'Pilot overview' },
-    { id: 'e2', season: 1, episode: 2, title: 'Secret reveal', overview: 'Secret overview' },
+    {
+      ...seasonOneEpisode('details-flow', 1),
+      title: 'Pilot',
+      overview: 'Pilot overview',
+    },
+    {
+      id: 'e2',
+      season: 1,
+      episode: 2,
+      title: 'Secret reveal',
+      overview: 'Secret overview',
+      streamLookupId: 'tt123',
+      streamSeason: 0,
+      streamEpisode: 12,
+    },
   ],
-  seasons: [{ number: 1, episodeCount: 2 }],
+  seasons: [{ number: 1, startIndex: 0, episodeCount: 2 }],
 };
 
 test.each(['pending', 'error', 'enabled', 'disabled'] as const)(
@@ -2427,6 +2677,11 @@ test.each(['pending', 'error', 'enabled', 'disabled'] as const)(
         else controller.openEpisodeStreamSelector(DETAILS_FLOW_ITEM.episodes![1]);
         expect(target).toMatchObject({
           targetMasked: masked,
+          streamId: 'tt123',
+          season: 0,
+          episode: 12,
+          absoluteSeason: 1,
+          absoluteEpisode: 2,
           episodeTitle: masked ? 'Episode 2' : 'Secret reveal',
           overview: masked ? 'Series summary' : 'Secret overview',
         });
@@ -2468,7 +2723,7 @@ test.each([
       : result;
   });
   try {
-    const episode = { id: 'tt2293640:1:1', season: 1, episode: 1 };
+    const episode = seasonOneEpisode('tt2293640', 1, 'tt2293640:1:1');
     const [controller] = captureRenderEffects(() =>
       captureWithClient(testClient(), () =>
         detailsSelector.useDetailsStreamSelector({
@@ -2500,15 +2755,12 @@ test.each([
   { reopen: true, search: true },
 ])('Player return cleanup preserves episode pane memory (%j)', async ({ reopen, search }) => {
   const client = testClient();
+  const id = `${DETAILS_FLOW_ITEM.id}-${reopen}-${search}`;
   const item: MediaDetails = {
     ...DETAILS_FLOW_ITEM,
-    id: `${DETAILS_FLOW_ITEM.id}-${reopen}-${search}`,
-    episodes: Array.from({ length: 80 }, (_, index) => ({
-      id: `e${index + 1}`,
-      season: 1,
-      episode: index + 1,
-    })),
-    seasons: [{ number: 1, episodeCount: 80 }],
+    id,
+    episodes: Array.from({ length: 80 }, (_, index) => seasonOneEpisode(id, index + 1)),
+    seasons: [{ number: 1, startIndex: 0, episodeCount: 80 }],
   };
   const route = `/details/series/${item.id}`;
   client.setQueryData(api.detailsQueryOptions('series', item.id).queryKey, item);
@@ -2648,8 +2900,11 @@ test('Calendar keeps upcoming placeholders only for the same watched filter', ()
       : undefined;
   // A previous query under another filter must not seed placeholders.
   expect(placeholder([...query.queryKey.slice(0, 4), false])).toBeUndefined();
-  // The same range + filter reuses the previous page, minus stale days.
-  expect(placeholder(query.queryKey)).toEqual(previous);
+  expect(placeholder([...query.queryKey.slice(0, 3), 'another-day', true])).toBeUndefined();
+  // Only overlapping dates can render, and the today badge keeps its full count.
+  expect(placeholder([query.queryKey[0], 'start', 'end', ...query.queryKey.slice(3)])).toBe(
+    previous,
+  );
 });
 
 test.each([false, true])(
@@ -2773,6 +3028,8 @@ const ADD_TITLES_PROPS = {
   returnFocusRef: { current: null },
 };
 const AddTitlesFixture = () => <AddTitlesDialog {...ADD_TITLES_PROPS} />;
+const discoverTitlesOptions = () =>
+  searchCatalogQueryOptions({ query: '', type: 'all', feed: 'popular', genres: [] }, 2026);
 
 test('Optimistic library removal leaves unrelated filtered snapshots fresh at their original time', () => {
   const client = createClient();
@@ -2817,11 +3074,15 @@ test.each([false, true])(
 test.each([false, true])('Incomplete Discover titles remain retryable (empty=%j)', (empty) => {
   const client = createClient();
   mockInitialState('library', 'discover');
-  client.setQueryData([...SEARCH_CATALOG_QUERY_KEY, 'add-titles-discover', undefined], {
-    items: empty ? [] : [{ id: 'saved-title', title: 'Saved title', type: 'movie' }],
-    partial: true,
-    exhausted: true,
-    continuation: { seenKeys: [] },
+  client.setQueryData(discoverTitlesOptions().queryKey, {
+    pages: [
+      {
+        items: empty ? [] : [{ id: 'saved-title', title: 'Saved title', type: 'movie' }],
+        partial: true,
+        exhausted: true,
+      },
+    ],
+    pageParams: [undefined],
   });
   const markup = renderPage(AddTitlesFixture, '/profile?tab=lists', client);
   expect(markup).toContain('Retry');
@@ -2901,20 +3162,29 @@ test.each(['library', 'discover'])(
       continuation: { seenKeys: [] },
     });
     const state = mockInitialState('library', source);
-    const observers: InstanceType<typeof QueryObserver>[] = [];
-    const unsubscribes: (() => void)[] = [];
+    const cleanup: (() => void)[] = [];
     try {
       markupWithClient(client, <AddTitlesFixture />);
       for (const query of client.getQueryCache().getAll()) {
-        const observer = new QueryObserver(client, query.options);
-        observers.push(observer);
-        unsubscribes.push(observer.subscribe(() => {}));
+        const observer =
+          query.queryKey[0] === SEARCH_CATALOG_QUERY_KEY[0]
+            ? new InfiniteQueryObserver(client, {
+                ...discoverTitlesOptions(),
+                enabled: source === 'discover',
+              })
+            : new QueryObserver(client, query.options);
+        const unsubscribe = observer.subscribe(() => {});
+        cleanup.push(() => {
+          unsubscribe();
+          observer.destroy();
+        });
       }
       await client.refetchQueries({ type: 'active' });
       expect(library).toHaveBeenCalledTimes(source === 'library' ? 1 : 0);
       expect(discover).toHaveBeenCalledTimes(source === 'discover' ? 1 : 0);
       const discoverQuery = client.getQueryCache().findAll({
-        queryKey: [...SEARCH_CATALOG_QUERY_KEY, 'add-titles-discover'],
+        queryKey: discoverTitlesOptions().queryKey,
+        exact: true,
       });
       expect(discoverQuery).toHaveLength(1);
       await invalidateDiscoveryQueries(client);
@@ -2924,12 +3194,57 @@ test.each(['library', 'discover'])(
       expect(discover).toHaveBeenCalledTimes(source === 'discover' ? 3 : 0);
       expect(discoverQuery[0].state.isInvalidated).toBe(source === 'library');
     } finally {
-      for (const unsubscribe of unsubscribes) unsubscribe();
-      for (const observer of observers) observer.destroy();
+      for (const dispose of cleanup) dispose();
       restoreSpies(state, library, discover);
     }
   },
 );
+
+test('Discover picker loads a continuation after an empty page', async () => {
+  const client = testClient();
+  mockInitialState('library', 'discover');
+  const options = discoverTitlesOptions();
+  const continuation = { seenKeys: [], skip: 20 };
+  const item = { id: 'later-title', title: 'Later title', type: 'movie' };
+  const fetchPage = spyOn(api, 'querySearchCatalogPage').mockResolvedValue({
+    items: [item],
+    exhausted: true,
+    partial: false,
+    continuation: { seenKeys: [] },
+  });
+  client.setQueryData(options.queryKey, {
+    pages: [{ items: [], exhausted: false, partial: false, continuation }],
+    pageParams: [undefined],
+  });
+  const loadMore = captureWithClient(client, () => {
+    const content = AddTitlesDialog(ADD_TITLES_PROPS).props.children.props.children;
+    const results = content.at(-2);
+    const paging = results.props.children.at(-1);
+    return paging.props.children.at(-1).props.onClick;
+  });
+  const observer = new InfiniteQueryObserver(client, options);
+  const updated = Promise.withResolvers<void>();
+  const unsubscribe = observer.subscribe((result) => {
+    if (result.data?.pages.length === 2) updated.resolve();
+  });
+  renderDialogPortal = true;
+  try {
+    const first = markupWithClient(client, <AddTitlesFixture />);
+    expect(first).toContain('Load more');
+    expect(first).not.toContain('No titles match your search.');
+    loadMore();
+    await updated.promise;
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[0].continuation).toEqual(continuation);
+    const settled = markupWithClient(client, <AddTitlesFixture />);
+    expect(settled).toContain('aria-label="Later title"');
+    expect(settled).not.toContain('Load more');
+  } finally {
+    renderDialogPortal = false;
+    unsubscribe();
+    observer.destroy();
+  }
+});
 
 test.each([false, true])(
   'Details hero renders country and awards facts only when metadata provides them (populated=%s)',
@@ -2954,8 +3269,6 @@ test.each([false, true])(
     client.setQueryData(api.titleCreditsQueryOptions('anime', id).queryKey, {
       source: 'anilist',
       people: [],
-      facts: {},
-      streamingLinks: [],
       nextAiringEpisode: { episode: 7, airingAt: 4_000_000_000 },
     } satisfies TitleCredits);
     client.setQueryData(APP_UI_PREFERENCES_QUERY_KEY, DEFAULT_APP_UI_PREFERENCES);
@@ -3081,9 +3394,10 @@ function streamSelectorFixture(
       playableCount: Number(available),
       p2pCount: 0,
       cachedCount: 0,
+      totalBatchCount: 0,
       batchCount: 0,
       episodeLikeCount: 0,
-      sourceHealth: { degraded: 0, offline: 0, pending: 0 },
+      sourceHealth: { returned: Number(available), degraded: 0, offline: 0, pending: 0 },
     },
   };
 }
@@ -3214,6 +3528,15 @@ test.each([false, true])(
       } else {
         expect(progress).toBeDefined();
         progress!(data);
+        const row = client.getQueryData<StreamSelectorData>(key)!.streams[0];
+        const original = client.getQueryData(key);
+        progress!(structuredClone(data));
+        expect(client.getQueryData(key)).toBe(original);
+        const added = { ...row, streamKey: 'added' };
+        progress!({ ...data, streams: [added, structuredClone(row)] });
+        expect(client.getQueryData<StreamSelectorData>(key)!.streams[1]).toBe(row);
+        progress!(structuredClone(data));
+        expect(client.getQueryData<StreamSelectorData>(key)!.streams[0]).toBe(row);
       }
       expect(client.getQueryData<StreamSelectorData>(key)?.streams).toEqual(data.streams);
       const settled = streamSelectorFixture(false);
@@ -3227,8 +3550,80 @@ test.each([false, true])(
   },
 );
 
+test('Cancelled selector requests cannot republish progress into the cache', async () => {
+  const client = testClient(false);
+  const target = { type: 'movie' as const, id: 'selector-cancel-test' };
+  const key = selectorSourceKey(target);
+  const pending = Promise.withResolvers<StreamSelectorData>();
+  const fetch = spyOn(api, 'getStreamSelectorData').mockReturnValue(pending.promise);
+  try {
+    const view = captureWithClient(client, () =>
+      useStreamSelectorController({ target, open: true, onClose: () => {} }),
+    );
+    view.refetchStreams();
+    const progress = fetch.mock.calls[0]![6]!;
+    await client.cancelQueries({ queryKey: key });
+    progress(streamSelectorFixture());
+    expect(client.getQueryData(key)).toBeUndefined();
+  } finally {
+    pending.resolve(streamSelectorFixture());
+    fetch.mockRestore();
+  }
+});
+
+test('Selector flushes share a pending save and preserve a later reversal and hidden batch', async () => {
+  const client = testClient(false);
+  const saved = {
+    initialized: true,
+    preferences: { ...DEFAULT_FILTERS, batch: 'packs' as const },
+    defaultPreferences: DEFAULT_FILTERS,
+    episodeDefaultPreferences: DEFAULT_FILTERS,
+  };
+  client.setQueryData(STREAM_SELECTOR_PREFERENCES_QUERY_KEY, saved);
+  const first = Promise.withResolvers<void>();
+  const dismiss = spyOn(toast, 'dismiss').mockReturnValue('dismissed');
+  const patch = spyOn(api, 'patchStreamSelectorPreferences')
+    .mockImplementationOnce(async () => {
+      await first.promise;
+      return { ...saved, preferences: { ...saved.preferences, source: 'cached' } };
+    })
+    .mockResolvedValue(saved);
+  const cleanups: (() => void)[] = [];
+  try {
+    const view = renderWithEffects(
+      () =>
+        captureWithClient(client, () =>
+          useStreamSelectorController({
+            target: { type: 'movie', id: 'tt1' },
+            open: true,
+            onClose: () => {},
+          }),
+        ),
+      cleanups,
+    );
+    view.setFilters({ ...view.filters, source: 'cached' });
+    const writes = [flushPendingAppWrites(), flushPendingAppWrites()];
+    await Bun.sleep(0);
+    expect(patch).toHaveBeenCalledTimes(1);
+    view.setFilters(view.filters);
+    writes.push(flushPendingAppWrites());
+    await Bun.sleep(0);
+    first.resolve();
+    await Promise.all(writes);
+    expect(patch.mock.calls).toEqual([
+      [{ episodeContext: false, source: 'cached' }],
+      [{ episodeContext: false, source: 'all' }],
+    ]);
+    expect(client.getQueryData(STREAM_SELECTOR_PREFERENCES_QUERY_KEY)).toEqual(saved);
+  } finally {
+    first.resolve();
+    cleanupEffects(cleanups);
+    restoreSpies(patch, dismiss);
+  }
+});
+
 test('Selector pool eviction preserves live observers, placeholders, and current filter caches', async () => {
-  type View = { streams: StreamSelectorData['streams'] };
+  type View = { streams: StreamSelectorData['streams']; packs: number };
   const client = testClient(false);
   const target = { type: 'series' as const, id: 'selector-pool-test', season: 1, episode: 1 };
   // `source` keeps the index query enabled — batch alone now splits client-side.
@@ -3249,9 +3644,9 @@ test('Selector pool eviction preserves live observers, placeholders, and current
   const renderView = (streams: StreamSelectorData['streams'], quality = 'all') => {
     client.setQueryData(STREAM_SELECTOR_PREFERENCES_QUERY_KEY, {
       initialized: true,
-      preferences: filters,
+      preferences: { ...filters, quality },
       defaultPreferences: DEFAULT_FILTERS,
-      episodeDefaultPreferences: { ...filters, quality },
+      episodeDefaultPreferences: DEFAULT_FILTERS,
     });
     client.setQueryData<StreamSelectorData>(sourceKey, { ...data, streams });
     const [, effects] = captureRenderEffects(() =>
@@ -3275,18 +3670,24 @@ test('Selector pool eviction preserves live observers, placeholders, and current
   try {
     const first = renderView([row]);
     await observer!.getCurrentQuery().promise;
+    expect(indices).toHaveBeenCalledTimes(1);
+    expect(indices.mock.calls[0]![1]).toMatchObject({ source: 'cached', batch: 'all' });
     oldObserver = new QueryObserver(client, {
       ...(first.options as QueryObserverOptions<View>),
       enabled: false,
     });
     unsubscribeOld = oldObserver.subscribe(() => {});
-    const rows = [row, { ...row, streamKey: 'second' }];
+    const rows = [
+      row,
+      { ...row, streamKey: 'second', presentation: { ...row.presentation, isBatch: true } },
+    ];
     const second = renderView(rows);
     expect(observer!.getCurrentResult().isPlaceholderData).toBe(true);
     expect(observer!.getCurrentResult().data?.streams).toEqual([row]);
     expect(first.isActive()).toBe(false);
     expect(client.getQueryCache().get(first.queryHash)).toBe(first);
     await observer!.getCurrentQuery().promise;
+    expect(observer!.getCurrentResult().data?.packs).toBe(1);
     const filtered = renderView(rows, '720p');
     await observer!.getCurrentQuery().promise;
     expect(client.getQueryCache().get(second.queryHash)).toBe(second);
@@ -3453,11 +3854,97 @@ test('An active native read recovers on reconnect after exhausting its offline r
   }
 });
 
+test('Deferred artwork is scoped to the metadata snapshot that requested it', async () => {
+  const client = testClient();
+  const firstEpisode = { ...seasonOneEpisode('tt1', 1, 'tt1:1:1'), title: 'First episode' };
+  const first = {
+    id: 'tt1',
+    type: 'series',
+    title: 'Series',
+    episodes: [firstEpisode],
+    episodeArtwork: { imdbId: 'tt1', candidates: [0] },
+  };
+  const replacement = { ...first, episodes: [{ ...firstEpisode, title: 'Other provider order' }] };
+  const patches = Promise.withResolvers<[number, string][]>();
+  const request = spyOn(api, 'getEpisodeArtwork').mockReturnValue(patches.promise);
+  const artwork = (item: MediaDetails, visible: boolean) =>
+    captureWithClient(client, () => useEpisodeArtwork(item, visible));
+  expect(artwork(first, false)).toBeUndefined();
+  const [query] = client.getQueryCache().getAll();
+  const observer = new QueryObserver(client, query.options);
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(request).not.toHaveBeenCalled();
+    const loading = observer.refetch();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(artwork(replacement, true)).toBeUndefined();
+    patches.resolve([[0, 'https://static.tvmaze.com/first.jpg']]);
+    await loading;
+    const thumbnails = artwork(first, true);
+    expect(thumbnails?.get(firstEpisode)).toBe('https://static.tvmaze.com/first.jpg');
+    expect(artwork(first, true)).toBe(thumbnails);
+    expect(artwork(replacement, true)).toBeUndefined();
+    expect(first.episodes[0]).toBe(firstEpisode);
+  } finally {
+    patches.resolve([]);
+    unsubscribe();
+    observer.destroy();
+  }
+});
+
+test('A warm Details card prefetches missing progress once without requesting metadata', async () => {
+  const client = testClient();
+  const id = 'cached-card';
+  client.setQueryData(detailsCardQueryKey('movie', id), { id, title: 'Cached', type: 'movie' });
+  const progress = { episodeProgress: {}, watchedEpisodeCeiling: {} };
+  const local = spyOn(api, 'getTitleWatchProgress').mockResolvedValue(progress);
+  const bundle = spyOn(api, 'getDetailsPrefetchBundle').mockResolvedValue({ progress });
+  const prefetch = () =>
+    prefetchDetailsRouteData(client, { mediaId: id, mediaType: 'movie', warmChunk: false });
+  prefetch();
+  prefetch();
+  await pendingDetailsPrefetch('movie', id);
+  prefetch();
+  expect(local).toHaveBeenCalledTimes(1);
+  expect(bundle).not.toHaveBeenCalled();
+  expect(client.getQueryData(titleWatchProgressQueryKey(id))).toEqual(progress);
+});
+
+test('Opening a title reads local resume while its metadata prefetch is pending', async () => {
+  const client = testClient();
+  const id = 'slow-metadata-resume';
+  const bundle = Promise.withResolvers<DetailsPrefetchBundle>();
+  spyOn(api, 'getDetailsPrefetchBundle').mockReturnValue(bundle.promise);
+  const progress = { episodeProgress: {}, watchedEpisodeCeiling: { '1': 4 } };
+  const local = spyOn(api, 'getTitleWatchProgress').mockResolvedValue(progress);
+
+  prefetchDetailsRouteData(client, { mediaId: id, mediaType: 'series', warmChunk: false });
+  const pending = pendingDetailsPrefetch('series', id);
+  const key = titleWatchProgressQueryKey(id);
+  const observerOptions = captureWithClient(client, () => {
+    useTitleWatchProgress(id);
+    return client.getQueryCache().find({ queryKey: key })!.options;
+  });
+  const observer = new QueryObserver(client, observerOptions);
+  try {
+    const read = observer.refetch();
+    expect(local).toHaveBeenCalledWith(id);
+    expect((await read).data).toEqual(progress);
+    bundle.resolve({ progress: { episodeProgress: {}, watchedEpisodeCeiling: {} } });
+    await pending;
+    expect(client.getQueryData(key)).toEqual(progress);
+  } finally {
+    bundle.resolve({ progress });
+    await pending;
+    observer.destroy();
+  }
+});
+
 test.each(['registry', 'manifest'] as const)(
   'Discovery changes detach stale prefetches without breaking current single-flight (%s)',
   async (source) => {
     const client = createClient();
-    const mediaId = 'prefetch-generation-fixture';
+    const mediaId = 'channel:prefetch-generation-fixture';
     const detailsKey = detailsCardQueryKey('movie', mediaId);
     const progressKey = titleWatchProgressQueryKey(mediaId);
     const bundles = [
@@ -3486,6 +3973,9 @@ test.each(['registry', 'manifest'] as const)(
       prefetch();
       expect(fetchBundle).toHaveBeenCalledTimes(1);
       expect(pendingDetailsPrefetch('movie', mediaId)).toBe(firstPending);
+      expect(
+        pendingDetailsPrefetch('movie:channel', 'prefetch-generation-fixture'),
+      ).toBeUndefined();
 
       await (source === 'manifest'
         ? invalidateAddonCapabilityQueries(client, true)
@@ -3527,23 +4017,6 @@ const SECTION_ITEM = {
   title: 'Game of Thrones',
   runtime: '60 min',
 } as MediaDetails;
-
-test('Credits links pass the title identity to their scoped Rust command', async () => {
-  spyOn(appUpdater, 'isTauriDesktopRuntime').mockReturnValue(true);
-  const invoke = spyOn(tauriCore, 'invoke').mockResolvedValue(undefined);
-  await api.openTitleCreditsLink('anime', 'kitsu:8671', 'tt2560140', 'https://anilist.co');
-  expect(invoke).toHaveBeenCalledTimes(1);
-  expect(invoke).toHaveBeenCalledWith(
-    'open_title_credits_link',
-    {
-      mediaType: 'anime',
-      id: 'kitsu:8671',
-      imdbId: 'tt2560140',
-      url: 'https://anilist.co',
-    },
-    undefined,
-  );
-});
 
 const renderSections = (props: Partial<ComponentProps<typeof DetailsSections>> = {}) =>
   renderToStaticMarkup(
@@ -3791,8 +4264,8 @@ test('Season completion remains available for the last unwatched episode', () =>
     id,
     type: 'series',
     title: 'Season completion',
-    episodes: [1, 2].map((episode) => ({ id: `e${episode}`, season: 1, episode })),
-    seasons: [{ number: 1, episodeCount: 2 }],
+    episodes: [1, 2].map((episode) => seasonOneEpisode(id, episode)),
+    seasons: [{ number: 1, startIndex: 0, episodeCount: 2 }],
   };
   client.setQueryData(api.detailsQueryOptions('series', id).queryKey, details);
   client.setQueryData(titleWatchProgressQueryKey(id), {
@@ -4112,10 +4585,8 @@ test.each([true, false])(
     const client = createClient();
     const countdown = createSubscribableStore<number | null>(null);
     const episode = {
-      id: 'tt1:1:2',
+      ...seasonOneEpisode('tt1', 2, 'tt1:1:2'),
       title: 'The Secret Villain Reveal',
-      season: 1,
-      episode: 2,
       thumbnail: 'https://cdn.example/spoiler-still.jpg',
     };
     const markup = markupWithClient(
@@ -4146,16 +4617,14 @@ test('Calendar applies shorter freshness to partial schedules than complete sche
     .find<CalendarSchedule>({ queryKey: ['calendar-events'], exact: false });
   if (!query) throw new Error('Calendar query missing');
   const { staleTime } = query.options as QueryObserverOptions<CalendarSchedule>;
-  expect(typeof staleTime).toBe('function');
-  const resolveStaleTime = staleTime as (q: typeof query) => number;
-  const partial: CalendarSchedule = { trackedCount: 2, missingCount: 1, days: [], upcoming: [] };
-  const complete: CalendarSchedule = { trackedCount: 2, missingCount: 0, days: [], upcoming: [] };
-  expect(
-    resolveStaleTime({ ...query, state: { ...query.state, data: partial } } as typeof query),
-  ).toBe(CALENDAR_PARTIAL_STALE_TIME_MS);
-  expect(
-    resolveStaleTime({ ...query, state: { ...query.state, data: complete } } as typeof query),
-  ).toBe(CALENDAR_EVENTS_STALE_TIME_MS);
+  if (typeof staleTime !== 'function') throw new Error('Expected dynamic calendar freshness');
+  for (const [missingCount, expected] of [
+    [1, CALENDAR_PARTIAL_STALE_TIME_MS],
+    [0, CALENDAR_EVENTS_STALE_TIME_MS],
+  ] as const) {
+    query.setData({ trackedCount: 2, missingCount, days: [], upcoming: [] });
+    expect(staleTime(query)).toBe(expected);
+  }
 });
 
 test('Overlapping library and list edits reconcile both caches', async () => {
@@ -4178,17 +4647,18 @@ test('Background manifest routing refresh invalidates details, calendar, and add
     hideWatched: false,
   });
   const subtitlesKey = addonSubtitlesQueryKey('series', 'tt123', 1, 1);
-  for (const key of [detailsKey, calendarKey, subtitlesKey]) {
+  const keys = [detailsKey, calendarKey, subtitlesKey, RECENT_WATCH_SEED_QUERY_KEY];
+  for (const key of keys) {
     client.setQueryData(key, { ok: true });
   }
 
   await invalidateAddonCapabilityQueries(client, false);
-  for (const key of [detailsKey, calendarKey, subtitlesKey]) {
+  for (const key of keys) {
     expect(client.getQueryState(key)?.isInvalidated).toBe(false);
   }
 
   await invalidateAddonCapabilityQueries(client, true);
-  for (const key of [detailsKey, calendarKey, subtitlesKey]) {
+  for (const key of keys) {
     expect(client.getQueryState(key)?.isInvalidated).toBe(true);
   }
 });

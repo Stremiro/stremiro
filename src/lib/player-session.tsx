@@ -161,7 +161,7 @@ export function PlayerRouteRegistrar() {
   return null;
 }
 
-const LazyPlayer = lazy(() => routeChunks.player().then((m) => ({ default: m.Player })));
+const LazyPlayer = lazy(routeChunks.player);
 
 export interface PlayerLoadingActions {
   chooseStream: () => void;

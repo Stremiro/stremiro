@@ -30,7 +30,6 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useNearViewport } from '@/hooks/use-near-viewport';
 import { useOnlineStatus } from '@/hooks/use-online-status';
 import { api, getErrorMessage, isNoCapableAddonError, type MediaItem } from '@/lib/api';
-import { similarTitlesQueryKey } from '@/lib/api-discovery';
 import {
   MEDIA_ROW_STALE_TIME_MS,
   RECENT_WATCH_SEED_QUERY_KEY,
@@ -132,8 +131,8 @@ function RecentWatchRecommendations() {
               key={`${recentWatchSeed.type}:${recentWatchSeed.id}`}
               icon={Sparkles}
               title={`Because you watched ${recentWatchSeed.title}`}
-              queryKey={similarTitlesQueryKey(recentWatchSeed)}
-              queryFn={() => api.querySimilarTitles(recentWatchSeed)}
+              {...api.similarTitlesQueryOptions(recentWatchSeed)}
+              railId={`recent-watch:${recentWatchSeed.type}:${recentWatchSeed.id}`}
               enabled={isOnline}
               minItems={4}
             />
@@ -228,6 +227,7 @@ export function Home() {
 }
 
 interface CatalogRailProps {
+  railId?: string;
   title: string;
   titleHref?: string;
   icon: LucideIcon;
@@ -260,6 +260,7 @@ function CatalogRail({
   titleHref,
   icon,
   queryKey,
+  railId,
   queryFn,
   enabled,
   minItems = 1,
@@ -326,7 +327,7 @@ function CatalogRail({
       icon={icon}
       title={titleHref ? <RailTitleLink to={titleHref} title={title} /> : title}
       // Scroll memory keyed by the query — stable across remounts.
-      railId={`media-row:${queryKey.join(':')}`}
+      railId={railId ?? `media-row:${queryKey.join(':')}`}
       items={data}
       isLoading={isLoading}
       isPlaceholderData={isPlaceholderData}
@@ -334,10 +335,6 @@ function CatalogRail({
       getItemKey={mediaCardRailKey}
       renderItem={renderMediaCardRailItem}
       headerContent={error && !notice && <div className='mt-3'>{retryBanner}</div>}
-      viewportClassName={cn(
-        'transition-opacity duration-200 motion-reduce:transition-none',
-        isPlaceholderData && 'opacity-60 delay-150',
-      )}
     />
   );
 }

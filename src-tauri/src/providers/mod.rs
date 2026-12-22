@@ -208,16 +208,16 @@ pub(crate) struct MediaItem {
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct MediaDetails {
     pub id: String,
-    #[serde(rename = "imdbId", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "imdbId", skip_serializing_if = "Option::is_none")]
     pub imdb_id: Option<String>,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backdrop: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
     #[serde(rename = "displayYear", skip_serializing_if = "Option::is_none")]
     pub display_year: Option<String>,
@@ -226,34 +226,32 @@ pub(crate) struct MediaDetails {
     pub release_date: Option<String>,
     #[serde(rename = "type")]
     pub type_: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<String>,
-    #[serde(
-        rename = "ratingPercent",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "ratingPercent", skip_serializing_if = "Option::is_none")]
     pub rating_percent: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub awards: Option<String>,
     /// Derived by `normalize_media_details` from type/id/genre+country — addon
     /// input never sets it (parse writes `false`).
     #[serde(rename = "isAnime")]
     pub is_anime: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trailers: Option<Vec<Trailer>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub episodes: Option<Vec<Episode>>,
+    #[serde(rename = "episodeArtwork", skip_serializing_if = "Option::is_none")]
+    pub episode_artwork: Option<addon_resource::EpisodeArtworkPlan>,
     /// Season summary of the sorted `episodes` — populated iff `episodes` is.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seasons: Option<Vec<MediaSeason>>,
 }
 
@@ -261,7 +259,8 @@ pub(crate) struct MediaDetails {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MediaSeason {
     pub number: u32,
-    pub episode_count: u32,
+    pub start_index: usize,
+    pub episode_count: usize,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -276,7 +275,7 @@ pub(crate) struct Trailer {
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct Episode {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub season: u32,
     pub episode: u32,
@@ -285,9 +284,9 @@ pub(crate) struct Episode {
     pub released: Option<String>,
     #[serde(rename = "releaseDate", skip_serializing_if = "Option::is_none")]
     pub release_date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     /// Backend-normalized playback lookup ID.
     #[serde(rename = "streamLookupId", skip_serializing_if = "Option::is_none")]
@@ -303,9 +302,30 @@ pub(crate) struct Episode {
     pub alternate_video_id: Option<String>,
 }
 
+/// Canonical IMDb title identity for provider lookups.
+pub(crate) fn normalize_imdb_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    if !(3..=32).contains(&bytes.len())
+        || !bytes[..2].eq_ignore_ascii_case(b"tt")
+        || !bytes[2..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn resolve_imdb_id(id: &str, imdb_id: Option<&str>) -> Option<String> {
+    imdb_id
+        .and_then(normalize_imdb_id)
+        .or_else(|| normalize_imdb_id(id))
+}
+
 pub(crate) mod addon_manifest;
 pub(crate) mod addon_resource;
 pub(crate) mod addons;
+mod anilist;
 pub(crate) mod anime_ids;
 pub(crate) mod anime_recommendations;
 pub(crate) mod enrichment;
@@ -313,6 +333,7 @@ pub(crate) mod fetch_policy;
 pub(crate) mod skip_times;
 pub(crate) mod title_credits;
 pub(crate) mod ttl_cache;
+mod tvmaze;
 
 /// First 4-ASCII-digit run at or after `start`, with the run's start index so
 /// a caller can resume one byte later ("1232019" skips 1232, finds 2019).
@@ -420,7 +441,7 @@ pub(crate) fn write_cache_file(
 ) -> Option<()> {
     let directory = path.parent()?;
     std::fs::create_dir_all(directory).ok()?;
-    let mut files: Vec<_> = std::fs::read_dir(directory)
+    let files: Vec<_> = std::fs::read_dir(directory)
         .ok()?
         .filter_map(Result::ok)
         .filter_map(|entry| {
@@ -430,22 +451,19 @@ pub(crate) fn write_cache_file(
                     .metadata()
                     .and_then(|metadata| metadata.modified())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                (modified, file)
+                std::cmp::Reverse((modified, file))
             })
         })
         .collect();
-    files.sort_unstable();
-    let mut excess = files.len().saturating_sub(max_entries.saturating_sub(1));
-    for (_, victim) in &files {
-        if excess == 0 {
-            break;
+    if files.len() >= max_entries {
+        let mut excess = files.len() - max_entries + 1;
+        let mut oldest = std::collections::BinaryHeap::from(files);
+        while excess > 0 {
+            let std::cmp::Reverse((_, victim)) = oldest.pop()?;
+            if std::fs::remove_file(victim).is_ok() {
+                excess -= 1;
+            }
         }
-        if std::fs::remove_file(victim).is_ok() {
-            excess -= 1;
-        }
-    }
-    if excess > 0 {
-        return None;
     }
     std::fs::write(path, bytes).ok()
 }
@@ -493,6 +511,9 @@ pub(crate) fn write_disk_envelope(
     expires_at: std::time::SystemTime,
     still_fresh: impl FnOnce() -> bool,
 ) -> Option<()> {
+    if body.len() > policy.max_body_bytes {
+        return None;
+    }
     let response = serde_json::from_slice(body).ok()?;
     let bytes = serde_json::to_vec(&DiskEnvelope {
         key,

@@ -319,19 +319,15 @@ impl AddonTransport {
         self.cache.purge_expired();
         self.failure_cache.purge_expired();
         self.fetch_failures.purge_expired();
-        let mut claims = lock_or_recover(&self.refresh_claims);
-        let now = Instant::now();
-        claims.retain(|_, claim| {
-            claim
-                .completed_at
-                .is_none_or(|completed_at| now.duration_since(completed_at) < STREAM_CACHE_TTL)
-        });
+        let mut claims = self.active_refresh_claims();
         if claims.is_empty() {
             claims.shrink_to_fit();
         }
     }
 
-    pub(crate) fn claim_stream_refresh(&self, key: &str) -> Option<StreamRefreshClaim<'_>> {
+    fn active_refresh_claims(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, StreamRefreshState>> {
         let mut claims = lock_or_recover(&self.refresh_claims);
         let now = Instant::now();
         claims.retain(|_, claim| {
@@ -339,6 +335,11 @@ impl AddonTransport {
                 .completed_at
                 .is_none_or(|completed_at| now.duration_since(completed_at) < STREAM_CACHE_TTL)
         });
+        claims
+    }
+
+    pub(crate) fn claim_stream_refresh(&self, key: &str) -> Option<StreamRefreshClaim<'_>> {
+        let mut claims = self.active_refresh_claims();
         if claims.contains_key(key) {
             return None;
         }

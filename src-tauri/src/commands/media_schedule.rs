@@ -1,6 +1,6 @@
 use super::media_commands::fetch_media_details_shared_inner;
 use super::streaming_helpers::push_bounded_error;
-use super::{normalize_media_id, normalize_stream_media_type};
+use super::{normalize_owned_media_id, normalize_stream_media_type};
 use crate::operational_log::{field, log_warn};
 use crate::providers::{addon_resource::AddonResourceClient, push_unique, MediaDetails};
 use futures_util::stream::{self, StreamExt};
@@ -43,17 +43,25 @@ pub(super) enum ScheduleDelivery<'a> {
     WarmUntil(Duration),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ScheduleKind {
+    Movie,
+    Calendar,
+    UpNext,
+}
+
 pub(super) fn build_media_schedule(
     details: &MediaDetails,
     requested_id: &str,
-    include_episodes: bool,
+    kind: ScheduleKind,
 ) -> MediaSchedule {
     let mut episodes = details
         .episodes
         .as_deref()
-        .filter(|_| include_episodes)
+        .filter(|_| !matches!(kind, ScheduleKind::Movie))
         .into_iter()
         .flatten()
+        .filter(|episode| episode.release_date.is_some() || matches!(kind, ScheduleKind::UpNext))
         .map(|episode| MediaScheduleEpisode {
             release_date: episode.release_date.clone(),
             id: episode.id.clone(),
@@ -87,13 +95,18 @@ async fn fetch_schedule(
     client: &AddonResourceClient,
     media_type: &str,
     id: &str,
+    kind: ScheduleKind,
 ) -> Result<MediaSchedule, String> {
-    let details = fetch_media_details_shared_inner(app, client, media_type, id).await?;
-    Ok(build_media_schedule(
-        &details,
-        id,
-        matches!(media_type, "series" | "anime"),
-    ))
+    let kind = match media_type {
+        "series" | "anime" => kind,
+        _ => ScheduleKind::Movie,
+    };
+    let preference = match kind {
+        ScheduleKind::Movie => super::addon_registry::MetaPreference::FirstValid,
+        _ => super::addon_registry::MetaPreference::PreferEpisodes,
+    };
+    let details = fetch_media_details_shared_inner(app, client, media_type, id, preference).await?;
+    Ok(build_media_schedule(&details, id, kind))
 }
 
 pub(super) async fn fetch_media_schedules(
@@ -105,7 +118,7 @@ pub(super) async fn fetch_media_schedules(
     let mut fetch_index_by_key: HashMap<String, usize> = HashMap::with_capacity(items.len());
     let mut requests: Vec<(Vec<String>, String, String)> = Vec::with_capacity(items.len());
     for item in items {
-        let Some(id) = normalize_media_id(&item.id) else {
+        let Some(id) = normalize_owned_media_id(item.id) else {
             continue;
         };
         let Some(media_type) = normalize_stream_media_type(&item.media_type, Some(&id)) else {
@@ -141,7 +154,13 @@ pub(super) async fn fetch_media_schedules(
                     let client = app.state::<AddonResourceClient>();
                     tokio::time::timeout(
                         FETCH_DEADLINE,
-                        fetch_schedule(&app, client.inner(), &media_type, &id),
+                        fetch_schedule(
+                            &app,
+                            client.inner(),
+                            &media_type,
+                            &id,
+                            ScheduleKind::UpNext,
+                        ),
                     )
                     .await
                     .unwrap_or_else(|_| Err("Schedule metadata request timed out.".to_string()))
@@ -157,7 +176,7 @@ pub(super) async fn fetch_media_schedules(
                     Err("Schedule metadata task failed.".to_string())
                 })
             } else {
-                fetch_schedule(app, client, &media_type, &id).await
+                fetch_schedule(app, client, &media_type, &id, ScheduleKind::Calendar).await
             };
             (index, request_types, outcome)
         },
@@ -249,7 +268,8 @@ mod tests {
                 _ => {}
             }
             let id = index.to_string();
-            let schedule = build_media_schedule(&test_details(&id, "anime"), &id, false);
+            let schedule =
+                build_media_schedule(&test_details(&id, "anime"), &id, ScheduleKind::Calendar);
             let mut types = vec!["anime".to_string()];
             if index == 200 {
                 types.push("series".to_string());

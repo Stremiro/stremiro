@@ -9,6 +9,8 @@ use std::collections::{hash_map::Entry, HashMap};
 use tauri::{command, AppHandle, Window};
 use tauri_plugin_libmpv::MpvExt;
 
+pub(super) const MAX_TRACK_LIST_COUNT: i64 = 1_024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PlayerTrackType {
@@ -69,25 +71,20 @@ pub(crate) struct ObservedTrackIds {
     sub: Option<i64>,
 }
 
-pub(crate) fn mpv_property(
-    app: &AppHandle,
-    window_label: &str,
-    name: impl Into<Vec<u8>> + AsRef<str>,
-    format: &str,
-) -> Option<serde_json::Value> {
-    app.mpv().get_property(name, format, window_label).ok()
-}
-
 fn property_i64(value: Option<serde_json::Value>) -> Option<i64> {
     value.and_then(|value| value.as_i64())
 }
 
-pub(crate) fn property_flag(value: Option<serde_json::Value>) -> bool {
+pub(crate) fn property_flag(value: Option<serde_json::Value>) -> Option<bool> {
     // mpv flag responses arrive as bool or 0/1 depending on the wrapper.
-    match value {
-        Some(serde_json::Value::Bool(flag)) => flag,
-        Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
-        _ => false,
+    match value? {
+        serde_json::Value::Bool(flag) => Some(flag),
+        serde_json::Value::Number(number) => match number.as_i64()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -95,7 +92,7 @@ fn property_non_blank(value: Option<serde_json::Value>) -> Option<String> {
     let serde_json::Value::String(value) = value? else {
         return None;
     };
-    super::normalize_non_empty(&value)
+    crate::providers::bound_optional(Some(value), usize::MAX)
 }
 
 fn normalize_track_codec(raw: &str) -> Option<String> {
@@ -103,30 +100,22 @@ fn normalize_track_codec(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = match trimmed.to_ascii_lowercase().as_str() {
-        "eac3" => "EAC3",
-        "ac3" => "AC3",
-        "truehd" => "TrueHD",
-        "dts" => "DTS",
-        "aac" => "AAC",
-        "opus" => "Opus",
-        "flac" => "FLAC",
-        "vorbis" => "Vorbis",
-        "mp3" => "MP3",
-        "mp2" => "MP2",
-        "alac" => "ALAC",
-        "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_bluray" => "PCM",
-        "subrip" | "srt" => "SRT",
-        "ass" | "ssa" => "ASS",
-        "hdmv_pgs_subtitle" | "pgssub" => "PGS",
-        "webvtt" | "vtt" => "VTT",
-        "dvd_subtitle" | "vobsub" => "VobSub",
-        "mov_text" => "TX3G",
-        "srv3" => "SRV3",
-        "dvb_subtitle" => "DVB",
-        "hdmv_text_subtitle" => "Text",
-        "eia_608" | "eia_708" => "CC",
-        _ => return Some(trimmed.to_ascii_uppercase()),
+    let uppercase = trimmed.to_ascii_uppercase();
+    let normalized = match uppercase.as_str() {
+        "TRUEHD" => "TrueHD",
+        "OPUS" => "Opus",
+        "VORBIS" => "Vorbis",
+        "PCM_S16LE" | "PCM_S24LE" | "PCM_S32LE" | "PCM_F32LE" | "PCM_BLURAY" => "PCM",
+        "SUBRIP" => "SRT",
+        "SSA" => "ASS",
+        "HDMV_PGS_SUBTITLE" | "PGSSUB" => "PGS",
+        "WEBVTT" => "VTT",
+        "DVD_SUBTITLE" | "VOBSUB" => "VobSub",
+        "MOV_TEXT" => "TX3G",
+        "DVB_SUBTITLE" => "DVB",
+        "HDMV_TEXT_SUBTITLE" => "Text",
+        "EIA_608" | "EIA_708" => "CC",
+        _ => return Some(uppercase),
     };
     Some(normalized.to_string())
 }
@@ -154,32 +143,24 @@ fn read_track_list(
     window_label: &str,
     observed_ids: Option<ObservedTrackIds>,
 ) -> Result<Vec<PlayerTrack>, String> {
-    let count = app
-        .mpv()
+    let mpv = app.mpv();
+    let count = mpv
         .get_property("track-list/count", "int64", window_label)
         .map_err(|error| format!("mpv track-count read failed: {error}"))?;
     let Some(count) = count.as_i64().filter(|count| *count > 0) else {
         return Ok(Vec::new());
     };
 
-    let selected = observed_ids.unwrap_or_else(|| ObservedTrackIds {
-        audio: property_i64(mpv_property(
-            app,
-            window_label,
-            "current-tracks/audio/id",
-            "int64",
-        )),
-        sub: property_i64(mpv_property(
-            app,
-            window_label,
-            "current-tracks/sub/id",
-            "int64",
-        )),
+    let selected = observed_ids.unwrap_or_else(|| {
+        let id = |name: &str| property_i64(mpv.get_property(name, "int64", window_label).ok());
+        ObservedTrackIds {
+            audio: id("current-tracks/audio/id"),
+            sub: id("current-tracks/sub/id"),
+        }
     });
 
     // `count` is mpv's own track count — duplicates only merge, never exceed it.
     // Clamp both the reservation and scan loop so a bogus count can't stall `MPV_OP_GATE`.
-    const MAX_TRACK_LIST_COUNT: i64 = 1_024;
     if count > MAX_TRACK_LIST_COUNT {
         log_warn(
             "player-tracks",
@@ -198,12 +179,8 @@ fn read_track_list(
 
     for index in 0..bounded_count {
         let read = |name: &str, format: &str| {
-            mpv_property(
-                app,
-                window_label,
-                format!("track-list/{index}/{name}"),
-                format,
-            )
+            mpv.get_property(format!("track-list/{index}/{name}"), format, window_label)
+                .ok()
         };
         let Some(id) = property_i64(read("id", "int64")) else {
             continue;
@@ -219,7 +196,8 @@ fn read_track_list(
             Some("video") => PlayerTrackType::Video,
             _ => continue,
         };
-        let external = property_flag(read("external", "flag"));
+        let flag = |name| property_flag(read(name, "flag")).unwrap_or(false);
+        let external = flag("external");
 
         let mut track = PlayerTrack {
             id,
@@ -246,17 +224,17 @@ fn read_track_list(
             } == Some(id);
             track.lang = property_non_blank(read("lang", "string"));
             track.title = property_non_blank(read("title", "string"));
-            track.codec = property_non_blank(read("codec", "string"))
-                .and_then(|value| normalize_track_codec(&value));
+            track.codec =
+                read("codec", "string").and_then(|value| normalize_track_codec(value.as_str()?));
             if track_type == PlayerTrackType::Audio {
                 track.channel_count =
                     property_i64(read("demux-channel-count", "int64")).filter(|count| *count > 0);
             }
-            track.default_track = property_flag(read("default", "flag"));
-            track.forced = property_flag(read("forced", "flag"));
-            track.hearing_impaired = property_flag(read("hearing-impaired", "flag"));
-            track.commentary = property_flag(read("commentary", "flag"));
-            track.original = property_flag(read("original", "flag"));
+            track.default_track = flag("default");
+            track.forced = flag("forced");
+            track.hearing_impaired = flag("hearing-impaired");
+            track.commentary = flag("commentary");
+            track.original = flag("original");
             if external {
                 track.external_filename = property_non_blank(read("external-filename", "string"))
                     .map(super::player_mpv_commands::subtitle_original_url);

@@ -1,6 +1,6 @@
 use super::config_store::addon_configs_generation;
 use super::history_helpers::is_series_like_watch_progress;
-use super::media_normalization::days_in_month;
+use super::media_normalization::day_of_year;
 use super::media_schedule::{
     fetch_media_schedules, MediaSchedule, MediaScheduleRequest, ScheduleDelivery,
 };
@@ -11,11 +11,10 @@ use super::store_helpers::{
 };
 use super::stream_commands::StreamRequestRegistry;
 use super::watch_history_commands::{
-    annotate_watch_progress_list, build_title_watch_history_rows, build_watched_episode_ceiling,
-    title_episode_progress_rows,
+    build_title_watch_history_rows, build_watched_episode_ceiling, title_episode_progress_rows,
 };
 use super::WatchProgress;
-use crate::providers::{addon_resource::AddonResourceClient, ttl_cache::TtlCache, MediaItem};
+use crate::providers::{addon_resource::AddonResourceClient, ttl_cache::TtlCache};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -74,11 +73,10 @@ impl CalendarScheduleCache {
         let mut schedules = HashMap::new();
         let mut missing = Vec::new();
         for mut request in requests {
-            let Some(id) = super::normalize_media_id(&request.id) else {
+            let Some(id) = super::normalize_owned_media_id(request.id) else {
                 continue;
             };
             request.id = id;
-            request.media_type = request.media_type.trim().to_string();
             let key = format!("{source_generation}:{}:{}", request.media_type, request.id);
             if let Some(schedule) = self.entries.get(&key) {
                 schedules.insert(key.clone(), schedule);
@@ -169,14 +167,8 @@ pub(crate) fn date_ordinal(value: &str) -> Option<u32> {
     let year: u32 = value[..4].parse().ok()?;
     let month: u32 = value[5..7].parse().ok()?;
     let day: u32 = value[8..].parse().ok()?;
-    if !(1..=days_in_month(year, month)?).contains(&day) {
-        return None;
-    }
     let before_year = year * 365 + year.div_ceil(4) - year.div_ceil(100) + year.div_ceil(400);
-    let before_month: u32 = (1..month)
-        .filter_map(|month| days_in_month(year, month))
-        .sum();
-    Some(before_year + before_month + day - 1)
+    Some(before_year + day_of_year(year, month, day)? - 1)
 }
 
 impl CalendarRange {
@@ -244,7 +236,7 @@ pub struct CalendarSchedule {
 }
 
 fn calendar_requests(
-    library: impl IntoIterator<Item = MediaItem>,
+    library: impl IntoIterator<Item = ResumeTitleIdentity>,
     history: Vec<ResumeTitleIdentity>,
     statuses: &HashMap<String, String>,
 ) -> Vec<MediaScheduleRequest> {
@@ -282,8 +274,9 @@ fn calendar_requests(
         .into_iter()
         .map(|((_, id), media_type)| MediaScheduleRequest { media_type, id })
         .collect();
-    requests
-        .sort_by(|left, right| (&left.media_type, &left.id).cmp(&(&right.media_type, &right.id)));
+    requests.sort_unstable_by(|left, right| {
+        (&left.media_type, &left.id).cmp(&(&right.media_type, &right.id))
+    });
     requests
 }
 
@@ -306,21 +299,16 @@ struct CalendarWatchProgress {
 
 impl CalendarWatchProgress {
     fn from_history(rows: Vec<WatchProgress>) -> Self {
-        let history = annotate_watch_progress_list(build_title_watch_history_rows(rows));
+        let history = build_title_watch_history_rows(rows);
         Self {
             movie_watched: history
                 .iter()
                 .find(|row| !is_series_like_watch_progress(row))
                 .is_some_and(|row| row.is_watched),
-            episodes: title_episode_progress_rows(&history, None)
-                .map(|((_, season, episode), row)| {
-                    (
-                        (season, episode),
-                        (row.is_watched, row.has_started_watching),
-                    )
-                })
-                .collect(),
             episode_ceiling: build_watched_episode_ceiling(&history),
+            episodes: title_episode_progress_rows(history, None)
+                .map(|(coords, row)| (coords, (row.is_watched, row.has_started_watching)))
+                .collect(),
         }
     }
 }
@@ -353,6 +341,7 @@ fn calendar_events<'a>(
 ) -> Vec<CalendarScheduleEvent> {
     let mut events = Vec::new();
     let mut seen = HashSet::new();
+    let earliest = range.visible_start.as_str().min(&range.upcoming_start);
     for schedule in schedules {
         let is_movie = schedule.type_ == "movie";
         if is_movie {
@@ -386,7 +375,11 @@ fn calendar_events<'a>(
             continue;
         }
         let watch_progress = progress.get(&schedule.id);
-        for episode in &schedule.episodes {
+        // build_media_schedule sorts dated rows once for all calendar snapshots.
+        let start = schedule
+            .episodes
+            .partition_point(|ep| ep.release_date.as_deref().is_some_and(|day| day < earliest));
+        for episode in &schedule.episodes[start..] {
             let Some(date) = calendar_event_date(episode.release_date.as_deref(), range, upcoming)
             else {
                 continue;
@@ -443,7 +436,7 @@ fn calendar_schedule(
             .or_default()
             .push(event);
     }
-    for events in days.values_mut() {
+    for events in days.values_mut().filter(|events| events.len() > 1) {
         // Keep the capped upcoming list in the same order as the calendar day.
         events.sort_by_cached_key(|event| {
             (
@@ -573,6 +566,7 @@ async fn load_calendar_events(
 mod tests {
     use super::super::media_schedule::MediaScheduleEpisode;
     use super::*;
+    use crate::providers::MediaItem;
     use crate::test_helpers::{test_media_item, test_store};
 
     fn range() -> CalendarRange {
@@ -591,7 +585,15 @@ mod tests {
         assert!(date_ordinal("2025-02-29").is_none());
         assert!(date_ordinal("1900-02-29").is_none());
         assert!(date_ordinal("2000-02-29").is_some());
-        assert!(date_ordinal("2026-01-01Z").is_none());
+        for invalid in [
+            "2026-01-01Z",
+            "2026-00-01",
+            "2026-13-01",
+            "2026-04-31",
+            "2026-01-00",
+        ] {
+            assert!(date_ordinal(invalid).is_none());
+        }
         assert_eq!(
             date_ordinal("2026-01-01").unwrap() - date_ordinal("2025-12-31").unwrap(),
             1
@@ -626,11 +628,11 @@ mod tests {
         let statuses = HashMap::from([("ttdrop".into(), "dropped".into())]);
         let requests = calendar_requests(
             vec![
-                test_media_item("ttshared", "series"),
-                test_media_item("ttlist", "series"),
-                test_media_item("ttshared", "series"),
-                test_media_item("ttdrop", "movie"),
-                test_media_item("ttchannel", "channel"),
+                test_media_item("ttshared", "series").into(),
+                test_media_item("ttlist", "series").into(),
+                test_media_item("ttshared", "series").into(),
+                test_media_item("ttdrop", "movie").into(),
+                test_media_item("ttchannel", "channel").into(),
             ],
             Vec::new(),
             &statuses,
@@ -686,7 +688,7 @@ mod tests {
         assert!(library.is_empty());
         let identities =
             super::super::list_commands::read_list_item_identities(&fixture.store).unwrap();
-        assert!(identities.iter().all(|item| item.description.is_none()));
+        assert_eq!(identities.len(), 2);
         let requests = calendar_requests(
             library.into_iter().chain(identities),
             Vec::new(),
@@ -752,9 +754,9 @@ mod tests {
         ];
         let requests = calendar_requests(
             vec![
-                test_media_item("tt123", "series"),
-                test_media_item("ttdrop", "series"),
-                test_media_item("ttmovie", "movie"),
+                test_media_item("tt123", "series").into(),
+                test_media_item("ttdrop", "series").into(),
+                test_media_item("ttmovie", "movie").into(),
             ],
             history,
             &statuses,
@@ -791,10 +793,8 @@ mod tests {
                     "anime",
                     vec![
                         episode("outside", "2025-12-27"),
-                        episode("valid", "2026-01-01T00:00:00Z"),
-                        episode("bad", "2026-02-30"),
-                        episode("edge", "2026-02-07"),
                         episode("reused", "2025-12-27"),
+                        episode("valid", "2026-01-01T00:00:00Z"),
                         episode("reused", "2026-01-01"),
                         MediaScheduleEpisode {
                             episode: 2,
@@ -804,13 +804,15 @@ mod tests {
                             season: 2,
                             ..episode("reused", "2026-01-03")
                         },
+                        episode("edge", "2026-02-07"),
+                        episode("bad", "2026-02-30"),
                     ],
                 ),
                 schedule(
                     "series",
                     vec![
-                        episode("outside", "2026-01-02"),
                         episode("valid", "2026-01-01"),
+                        episode("outside", "2026-01-02"),
                         episode("bad", "2026-01-02"),
                         episode("reused", "2026-01-04"),
                     ],
@@ -833,12 +835,12 @@ mod tests {
                 .iter()
                 .map(|event| event.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["valid", "edge", "reused", "reused", "reused", "outside", "bad", "ttmovie"]
+            vec!["valid", "reused", "reused", "reused", "edge", "outside", "bad", "ttmovie"]
         );
         assert_eq!(events[0].release_date, "2026-01-01");
         assert_eq!(events[0].media_type, "anime");
-        assert_eq!(events[2].release_date, "2026-01-01");
-        assert_eq!(events[2].media_type, "anime");
+        assert_eq!(events[1].release_date, "2026-01-01");
+        assert_eq!(events[1].media_type, "anime");
         assert_eq!(events[5].media_type, "series");
         assert_eq!(
             events
@@ -921,7 +923,7 @@ mod tests {
                 "tt1".to_string(),
                 CalendarWatchProgress::from_history(vec![
                     row("tt1", "series", Some(2), 300.0, 2),
-                    row("tt1", "series", Some(1), 1_000.0, 1),
+                    row("tt1", "anime", Some(1), 1_000.0, 1),
                 ]),
             ),
             (

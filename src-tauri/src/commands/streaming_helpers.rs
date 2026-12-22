@@ -300,7 +300,7 @@ fn stream_hash_dedup_key(hash: &str, file_idx: Option<u32>) -> String {
 pub(crate) fn stream_dedup_key(stream: &AddonStream) -> Option<String> {
     stream_content_hash_key(stream).or_else(|| {
         let parsed = stream.url.as_deref().and_then(parse_http_url)?;
-        Some(stream_http_dedup_key(parsed, stream.file_idx))
+        Some(stream_http_dedup_key(&parsed, stream.file_idx))
     })
 }
 
@@ -323,7 +323,7 @@ fn stream_content_hash_key(stream: &AddonStream) -> Option<String> {
         .map(|hash| stream_hash_dedup_key(&hash, stream.file_idx))
 }
 
-fn stream_http_dedup_key(parsed: reqwest::Url, file_idx: Option<u32>) -> String {
+fn stream_http_dedup_key(parsed: &reqwest::Url, file_idx: Option<u32>) -> String {
     // URL variants of one file dedupe together; distinct file_idx stay separate. The URL is
     // hashed — `stream_key` is webview-facing/persisted and may carry signed-query credentials.
     let url = normalize_stream_dedup_url(parsed);
@@ -364,12 +364,13 @@ fn stream_url_key_digest(normalized_url: &str) -> u64 {
 
 /// Canonical stream-URL form for dedup: lowercase host, sorted query (tracking keys dropped),
 /// credentials/fragment cleared. The caller supplies a validated HTTP URL.
-fn normalize_stream_dedup_url(mut parsed: reqwest::Url) -> String {
+fn normalize_stream_dedup_url(original: &reqwest::Url) -> String {
+    let mut parsed = original.clone();
     parsed.set_username("").ok();
     parsed.set_password(None).ok();
     parsed.set_fragment(None);
-    if parsed.query().is_some() {
-        let mut pairs: Vec<(String, String)> = parsed
+    if original.query().is_some() {
+        let mut pairs: Vec<_> = original
             .query_pairs()
             .filter(|(key, _)| {
                 ![
@@ -387,14 +388,9 @@ fn normalize_stream_dedup_url(mut parsed: reqwest::Url) -> String {
                 .iter()
                 .any(|tracking_key| key.eq_ignore_ascii_case(tracking_key))
             })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
         pairs.sort_unstable();
-        parsed.query_pairs_mut().clear().extend_pairs(
-            pairs
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        );
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
     } else {
         // Saved stream keys hash this same empty query for bare and tracking-only URLs.
         parsed.set_query(Some(""));
@@ -722,7 +718,7 @@ fn prepared_stream_key(
 ) -> Option<String> {
     let content_key = stream_content_hash_key(stream).or_else(|| {
         http_url
-            .clone()
+            .as_ref()
             .map(|parsed| stream_http_dedup_key(parsed, stream.file_idx))
     })?;
     let direct_url = http_url.as_ref().map(reqwest::Url::as_str);

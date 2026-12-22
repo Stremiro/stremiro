@@ -277,39 +277,50 @@ pub(crate) fn js_trim(value: &str) -> &str {
     value.trim_matches(|character| JS_WHITESPACE.contains(character))
 }
 
+fn lowercase_search_text(text: &mut String) {
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+    } else {
+        *text = text.to_lowercase();
+    }
+}
+
 fn normalize_non_empty(input: &str) -> Option<String> {
     crate::providers::trim_to_max(input, usize::MAX)
 }
 
 /// Media ids become store keys and addon request path segments — reject overlong
 /// input rather than truncate, so two hostile ids can't collide onto one key.
+fn validated_media_id(input: &str) -> Option<&str> {
+    let id = opaque_field(input)?;
+    (id.len() <= MEDIA_ID_MAX_CHARS || id.chars().nth(MEDIA_ID_MAX_CHARS).is_none()).then_some(id)
+}
+
 pub(crate) fn normalize_media_id(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.chars().nth(MEDIA_ID_MAX_CHARS).is_some() {
-        return None;
-    }
-    normalize_opaque_field(trimmed)
+    validated_media_id(input).map(str::to_owned)
 }
 
-/// Normalize a persisted media image URL: trimmed, char-bounded, gated by the
-/// addon-ingress artwork policy — HTTPS only, no credentials, no non-routable
-/// host. Anything else degrades to "no artwork" instead of persisting.
-pub(crate) fn normalize_media_image_url(input: &str) -> Option<String> {
-    crate::providers::addon_resource::normalize_image_url(input)
-}
-
-/// Opaque free-text fields crossing IPC (source names, stream metadata, skip-segment
-/// types): trim, reject empty and the `null`/`undefined` sentinels JSON callers leak.
-pub(crate) fn normalize_opaque_field(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("null")
-        || trimmed.eq_ignore_ascii_case("undefined")
-    {
-        None
+fn normalize_owned_media_id(input: String) -> Option<String> {
+    let id = validated_media_id(&input)?;
+    Some(if id.len() == input.len() {
+        input
     } else {
-        Some(trimmed.to_string())
-    }
+        id.to_owned()
+    })
+}
+
+pub(crate) use crate::providers::addon_resource::normalize_image_url as normalize_media_image_url;
+
+fn opaque_field(input: &str) -> Option<&str> {
+    let value = input.trim();
+    (!value.is_empty()
+        && !value.eq_ignore_ascii_case("null")
+        && !value.eq_ignore_ascii_case("undefined"))
+    .then_some(value)
+}
+
+pub(crate) fn normalize_opaque_field(input: &str) -> Option<String> {
+    opaque_field(input).map(str::to_owned)
 }
 
 fn normalize_query(input: &str) -> Option<String> {
@@ -395,7 +406,7 @@ async fn skip_times_for_request(
     // Bound duration so a malformed value never reaches an outbound query (24h covers any stream).
     const MAX_STREAM_DURATION_SECS: f64 = 24.0 * 60.0 * 60.0;
     let duration_secs = duration_secs
-        .filter(|d| d.is_finite() && *d > 0.0 && *d <= MAX_STREAM_DURATION_SECS)
+        .filter(|d| (0.5..=MAX_STREAM_DURATION_SECS).contains(d))
         .map(|d| d.round());
 
     let title_coordinates = (season, episode);
@@ -458,34 +469,28 @@ async fn anime_family_imdb_coordinates(
     let rows = resolve_anime_ids(enrichment, imdb).await?;
     // Rows naming this exact entry must agree on exactly one IMDb season;
     // missing or contradictory season fields are unprovable.
-    let mut matched = rows
-        .iter()
-        .filter(|row| match family {
-            AnimeId::Mal(value) => row.mal_id == Some(value),
-            AnimeId::Kitsu(value) => row.kitsu_id == Some(value),
-            AnimeId::AniList(value) => row.anilist_id == Some(value),
-        })
-        .filter_map(|row| {
-            let mut seasons = [row.tvdb_season, row.tmdb_season].into_iter().flatten();
-            let season = seasons.next()?;
-            seasons.all(|other| other == season).then_some(season)
-        })
-        .collect::<Vec<_>>();
-    matched.sort_unstable();
-    matched.dedup();
-    let [imdb_season] = matched.as_slice() else {
+    let mut matched = rows.iter().filter(|row| match family {
+        AnimeId::Mal(value) => row.mal_id == Some(value),
+        AnimeId::Kitsu(value) => row.kitsu_id == Some(value),
+        AnimeId::AniList(value) => row.anilist_id == Some(value),
+    });
+    let Some(row) = matched.next() else {
         return Ok(None);
     };
+    let Some(imdb_season) = row.tvdb_season.or(row.tmdb_season) else {
+        return Ok(None);
+    };
+    if matched.next().is_some() || row.tmdb_season.is_some_and(|s| s != imdb_season) {
+        return Ok(None);
+    }
     // The cour-local episode number aligns with the IMDb season only when this
     // entry is the sole cour mapped there — a shared season implies an offset
     // the bridge data does not carry.
     let cours_at_season = rows
         .iter()
-        .filter(|row| {
-            row.tvdb_season == Some(*imdb_season) || row.tmdb_season == Some(*imdb_season)
-        })
+        .filter(|row| row.tvdb_season == Some(imdb_season) || row.tmdb_season == Some(imdb_season))
         .count();
-    Ok((cours_at_season == 1).then_some((*imdb_season, episode)))
+    Ok((cours_at_season == 1).then_some((imdb_season, episode)))
 }
 
 /// SkipDB numbers episodes the IMDb way. An IMDb stream lookup id pairs with the stream
@@ -497,7 +502,7 @@ fn skip_times_anchor(
     (season, episode): (Option<u32>, Option<u32>),
     (stream_season, stream_episode): (Option<u32>, Option<u32>),
 ) -> Option<(String, Option<u32>, Option<u32>)> {
-    use crate::providers::skip_times::normalize_imdb_id;
+    use crate::providers::normalize_imdb_id;
     stream_lookup_id
         .and_then(normalize_imdb_id)
         .map(|lookup| (lookup, stream_season.or(season), stream_episode.or(episode)))

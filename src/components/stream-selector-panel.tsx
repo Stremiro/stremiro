@@ -32,13 +32,15 @@ import { SearchInput } from '@/components/ui/search-input';
 import { IndeterminateBar } from '@/components/ui/skeleton';
 import { focusedRowRange } from '@/components/window-virtualized-stack';
 import { useFailedSrc } from '@/hooks/use-failed-src';
-import { useAppUiPreferences } from '@/hooks/use-app-ui-preferences';
+import { useEpisodeArtwork } from '@/hooks/use-episode-artwork';
+import { useSpoilerProtection } from '@/hooks/use-app-ui-preferences';
 import { useLocalDay } from '@/hooks/use-local-day';
 import { useSlidingIndicator } from '@/hooks/use-sliding-indicator';
 import {
   type AddonStream,
   type AddonStreamResolution,
   type Episode,
+  type MediaDetails,
   type StreamSelectorBatch,
   type StreamSelectorPreferences,
   type StreamSelectorQuality,
@@ -48,7 +50,7 @@ import {
   type WatchProgress,
   type TitleWatchProgress,
 } from '@/lib/api';
-import { handleRovingGroupKeyDown, isPlainKeyEvent, whenRowMounted } from '@/lib/dom';
+import { handleRovingGroupKeyDown, rovingListTarget, whenRowMounted } from '@/lib/dom';
 import {
   episodeMatchesCoordinates,
   isEpisodeSpoiler,
@@ -182,27 +184,6 @@ function SegmentGroup<T extends string>({
       ))}
     </div>
   );
-}
-
-const ROVING_STEP_KEYS = new Map<string, [distance: number, direction: 1 | -1]>([
-  ['ArrowDown', [1, 1]],
-  ['ArrowUp', [1, -1]],
-  ['PageDown', [8, 1]],
-  ['PageUp', [8, -1]],
-]);
-
-/** Arrow/Page/Home/End target for a roving-tabindex list; null leaves the event untouched. */
-export function rovingListTarget(
-  event: React.KeyboardEvent,
-  bounds: { count: number; first: number; last: number },
-  step: (distance: number, direction: 1 | -1) => number,
-): number | null {
-  if (bounds.count === 0 || !isPlainKeyEvent(event)) return null;
-  const move = ROVING_STEP_KEYS.get(event.key);
-  if (!move && event.key !== 'Home' && event.key !== 'End') return null;
-  event.preventDefault();
-  event.stopPropagation();
-  return move ? step(...move) : event.key === 'Home' ? bounds.first : bounds.last;
 }
 
 function SegmentDivider() {
@@ -544,7 +525,7 @@ export function StreamListFilteredEmptyState({
 interface StreamAddonHealthStripProps {
   effectiveAddonFilter: string;
   hasStreams?: boolean;
-  healthSummary: { degraded: number; offline: number; pending: number };
+  healthSummary: StreamSelectorStats['sourceHealth'];
   isRetrying?: boolean;
   isResolving: boolean;
   metrics: StreamSourceSummary[];
@@ -574,11 +555,7 @@ export function StreamAddonHealthStrip({
   refreshFailed = false,
   sourcesStillLoading,
 }: StreamAddonHealthStripProps) {
-  const returnedSourceCount = metrics.reduce(
-    (count, metric) => count + Number(metric.streamCount > 0),
-    0,
-  );
-  const summary = `${returnedSourceCount} of ${metrics.length} sources returned streams${
+  const summary = `${healthSummary.returned} of ${metrics.length} sources returned streams${
     healthSummary.pending > 0 && sourcesStillLoading ? `, ${healthSummary.pending} searching` : ''
   }${healthSummary.degraded > 0 ? `, ${healthSummary.degraded} slow` : ''}${
     healthSummary.offline > 0 ? `, ${healthSummary.offline} unavailable` : ''
@@ -677,7 +654,7 @@ export function StreamAddonHealthStrip({
         aria-hidden='true'
         className='shrink-0 whitespace-nowrap text-[13px] tabular-nums text-zinc-400'
       >
-        {returnedSourceCount}/{metrics.length}
+        {healthSummary.returned}/{metrics.length}
       </span>
 
       {hasAnyStreams && (healthSummary.offline > 0 || refreshFailed || isRetrying) && onRetry && (
@@ -946,6 +923,7 @@ export function StreamResolveFeedbackToast({
 }
 
 interface StreamPackEpisodeListProps {
+  artworkDetails?: MediaDetails;
   /** Thumb fallback when an episode carries no still of its own. */
   backdrop?: string;
   disabled: boolean;
@@ -985,6 +963,7 @@ function packRowKey(row: PackListRow): string {
 
 // In-selector "inside the pack" view — same row vocabulary (thumb, E-tag, progress strip) as the player episodes panel.
 export function StreamPackEpisodeList({
+  artworkDetails,
   backdrop,
   disabled,
   error,
@@ -1004,9 +983,9 @@ export function StreamPackEpisodeList({
 }: StreamPackEpisodeListProps) {
   // The compiler caches getVirtualItems() on the stable virtualizer instance, freezing rows on scroll.
   'use no memo';
-  const localDay = useLocalDay();
-  const { preferences: spoilerProtection, isHydrating: isSpoilerPreferencePending } =
-    useAppUiPreferences((preferences) => preferences.spoilerProtection);
+  const episodeArtwork = useEpisodeArtwork(artworkDetails, true);
+  const { date: localDay } = useLocalDay();
+  const spoilerProtection = useSpoilerProtection(true);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const initialFocusDoneRef = useRef(false);
@@ -1022,31 +1001,30 @@ export function StreamPackEpisodeList({
 
   const isVirtualized = rows.length >= PACK_LIST_VIRTUALIZE_THRESHOLD;
 
-  const { firstEpisodeIndex, lastEpisodeIndex, episodeCount, targetIndex } = useMemo(
-    () => ({
-      firstEpisodeIndex: rows.findIndex((row) => row.type === 'episode'),
-      lastEpisodeIndex: rows.findLastIndex((row) => row.type === 'episode'),
-      episodeCount: rows.reduce((count, row) => (row.type === 'episode' ? count + 1 : count), 0),
-      targetIndex: rows.findIndex(
-        (row) =>
-          row.type === 'episode' &&
-          episodeMatchesCoordinates(row.episode, targetSeason, targetEpisode),
-      ),
-    }),
-    [rows, targetSeason, targetEpisode],
-  );
+  const { episodeCount, anchor } = useMemo(() => {
+    let count = 0;
+    let first = -1;
+    let target = -1;
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]!;
+      if (row.type !== 'episode') continue;
+      count++;
+      if (first < 0) first = index;
+      if (target < 0 && episodeMatchesCoordinates(row.episode, targetSeason, targetEpisode))
+        target = index;
+    }
+    return { episodeCount: count, anchor: target < 0 ? first : target };
+  }, [rows, targetSeason, targetEpisode]);
 
   // Roving tabindex mirroring the stream list — headers never take the stop.
-  const [requestedFocusedKey, setFocusedKey] = useState<string | null>(null);
-  const requestedFocusedIndex = rows.findIndex(
-    (row) => row.type === 'episode' && packRowKey(row) === requestedFocusedKey,
-  );
-  const focusedIndex =
-    rows[requestedFocusedIndex]?.type === 'episode'
-      ? requestedFocusedIndex
-      : targetIndex >= 0
-        ? targetIndex
-        : firstEpisodeIndex;
+  const [focus, setFocus] = useState<{ key: string; index: number } | null>(null);
+  const focusedIndex = useMemo(() => {
+    if (!focus) return anchor;
+    const row = rows[focus.index];
+    if (row && packRowKey(row) === focus.key) return focus.index;
+    const moved = rows.findIndex((candidate) => packRowKey(candidate) === focus.key);
+    return moved < 0 ? anchor : moved;
+  }, [rows, focus, anchor]);
   const rangeExtractor = useCallback(
     (range: Range) => focusedRowRange(range, focusedIndex),
     [focusedIndex],
@@ -1090,7 +1068,7 @@ export function StreamPackEpisodeList({
   const focusRow = useCallback(
     (index: number) => {
       const key = packRowKey(rows[index]!);
-      setFocusedKey(key);
+      setFocus({ key, index });
       if (isVirtualized) {
         virtualizer.scrollToIndex(index, { align: 'auto' });
       }
@@ -1099,29 +1077,17 @@ export function StreamPackEpisodeList({
     [isVirtualized, rows, scheduleRowFocus, virtualizer],
   );
 
-  // Arrow nav steps over header rows — they never hold the roving stop.
   const handleListKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      const count = rows.length;
       const next = rovingListTarget(
         event,
-        { count, first: firstEpisodeIndex, last: lastEpisodeIndex },
-        (distance, direction) => {
-          let position = focusedIndex;
-          for (let remaining = distance; remaining > 0; remaining -= 1) {
-            let candidate = position + direction;
-            while (candidate >= 0 && candidate < count && rows[candidate]?.type === 'header') {
-              candidate += direction;
-            }
-            if (candidate < 0 || candidate >= count) return position;
-            position = candidate;
-          }
-          return position;
-        },
+        focusedIndex,
+        rows.length,
+        (index) => rows[index]?.type === 'episode',
       );
-      if (next !== null && next >= 0 && next !== focusedIndex) focusRow(next);
+      if (next !== null && next !== focusedIndex) focusRow(next);
     },
-    [firstEpisodeIndex, focusRow, focusedIndex, lastEpisodeIndex, rows],
+    [focusRow, focusedIndex, rows],
   );
 
   useEffect(() => {
@@ -1137,25 +1103,15 @@ export function StreamPackEpisodeList({
 
   useEffect(() => {
     if (initialFocusDoneRef.current || isLoading || error) return;
-    const anchor = targetIndex >= 0 ? targetIndex : firstEpisodeIndex;
     if (anchor < 0) return;
     initialFocusDoneRef.current = true;
     const key = packRowKey(rows[anchor]!);
-    setFocusedKey(key);
+    setFocus({ key, index: anchor });
     if (isVirtualized) {
       virtualizer.scrollToIndex(anchor, { align: 'center' });
     }
     scheduleRowFocus(key, true);
-  }, [
-    error,
-    firstEpisodeIndex,
-    isLoading,
-    isVirtualized,
-    rows,
-    scheduleRowFocus,
-    targetIndex,
-    virtualizer,
-  ]);
+  }, [error, anchor, isLoading, isVirtualized, rows, scheduleRowFocus, virtualizer]);
 
   const renderRow = (row: PackListRow, index: number) => {
     if (row.type === 'header') {
@@ -1172,11 +1128,12 @@ export function StreamPackEpisodeList({
     }
 
     const ep = row.episode;
+    const key = packRowKey(row);
     const isTarget = episodeMatchesCoordinates(ep, targetSeason, targetEpisode);
     const watchEntry = progressFor(ep);
     const isSpoiler = isEpisodeSpoiler(
       ep,
-      spoilerProtection || isSpoilerPreferencePending,
+      spoilerProtection,
       watchedEpisodeCeiling,
       watchEntry,
       isTarget && !targetMasked,
@@ -1198,7 +1155,7 @@ export function StreamPackEpisodeList({
       <div role='listitem'>
         <button
           type='button'
-          data-pack-row={packRowKey(row)}
+          data-pack-row={key}
           data-current-episode={isTarget ? '' : undefined}
           aria-current={isTarget ? 'true' : undefined}
           aria-label={`Play ${formatSeasonEpisode(ep.season, ep.episode)} — ${episodeTitle}${watchEntry?.is_watched ? ', watched' : ''}`}
@@ -1206,7 +1163,9 @@ export function StreamPackEpisodeList({
           aria-disabled={disabled || undefined}
           aria-busy={isPending || undefined}
           tabIndex={index === focusedIndex ? 0 : -1}
-          onFocus={() => setFocusedKey(packRowKey(row))}
+          onFocus={() => {
+            if (index !== focus?.index || focus.key !== key) setFocus({ key, index });
+          }}
           onClick={() => {
             if (!disabled) onPick(ep);
           }}
@@ -1239,7 +1198,7 @@ export function StreamPackEpisodeList({
           )}
           <EpisodeThumb
             episode={ep.episode}
-            src={ep.thumbnail}
+            src={episodeArtwork?.get(ep) ?? ep.thumbnail}
             fallbackSrc={backdrop}
             isSpoiler={isSpoiler}
             progressPercent={progressPercent}

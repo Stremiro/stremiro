@@ -264,6 +264,21 @@ async fn manifest_rate_limit_blocks_other_resources_at_the_same_origin() {
     assert_eq!(available.finish(), ["/catalog/movie/feed.json"]);
 }
 
+#[tokio::test]
+async fn addon_service_unavailable_with_retry_after_defers_retry() {
+    let server = crate::test_helpers::TestHttpServer::with_headers(vec![(
+        503,
+        "{}",
+        vec![("Retry-After", "90")],
+    )]);
+    let resources = crate::providers::addon_resource::AddonResourceClient::new();
+    let result = resources
+        .fetch_catalog(&server.url, "movie", "feed", &[], std::convert::identity)
+        .await;
+    assert!(result.unwrap_err().contains("503"));
+    assert_eq!(server.finish(), ["/catalog/movie/feed.json"]);
+}
+
 #[test]
 fn retry_after_rejects_invalid_http_dates() {
     for value in [

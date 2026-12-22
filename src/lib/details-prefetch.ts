@@ -10,7 +10,7 @@ import {
   getDiscoveryEpoch,
   titleWatchProgressQueryKey,
 } from '@/lib/query-invalidation';
-import { isHttpUrl, isSeriesLikeMediaType } from '@/lib/utils';
+import { isHttpUrl, isSeriesLikeMediaType, mediaIdentityKey } from '@/lib/utils';
 
 interface PrefetchDetailsRouteDataOptions {
   mediaId: string;
@@ -26,7 +26,7 @@ const detailsPrefetchInFlight = new Map<
 
 export function pendingDetailsPrefetch(mediaType: string | undefined, id: string) {
   return detailsPrefetchInFlight.get(
-    `${getDiscoveryEpoch()}:${resolvePlayerRouteMediaType(mediaType)}:${id.trim()}`,
+    `${getDiscoveryEpoch()}:${mediaIdentityKey(resolvePlayerRouteMediaType(mediaType), id.trim())}`,
   );
 }
 
@@ -52,25 +52,26 @@ export function prefetchDetailsRouteData(
 
   if (warmChunk) warmDetailsChunk();
 
-  // One IPC warms both reads: the episode-free card payload (hover stays cheap;
-  // the route fetches the full payload on commit) plus the resume snapshot.
+  // A warm card needs only the local resume snapshot.
   const detailsKey = detailsCardQueryKey(routeType, normalizedId);
   const progressKey = titleWatchProgressQueryKey(normalizedId);
   const detailsState = queryClient.getQueryState(detailsKey);
   const fullDetailsState = queryClient.getQueryState(detailsQueryKey(routeType, normalizedId));
   const progressState = queryClient.getQueryState(progressKey);
+  const hasDetails =
+    detailsState?.data !== undefined ||
+    detailsState?.fetchStatus === 'fetching' ||
+    fullDetailsState?.data !== undefined ||
+    fullDetailsState?.fetchStatus === 'fetching';
   if (
-    (detailsState?.data !== undefined ||
-      detailsState?.fetchStatus === 'fetching' ||
-      fullDetailsState?.data !== undefined ||
-      fullDetailsState?.fetchStatus === 'fetching') &&
+    hasDetails &&
     (progressState?.data !== undefined || progressState?.fetchStatus === 'fetching')
   ) {
     return;
   }
 
   const discoveryEpoch = getDiscoveryEpoch();
-  const inFlightKey = `${discoveryEpoch}:${routeType}:${normalizedId}`;
+  const inFlightKey = `${discoveryEpoch}:${mediaIdentityKey(routeType, normalizedId)}`;
   if (detailsPrefetchInFlight.has(inFlightKey)) {
     return;
   }
@@ -81,8 +82,10 @@ export function prefetchDetailsRouteData(
   // next hover retries instead of blocking until GC.
   const progressEpoch = getWatchProgressEpoch();
   const progressRevision = getWatchProgressSnapshotRevision();
-  const request = api
-    .getDetailsPrefetchBundle(routeType, normalizedId)
+  const load: Promise<DetailsPrefetchBundle> = hasDetails
+    ? api.getTitleWatchProgress(normalizedId).then((progress) => ({ progress }))
+    : api.getDetailsPrefetchBundle(routeType, normalizedId);
+  const request = load
     .then((bundle) => {
       if (discoveryEpoch !== getDiscoveryEpoch()) return;
       if (bundle.details && queryClient.getQueryData(detailsKey) === undefined) {
@@ -99,7 +102,12 @@ export function prefetchDetailsRouteData(
       const progressCurrent =
         progressEpoch === getWatchProgressEpoch() &&
         progressRevision === getWatchProgressSnapshotRevision();
-      if (progressCurrent && queryClient.getQueryData(progressKey) === undefined) {
+      const currentProgress = queryClient.getQueryState(progressKey);
+      if (
+        progressCurrent &&
+        currentProgress?.data === undefined &&
+        currentProgress?.fetchStatus !== 'fetching'
+      ) {
         queryClient.setQueryData(progressKey, bundle.progress);
       }
       return {
@@ -119,14 +127,14 @@ export function prefetchDetailsRouteData(
 /**
  * Full details payload (episodes + imdb anchor) for series-like titles — the
  * player's episode-mapping gate waits on it, so resume clicks prefetch in
- * parallel. Movies skip it.
+ * parallel. Movies skip it, including `kitsu:` ones: addons reject them as anime.
  */
 export function prefetchFullDetailsData(
   queryClient: QueryClient,
   { mediaId, mediaType }: PrefetchDetailsRouteDataOptions,
 ) {
   const normalizedId = mediaId.trim();
-  if (!normalizedId) {
+  if (!normalizedId || mediaType === 'movie') {
     return;
   }
   // Legacy kitsu: history rows predate the anime type but still need episode mapping.

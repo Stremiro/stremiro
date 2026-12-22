@@ -15,6 +15,7 @@ import type {
   PlayerOsdState,
 } from '@/components/player-osd-overlay';
 import { createSubscribableStore } from '@/lib/subscribable-store';
+import { usePointerIdle } from '@/hooks/use-pointer-idle';
 import { clearTimer, type TimerHandle } from '@/lib/utils';
 
 const OSD_CLEAR_DELAY_MS = 120;
@@ -52,7 +53,6 @@ export function usePlayerUiTimers({
     osdEnabledRef.current = osdEnabled;
   }, [shouldHoldControls, osdEnabled]);
   const osdTimerRef = useRef<TimerHandle | null>(null);
-  const osdClearTimerRef = useRef<TimerHandle | null>(null);
   const osdAnimationFrameRef = useRef<number | null>(null);
 
   const clearControlsAutoHide = useCallback(() => {
@@ -61,7 +61,6 @@ export function usePlayerUiTimers({
 
   const clearOsdTimers = useCallback(() => {
     clearTimer(osdTimerRef);
-    clearTimer(osdClearTimerRef);
 
     if (osdAnimationFrameRef.current !== null) {
       cancelAnimationFrame(osdAnimationFrameRef.current);
@@ -119,7 +118,7 @@ export function usePlayerUiTimers({
       }
 
       // Swap content in place while still visible — a hide/show cycle per wheel tick reads as flicker.
-      const alreadyVisible = osdTimerRef.current !== null;
+      const alreadyVisible = osdStore.getSnapshot().visible;
       clearOsdTimers();
 
       osdStore.publish({ action, visible: alreadyVisible });
@@ -133,10 +132,11 @@ export function usePlayerUiTimers({
       const visibleMs = action.kind === 'message' ? 2800 : 900;
 
       osdTimerRef.current = window.setTimeout(() => {
+        // A hidden webview can defer the reveal frame beyond the entire message.
+        clearOsdTimers();
         osdStore.publish({ action, visible: false });
-        osdTimerRef.current = null;
-        osdClearTimerRef.current = window.setTimeout(() => {
-          osdClearTimerRef.current = null;
+        osdTimerRef.current = window.setTimeout(() => {
+          osdTimerRef.current = null;
           osdStore.publish(OSD_HIDDEN);
         }, OSD_CLEAR_DELAY_MS);
       }, visibleMs);
@@ -170,8 +170,6 @@ export function usePlayerUiTimers({
 
 // Zero input for this delay surfaces the idle title card; any input dismisses it.
 const PLAYER_IDLE_OVERLAY_DELAY_MS = 10_000;
-// Throttles steady input streams — same rate as the controls wake path.
-const IDLE_ACTIVITY_THROTTLE_MS = 300;
 // Wake on 'click', not pointerdown — a pointerdown wake would let the ensuing click resume playback under the card.
 const IDLE_ACTIVITY_EVENTS = ['pointermove', 'click', 'keydown', 'wheel'];
 // A lone modifier press is intent-free input — it must not dismiss the card.
@@ -184,50 +182,16 @@ interface UsePlayerIdleOverlayOptions {
 }
 
 export function usePlayerIdleOverlay({ enabled, mountedRef }: UsePlayerIdleOverlayOptions) {
-  const [idle, setIdle] = useState(false);
-  const idleTimerRef = useRef<TimerHandle | null>(null);
-  const lastThrottledAtRef = useRef(0);
-
-  const armIdleTimer = useCallback(() => {
-    clearTimer(idleTimerRef);
-    if (!mountedRef.current) return;
-    idleTimerRef.current = window.setTimeout(() => {
-      idleTimerRef.current = null;
-      setIdle(true);
-    }, PLAYER_IDLE_OVERLAY_DELAY_MS);
-  }, [mountedRef]);
-
-  const noteActivity = useCallback(
-    (throttle: boolean) => {
-      if (!enabled || !mountedRef.current) return;
-      if (throttle) {
-        const now = performance.now();
-        if (now - lastThrottledAtRef.current < IDLE_ACTIVITY_THROTTLE_MS) return;
-        lastThrottledAtRef.current = now;
-      }
-      setIdle(false);
-      armIdleTimer();
-    },
-    [armIdleTimer, enabled, mountedRef],
-  );
-
-  // Surface clicks wake through this so the first click dismisses the card, not toggles pause.
-  const wake = () => noteActivity(false);
+  const { idle, wake } = usePointerIdle(PLAYER_IDLE_OVERLAY_DELAY_MS, enabled);
 
   useEffect(() => {
-    if (!enabled) {
-      setIdle(false);
-      clearTimer(idleTimerRef);
-      // A stamp from the previous enabled stretch would swallow the first pointermove after re-enable.
-      lastThrottledAtRef.current = 0;
-      return;
-    }
+    if (!enabled || !mountedRef.current) return;
 
     const handleActivity = (event: Event) => {
       if (event instanceof KeyboardEvent && IDLE_IGNORED_KEYS.has(event.key)) return;
-      noteActivity(event.type !== 'click');
+      wake();
     };
-    armIdleTimer();
+    wake();
     for (const eventName of IDLE_ACTIVITY_EVENTS) {
       window.addEventListener(eventName, handleActivity, { passive: true });
     }
@@ -235,9 +199,8 @@ export function usePlayerIdleOverlay({ enabled, mountedRef }: UsePlayerIdleOverl
       for (const eventName of IDLE_ACTIVITY_EVENTS) {
         window.removeEventListener(eventName, handleActivity);
       }
-      clearTimer(idleTimerRef);
     };
-  }, [enabled, armIdleTimer, noteActivity]);
+  }, [enabled, mountedRef, wake]);
 
-  return { idle: enabled && idle, wake };
+  return { idle, wake };
 }

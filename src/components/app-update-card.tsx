@@ -61,7 +61,7 @@ function UpdateProgress({
             <p className='truncate text-[13px] font-medium leading-5 tracking-[-0.005em] text-white/95'>
               Updating to v{version}
             </p>
-            <UpdateAsciiMotif active className='shrink-0' />
+            <UpdateAsciiMotif active />
           </div>
           <p className='mt-0.5 text-[12px] leading-4 tabular-nums text-white/55'>
             {formatAppUpdateProgress(installProgress)}
@@ -194,7 +194,7 @@ export function AppUpdateCard({ onViewNotes }: { onViewNotes: () => void }) {
             <p className='text-[13px] font-medium leading-5 tracking-[-0.005em] text-white/95'>
               Update available
             </p>
-            <UpdateAsciiMotif className='shrink-0' />
+            <UpdateAsciiMotif />
           </div>
           <p className='mt-0.5 text-[12px] leading-4 text-white/55'>
             Stremiro{' '}

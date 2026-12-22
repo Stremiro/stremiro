@@ -25,9 +25,8 @@ export const HORIZONTAL_MEDIA_RAIL_CONTENT_INSETS =
 
 const SCROLL_BUTTON_CLASS_NAME =
   'flex h-8 w-8 items-center justify-center rounded-md text-zinc-400 transition-[color,background-color,transform,opacity] duration-150 ease-out not-aria-disabled:hover:bg-white/[0.08] not-aria-disabled:hover:text-white not-aria-disabled:active:scale-95 aria-disabled:cursor-default aria-disabled:opacity-25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-(--accent-nav)/60 motion-reduce:transition-none motion-reduce:active:scale-100';
-const DEFAULT_ITEM_CLASS_NAME = `flex-none ${MEDIA_CARD_SLOT_CLASS_NAME} snap-start`;
-const DEFAULT_SCROLLER_CLASS_NAME =
-  'flex overflow-x-auto gap-4 px-1 pt-1 pb-8 scrollbar-hide snap-x snap-proximity';
+const DEFAULT_ITEM_CLASS_NAME = `flex-none ${MEDIA_CARD_SLOT_CLASS_NAME}`;
+const DEFAULT_SCROLLER_CLASS_NAME = 'flex overflow-x-auto gap-4 px-1 pt-1 pb-8 scrollbar-hide';
 // Bounded scroll memory survives route changes.
 const RAIL_SCROLL_MEMORY_MAX = 64;
 const railScrollPositions = new Map<string, number>();
@@ -36,7 +35,18 @@ function rememberRailScrollPosition(railId: string, position: number): void {
   boundedMapSet(railScrollPositions, railId, position, RAIL_SCROLL_MEMORY_MAX);
 }
 
-const RAIL_VIRTUALIZATION_THRESHOLD = 48;
+function revealRailSlot(container: HTMLElement, slot: HTMLElement) {
+  const bounds = container.getBoundingClientRect();
+  const card = slot.getBoundingClientRect();
+  const inset = Math.max(0, Math.min(28, (container.clientWidth - card.width) / 2));
+  const left = card.left - bounds.left - inset;
+  const right = card.right - bounds.right + inset;
+  if (left < 0 || right > 0) {
+    container.scrollBy({ left: left < 0 ? left : right, behavior: 'instant' });
+  }
+}
+
+const RAIL_VIRTUALIZATION_THRESHOLD = 20;
 
 /** The rail's card-skeleton items, shared by placeholders that must not mount the rail. */
 export function RailSkeleton({ skeletonCount = 8 }: { skeletonCount?: number }) {
@@ -64,7 +74,6 @@ interface HorizontalMediaRailProps<T> {
   sectionClassName?: string;
   skeletonCount?: number;
   title: ReactNode;
-  viewportClassName?: string;
 }
 
 export function HorizontalMediaRail<T>({
@@ -82,7 +91,6 @@ export function HorizontalMediaRail<T>({
   sectionClassName,
   skeletonCount = 8,
   title,
-  viewportClassName,
 }: HorizontalMediaRailProps<T>) {
   // See WindowVirtualizedStack: compiler memoization would freeze virtual items.
   'use no memo';
@@ -127,14 +135,16 @@ export function HorizontalMediaRail<T>({
     (key: Key) => {
       const index = itemIndices.get(key);
       if (index === undefined) return false;
-      const slot = scrollContainerRef.current?.querySelector<HTMLElement>(
-        `[data-media-rail-index="${index}"]`,
-      );
-      const target = slot?.querySelector<HTMLElement>(
+      const container = scrollContainerRef.current;
+      const slot = container?.querySelector<HTMLElement>(`[data-media-rail-index="${index}"]`);
+      if (!container || !slot) return false;
+      const target = slot.querySelector<HTMLElement>(
         '[data-media-card-poster], a[href], button:not([disabled])',
       );
       if (!target) return false;
       target.focus({ preventScroll: true });
+      // Arrow and endpoint navigation must reveal the target even without a focus ring.
+      if (!target.matches(':focus-visible')) revealRailSlot(container, slot);
       return true;
     },
     [itemIndices],
@@ -317,9 +327,7 @@ export function HorizontalMediaRail<T>({
           {notice}
         </div>
       ) : (
-        <div
-          className={`${contentInsetsClassName} ${cn('relative overflow-hidden', viewportClassName)}`}
-        >
+        <div className={`${contentInsetsClassName} relative overflow-hidden`}>
           {shouldVirtualize && (
             <div
               ref={slotRef}
@@ -340,20 +348,9 @@ export function HorizontalMediaRail<T>({
               if (!(event.target instanceof HTMLElement)) return;
               const slot = event.target.closest<HTMLElement>('[data-media-rail-index]');
               if (!slot) return;
-              if (shouldVirtualize) {
-                const index = Number(slot.dataset.mediaRailIndex);
-                setFocusedKey(getItemKey(items[index]!, index));
-              }
-              if (!event.target.matches(':focus-visible')) return;
-              const container = event.currentTarget;
-              const bounds = container.getBoundingClientRect();
-              const card = slot.getBoundingClientRect();
-              const inset = Math.max(0, Math.min(28, (container.clientWidth - card.width) / 2));
-              const left = card.left - bounds.left - inset;
-              const right = card.right - bounds.right + inset;
-              if (left < 0 || right > 0) {
-                container.scrollBy({ left: left < 0 ? left : right, behavior: 'instant' });
-              }
+              const index = Number(slot.dataset.mediaRailIndex);
+              setFocusedKey(getItemKey(items[index]!, index));
+              if (event.target.matches(':focus-visible')) revealRailSlot(event.currentTarget, slot);
             }}
             onBlurCapture={(event) => {
               if (!event.currentTarget.contains(event.relatedTarget)) setFocusedKey(null);

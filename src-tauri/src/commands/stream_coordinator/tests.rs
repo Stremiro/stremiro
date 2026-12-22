@@ -303,6 +303,7 @@ impl Default for RecommendationFixture {
 impl RecommendationFixture {
     fn inputs(&self) -> StreamRecommendationInputs<'_> {
         StreamRecommendationInputs {
+            resolve_only: false,
             addon_source_priorities: &self.addon_priorities,
             source_health_priorities: &self.source_health,
             stream_family_priorities: &self.family_priorities,
@@ -999,13 +1000,17 @@ fn borrowed_preview_ranking_keeps_final_declaration_ties_and_row_allocations() {
         .collect();
     let mut signals = StreamSignalCache::default();
     let mut preview = [1, 0].map(|index| {
+        let key = signals
+            .rank_new_preview(&mut streams[index], inputs)
+            .unwrap();
         (
-            rank_stream_by_recommendation(&mut streams[index], inputs, &mut signals),
+            key.sort_key(streams[index].presentation.is_instantly_playable),
             index,
         )
     });
-    preview.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-    assert_eq!(preview.map(|(_, index)| index), [1, 0]);
+    assert!(signals.rank_new_preview(&mut streams[1], inputs).is_none());
+    preview.sort_unstable();
+    assert_eq!(preview.map(|(_, index)| index), [0, 1]);
 
     sort_streams_by_recommendation(&mut streams, inputs, &mut signals);
     assert_eq!(

@@ -353,8 +353,15 @@ fn partial_mapping_eviction_cannot_promote_a_surviving_season_to_final() {
             1
         ));
     }
+    // A changed digest is still pending while pruning the newly opened title.
+    let mut refreshed = index.clone();
     assert_eq!(
-        prune_episode_mapping_index(store, &mut index, scope),
+        prune_episode_mapping_index(store, &mut refreshed, scope, 20),
+        (true, false)
+    );
+    assert!(store.get(&digest_key).is_some());
+    assert_eq!(
+        prune_episode_mapping_index(store, &mut index, scope, 0),
         (true, true)
     );
     store.set(PLAYBACK_EPISODE_MAPPING_INDEX_KEY, json!(index));
@@ -454,16 +461,13 @@ fn legacy_mapping_digests_remain_readable_but_need_a_refresh_for_canonical_years
         season_years: BTreeMap::from([(1, (2005, 2006))]),
     };
     for legacy in [json!(42), json!({"digest": 42, "seen_at": 1})] {
-        assert_eq!(
-            read_episode_mapping_digest(legacy.clone()).unwrap().digest,
-            42
-        );
         store.set(&key, legacy);
+        assert_eq!(read_episode_mapping_digest(store, &key).unwrap().digest, 42);
         assert!(!stored_episode_mapping_digest_matches(store, &key, &next));
     }
     store.set(&key, json!(next));
     assert!(stored_episode_mapping_digest_matches(store, &key, &next));
-    let stored = read_episode_mapping_digest(store.get(&key).unwrap()).unwrap();
+    let stored = read_episode_mapping_digest(store, &key).unwrap();
     assert_eq!(stored.premiere_year, Some(2005));
     assert_eq!(stored.end_year, Some(2008));
     assert_eq!(stored.season_years, next.season_years);

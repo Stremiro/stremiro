@@ -1,16 +1,17 @@
 use super::history_helpers::{
     build_history_key, choose_entry, choose_up_next_source, compare_continue_watching,
-    continue_watching_candidates, hydrate_watch_progress_lookup_id, is_series_like_watch_progress,
-    merge_watch_progress_donors, normalize_episode_coordinate, playable_resume_start_time,
-    prepare_live_watch_progress, resume_rows, sanitize_watch_progress,
+    continue_watching_candidates, history_storage_key, hydrate_watch_progress_lookup_id,
+    is_series_like_watch_progress, merge_watch_progress_donors, normalize_episode_coordinate,
+    playable_resume_start_time, prepare_live_watch_progress, resume_rows, sanitize_watch_progress,
     should_skip_watch_progress_save, watch_progress_absolute_episode,
     watch_progress_absolute_season, with_progress_annotations, HistoryEntryQuery,
 };
 use super::playback_state::PlaybackStateService;
 use super::resume_store::{HistoryMergeError, MAX_RESUME_TOTAL_ENTRIES};
-use super::store_helpers::{load_watch_status_index, load_watch_statuses_map};
+use super::store_helpers::load_watch_statuses_map;
 use super::{normalize_media_id, normalize_watch_progress_type, now_unix_millis, WatchProgress};
 use crate::providers::MediaItem;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use tauri::{command, AppHandle, State};
 
@@ -50,18 +51,25 @@ fn entries_with_source_health(
 }
 
 /// Preserves first-seen title order so stable sorts retain loader recency ties.
-fn group_watch_progress_by_title(items: Vec<WatchProgress>) -> Vec<Vec<WatchProgress>> {
+fn group_watch_progress_by_title<T: Borrow<WatchProgress>>(items: Vec<T>) -> Vec<Vec<T>> {
     let mut positions: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut sizes = Vec::new();
     let group_indices: Vec<usize> = items
         .iter()
         .map(|item| {
-            let next = positions.len();
-            *positions
+            let item = item.borrow();
+            let index = *positions
                 .entry((item.type_.as_str(), item.id.as_str()))
-                .or_insert(next)
+                .or_insert_with(|| {
+                    sizes.push(0);
+                    sizes.len() - 1
+                });
+            sizes[index] += 1;
+            index
         })
         .collect();
-    let mut grouped: Vec<Vec<WatchProgress>> = (0..positions.len()).map(|_| Vec::new()).collect();
+    drop(positions);
+    let mut grouped: Vec<_> = sizes.into_iter().map(Vec::with_capacity).collect();
     for (item, index) in items.into_iter().zip(group_indices) {
         grouped[index].push(item);
     }
@@ -72,7 +80,8 @@ fn build_unique_watch_history_entries(
     items: Vec<WatchProgress>,
     source_health_priorities: &HashMap<String, u8>,
 ) -> Vec<WatchProgress> {
-    let mut list: Vec<WatchProgress> = group_watch_progress_by_title(items)
+    // SQLite already orders rows newest first. Each group keeps its first timestamp.
+    group_watch_progress_by_title(items)
         .into_iter()
         .filter_map(|items| {
             choose_entry(
@@ -81,19 +90,17 @@ fn build_unique_watch_history_entries(
                 Some(source_health_priorities),
             )
         })
-        .collect();
-    list.sort_by_key(|item| std::cmp::Reverse(item.last_watched));
-    list
+        .collect()
 }
 
-/// Returns every hydrated episode row, newest first.
+/// Returns hydrated, annotated rows newest first for episode and spoiler lookups.
 pub(crate) fn build_title_watch_history_rows(items: Vec<WatchProgress>) -> Vec<WatchProgress> {
     let mut items = items;
     for item in &mut items {
         hydrate_watch_progress_lookup_id(item);
     }
     items.sort_by_key(|item| std::cmp::Reverse(item.last_watched));
-    items
+    annotate_watch_progress_list(items)
 }
 
 /// Borrows the rows and copies only the selected resume entries.
@@ -129,7 +136,7 @@ const UP_NEXT_MAX_TITLES: usize = 12;
 const UP_NEXT_LOOKBACK_MS: u64 = 1000 * 60 * 60 * 24 * 90;
 
 pub(crate) fn build_up_next_sources(
-    mut items: Vec<WatchProgress>,
+    mut items: Vec<&WatchProgress>,
     statuses: &HashMap<String, String>,
     source_health_priorities: &HashMap<String, u8>,
     now: u64,
@@ -140,18 +147,20 @@ pub(crate) fn build_up_next_sources(
                 .get(&row.id)
                 .is_none_or(|status| status != "dropped")
     });
-    let mut sources: Vec<_> = group_watch_progress_by_title(items)
+    // Rank groups before merging donors. Older episodes still count toward the furthest episode.
+    let mut groups: Vec<_> = group_watch_progress_by_title(items)
         .into_iter()
-        .filter(|items| {
-            items
-                .iter()
-                .any(|row| now.saturating_sub(row.last_watched) <= UP_NEXT_LOOKBACK_MS)
+        .filter_map(|items| {
+            let latest = items.iter().map(|row| row.last_watched).max()?;
+            (now.saturating_sub(latest) <= UP_NEXT_LOOKBACK_MS).then_some((latest, items))
         })
-        .filter_map(|items| choose_up_next_source(items.iter(), source_health_priorities))
         .collect();
-    sources.sort_by_key(|source| std::cmp::Reverse(source.last_watched));
-    sources.truncate(UP_NEXT_MAX_TITLES);
-    sources
+    groups.sort_by_key(|(latest, _)| std::cmp::Reverse(*latest));
+    groups
+        .into_iter()
+        .filter_map(|(_, items)| choose_up_next_source(items.into_iter(), source_health_priorities))
+        .take(UP_NEXT_MAX_TITLES)
+        .collect()
 }
 
 pub(crate) fn annotate_watch_progress_list(items: Vec<WatchProgress>) -> Vec<WatchProgress> {
@@ -194,12 +203,7 @@ pub async fn save_watch_progress(
         progress.last_watched = now_unix_millis();
     }
 
-    let key = build_history_key(
-        &progress.type_,
-        &progress.id,
-        progress.season,
-        progress.episode,
-    );
+    let key = history_storage_key(&progress);
     // Cheap in-memory coalescing first; only a surviving write pays a blocking SQLite round-trip.
     if playback_state.cached_history_write_decision(&key, &progress) == Some(true) {
         return Ok(());
@@ -258,12 +262,7 @@ pub async fn save_watch_progress_batch(
         if progress.last_watched == 0 {
             progress.last_watched = now_unix_millis();
         }
-        let key = build_history_key(
-            &progress.type_,
-            &progress.id,
-            progress.season,
-            progress.episode,
-        );
+        let key = history_storage_key(&progress);
         prepared.push((key, progress));
     }
 
@@ -294,15 +293,19 @@ pub async fn get_watch_history(
     app: AppHandle,
     playback_state: State<'_, PlaybackStateService>,
 ) -> Result<Vec<WatchProgress>, String> {
+    let deadline = tokio::time::Instant::now() + super::BLOCKING_OP_TIMEOUT;
     let (items, source_health_priorities) =
         load_entries_with_source_health(&app, playback_state.inner(), |service, app| {
             service.with_resume_store(app, |store| store.load_entries())
         })
         .await?;
 
-    Ok(annotate_watch_progress_list(
-        build_unique_watch_history_entries(items, &source_health_priorities),
-    ))
+    super::run_blocking_op(deadline, super::PERSISTENCE_TIMEOUT_MESSAGE, move || {
+        Ok(annotate_watch_progress_list(
+            build_unique_watch_history_entries(items, &source_health_priorities),
+        ))
+    })
+    .await
 }
 
 /// Per-title resume snapshot for details pages and card hover: one indexed `media_id`
@@ -334,26 +337,35 @@ pub struct TitleWatchProgress {
 
 type TitleEpisodeKey<'a> = (&'a str, u32, u32);
 
-/// Group canonical coordinates once for both wire rows and internal watch flags.
-pub(super) fn title_episode_progress_rows<'a>(
-    history: &'a [WatchProgress],
-    source_health_priorities: Option<&'a HashMap<String, u8>>,
-) -> impl Iterator<Item = (TitleEpisodeKey<'a>, WatchProgress)> {
-    let mut claimants: HashMap<TitleEpisodeKey<'_>, Vec<&WatchProgress>> = HashMap::new();
-    for row in history.iter().filter(|row| row.type_ == "series") {
-        if let Some((season, episode)) =
+/// All callers supply one title, newest first. Move the common single-claim rows
+/// into the result and merge only aliases or legacy absolute-only coordinates.
+pub(super) fn title_episode_progress_rows(
+    mut history: Vec<WatchProgress>,
+    source_health_priorities: Option<&HashMap<String, u8>>,
+) -> impl Iterator<Item = ((u32, u32), WatchProgress)> + '_ {
+    let mut claimants: HashMap<_, (usize, Vec<usize>)> = HashMap::new();
+    for (index, row) in history
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_series_like_watch_progress(row))
+    {
+        if let Some(coords) =
             watch_progress_absolute_season(row).zip(watch_progress_absolute_episode(row))
         {
             claimants
-                .entry((&row.id, season, episode))
-                .or_default()
-                .push(row);
+                .entry(coords)
+                .and_modify(|(_, others)| others.push(index))
+                .or_insert_with(|| (index, Vec::new()));
         }
     }
-    claimants.into_iter().map(move |(key, rows)| {
-        // History is newest-first; merge only the same canonical episode's donors.
-        let merged = merge_watch_progress_donors(rows[0].clone(), rows, source_health_priorities);
-        (key, with_progress_annotations(merged))
+    claimants.into_iter().map(move |(coords, (index, others))| {
+        let first = &history[index];
+        if others.is_empty() && first.season.is_some() && first.episode.is_some() {
+            return (coords, std::mem::take(&mut history[index]));
+        }
+        let donors = std::iter::once(first).chain(others.into_iter().map(|i| &history[i]));
+        let merged = merge_watch_progress_donors(first.clone(), donors, source_health_priorities);
+        (coords, with_progress_annotations(merged))
     })
 }
 
@@ -384,7 +396,7 @@ pub(super) fn build_title_watch_progress_with_priorities(
     source_health_priorities: Option<&HashMap<String, u8>>,
 ) -> TitleWatchProgress {
     let continue_watching = annotate_watch_progress_list(build_continue_watching_entries(&items));
-    let history = annotate_watch_progress_list(build_title_watch_history_rows(items));
+    let history = build_title_watch_history_rows(items);
     // Keep only the per-kind picks; full lists are internal to this fold.
     let mut series_resume_entry = None;
     let mut movie_resume_entry = None;
@@ -414,10 +426,10 @@ pub(super) fn build_title_watch_progress_with_priorities(
         None
     };
     TitleWatchProgress {
-        episode_progress: title_episode_progress_rows(&history, source_health_priorities)
-            .map(|((id, season, episode), row)| (format!("{id}:{season}:{episode}"), row))
-            .collect(),
         watched_episode_ceiling: build_watched_episode_ceiling(&history),
+        episode_progress: title_episode_progress_rows(history, source_health_priorities)
+            .map(|((season, episode), row)| (format!("{}:{season}:{episode}", row.id), row))
+            .collect(),
         series_resume_entry,
         movie_resume_entry,
         up_next_source,
@@ -598,110 +610,104 @@ pub async fn set_episodes_watched(
     for episode in episodes.iter().chain(title_episodes.iter().flatten()) {
         require_episode_coordinates(Some(episode.season), Some(episode.episode))?;
     }
-    playback_state
+    let ((rows, source_health_priorities), previous_rows, status_change) = playback_state
         .run_store_op(&app, move |service, app| {
             let mut previous_rows = Vec::new();
             let mut status_change = None;
             if !episodes.is_empty() && (!watched || service.history_reset_epoch() == start_epoch) {
-            let existing = service.with_resume_store(app, |store| {
-                store.load_entries_for_title(&item.type_, &item.id)
-            })?;
-            let status_store = super::open_store(app, super::WATCH_STATUS_STORE_FILE)?;
-            let library_store = super::open_store(app, super::LIBRARY_STORE_FILE)?;
-            let mut statuses = load_watch_statuses_map(&status_store)?;
-            let previous_status = statuses.remove(&item.id);
-            let mut watched_episodes = None;
-            let status = episode_watch_status(
-                &item.id,
-                title_episodes.as_deref(),
-                |(id, season, episode)| {
-                    watched_episodes
-                        .get_or_insert_with(|| {
-                            let history = build_title_watch_history_rows(
-                                existing.iter().map(|(_, row)| row.clone()).collect(),
-                            );
-                            title_episode_progress_rows(&history, None)
-                                .filter_map(|((row_id, season, episode), row)| {
-                                    (row_id == id && row.is_watched).then_some((season, episode))
-                                })
-                                .collect::<HashSet<_>>()
-                        })
-                        .contains(&(season, episode))
-                },
-                &episodes,
-                watched,
-                previous_status.as_deref(),
-            );
-            if let Some(status) = status {
-                // Capacity/corruption errors must reject before changing episode history.
-                super::library_commands::prepare_library_write(&library_store, item.clone())
-                    .map_err(String::from)?;
-                let index = load_watch_status_index(&status_store)?;
-                if !index.contains(&item.id)
-                    && index.len() >= super::watch_status_commands::MAX_WATCH_STATUS_ITEMS
-                {
-                    return Err("Watch status list is full.".to_string());
-                }
-                // Undo's inverse unwatch can change status even when this mark didn't.
-                status_change = Some(EpisodeWatchStatusChange {
-                    previous_status,
-                    status: status.to_string(),
-                });
-            }
-            let (writes, deletes, previous) =
-                prepare_episode_watch_changes(&item, &episodes, existing, watched, now_unix_millis())?;
-            if watched {
-                service
-                    .merge_history_entries(app, writes, false, Vec::new())
-                    .map_err(|error| match error {
-                        HistoryMergeError::CapacityExceeded(_) => format!(
-                            "Watch history is full ({MAX_RESUME_TOTAL_ENTRIES} entries). Remove some entries to mark more episodes watched."
-                        ),
-                        error => String::from(error),
-                    })?;
-            } else {
-                service.remove_keys(app, &deletes)?;
-            }
-            if let Some(change) = &status_change {
-                super::watch_status_commands::write_watch_status(
-                    &status_store,
-                    &library_store,
-                    item.clone(),
-                    Some(change.status.clone()),
-                )
-                .map_err(|error| {
-                    format!(
-                        "Episodes updated, but the library couldn't be updated: {}",
-                        error.message,
-                    )
+                let existing = service.with_resume_store(app, |store| {
+                    store.load_entries_for_title(&item.type_, &item.id)
                 })?;
-                if change.status == "watching"
-                    && super::watch_status_commands::hides_from_continue_watching(
-                        change.previous_status.as_deref(),
+                let status_store = super::open_store(app, super::WATCH_STATUS_STORE_FILE)?;
+                let library_store = super::open_store(app, super::LIBRARY_STORE_FILE)?;
+                let statuses = load_watch_statuses_map(&status_store)?;
+                let previous_status = statuses.get(&item.id).cloned();
+                let mut watched_episodes = None;
+                let status = episode_watch_status(
+                    &item.id,
+                    title_episodes.as_deref(),
+                    |(id, season, episode)| {
+                        watched_episodes
+                            .get_or_insert_with(|| {
+                                let history = build_title_watch_history_rows(
+                                    existing.iter().map(|(_, row)| row.clone()).collect(),
+                                );
+                                title_episode_progress_rows(history, None)
+                                    .filter_map(|(coords, row)| {
+                                        (row.id == id && row.is_watched).then_some(coords)
+                                    })
+                                    .collect::<HashSet<_>>()
+                            })
+                            .contains(&(season, episode))
+                    },
+                    &episodes,
+                    watched,
+                    previous_status.as_deref(),
+                );
+                let prepared = if let Some(status) = status {
+                    let mut index: Vec<_> = statuses.into_keys().collect();
+                    index.sort_unstable();
+                    let write = super::watch_status_commands::prepare_watch_status(
+                        &library_store,
+                        item.clone(),
+                        index,
                     )
-                {
-                    super::watch_status_commands::set_continue_watching_dismissed_targets(
-                        service,
-                        app,
-                        &[(item.type_.clone(), item.id.clone())],
-                        false,
-                    );
+                    .map_err(|error| error.message)?;
+                    let change = EpisodeWatchStatusChange {
+                        previous_status,
+                        status: status.to_string(),
+                    };
+                    Some((write, change))
+                } else {
+                    None
+                };
+                let (writes, deletes, previous) =
+                    prepare_episode_watch_changes(&item, &episodes, existing, watched, now_unix_millis())?;
+                if watched {
+                    service
+                        .merge_history_entries(app, writes, false, Vec::new())
+                        .map_err(|error| match error {
+                            HistoryMergeError::CapacityExceeded(_) => format!(
+                                "Watch history is full ({MAX_RESUME_TOTAL_ENTRIES} entries). Remove some entries to mark more episodes watched."
+                            ),
+                            error => String::from(error),
+                        })?;
+                } else {
+                    service.remove_keys(app, &deletes)?;
                 }
+                if let Some((write, change)) = prepared {
+                    write.commit(&status_store, &library_store, &change.status)
+                        .map_err(|error| {
+                            format!(
+                                "Episodes updated, but the library couldn't be updated: {}",
+                                error.message,
+                            )
+                        })?;
+                    if change.status == "watching"
+                        && super::watch_status_commands::hides_from_continue_watching(
+                            change.previous_status.as_deref(),
+                        )
+                    {
+                        super::watch_status_commands::set_continue_watching_dismissed_targets(
+                            service,
+                            app,
+                            &[(item.type_.clone(), item.id.clone())],
+                            false,
+                        );
+                    }
+                    status_change = Some(change);
+                }
+                previous_rows = previous;
             }
-            previous_rows = previous;
-        }
-        let (rows, source_health_priorities) = entries_with_source_health(
-            app,
-            service,
-            service.with_resume_store(app, |store| store.load_entries_for_media_ids(&[&item.id]))?,
-        );
-        Ok((
-            build_title_watch_progress_with_priorities(rows, Some(&source_health_priorities)),
-            previous_rows,
-            status_change,
-        ))
+            let entries = service.with_resume_store(app, |store| store.load_entries_for_media_ids(&[&item.id]))?;
+            Ok((entries_with_source_health(app, service, entries), previous_rows, status_change))
         })
-        .await
+        .await?;
+    Ok((
+        build_title_watch_progress_with_priorities(rows, Some(&source_health_priorities)),
+        previous_rows,
+        status_change,
+    ))
 }
 
 #[command]
@@ -823,16 +829,17 @@ pub(super) fn select_history_removals(
         .unzip()
 }
 
-async fn remove_history_items(
+#[command]
+pub async fn bulk_remove_from_watch_history(
     app: AppHandle,
-    service: PlaybackStateService,
+    playback_state: State<'_, PlaybackStateService>,
     items: Vec<HistoryRemovalItem>,
 ) -> Result<Vec<WatchProgress>, String> {
     let targets = normalize_history_removals(items)?;
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    service
+    playback_state
         .run_store_op(&app, move |service, app| {
             let ids: Vec<_> = targets.keys().map(String::as_str).collect();
             let rows =
@@ -843,30 +850,6 @@ async fn remove_history_items(
             Ok(removed)
         })
         .await
-}
-
-#[command]
-pub async fn bulk_remove_from_watch_history(
-    app: AppHandle,
-    playback_state: State<'_, PlaybackStateService>,
-    items: Vec<HistoryRemovalItem>,
-) -> Result<Vec<WatchProgress>, String> {
-    remove_history_items(app, playback_state.inner().clone(), items).await
-}
-
-#[command]
-pub async fn remove_all_from_watch_history(
-    app: AppHandle,
-    playback_state: State<'_, PlaybackStateService>,
-    id: String,
-    type_: String,
-) -> Result<Vec<WatchProgress>, String> {
-    remove_history_items(
-        app,
-        playback_state.inner().clone(),
-        vec![HistoryRemovalItem { id, type_ }],
-    )
-    .await
 }
 
 /// Hides a title from the home rail (or reverses that for Undo) without deleting history.

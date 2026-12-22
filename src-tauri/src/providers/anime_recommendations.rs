@@ -1,6 +1,6 @@
+use super::anilist::{anilist_lookup_ids, anilist_media_request_body, decode_anilist_media};
 use super::anime_ids::bounded_anime_id;
 use super::enrichment::{EnrichmentClient, Source};
-use super::title_credits::{anilist_lookup_ids, anilist_media_request_body, decode_anilist_media};
 
 const MAX_RECOMMENDATIONS: usize = 25;
 const MAX_TITLE_CHARS: usize = 512;
@@ -23,14 +23,19 @@ pub(crate) async fn anime_recommendations(
     let Some((argument, id)) = anilist_lookup_ids(client, source_id, None).await? else {
         return Ok(Vec::new());
     };
-    let body =
-        anilist_media_request_body("SimilarAnime", argument, id, ANILIST_RECOMMENDATIONS_FIELDS);
     let url = client.base_url(Source::AniList);
     client
         .load(
             &format!("anilist-recommendations:v1:{argument}:{id}"),
             Source::AniList,
-            client.post_json(url, body),
+            client.post_json(url, || {
+                anilist_media_request_body(
+                    "SimilarAnime",
+                    argument,
+                    id,
+                    ANILIST_RECOMMENDATIONS_FIELDS,
+                )
+            }),
             |bytes| decode_recommendations(bytes, argument, id),
         )
         .await

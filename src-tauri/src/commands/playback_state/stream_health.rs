@@ -391,6 +391,7 @@ struct ReputationPolicy<S> {
     load_snapshot: fn(&DurableStore, &str) -> Option<S>,
     activity: fn(&S) -> SnapshotActivity,
     max_entries: usize,
+    max_cooldown_ms: u64,
     recent_success_window_ms: u64,
     recent_failure_window_ms: u64,
 }
@@ -401,6 +402,7 @@ const SOURCE_HEALTH_POLICY: ReputationPolicy<PlaybackSourceHealthSnapshot> = Rep
     load_snapshot: load_source_health_snapshot,
     activity: PlaybackSourceHealthSnapshot::activity,
     max_entries: SOURCE_HEALTH_INDEX_MAX_ENTRIES,
+    max_cooldown_ms: SOURCE_HEALTH_MAX_COOLDOWN_MS,
     recent_success_window_ms: SOURCE_HEALTH_RECENT_SUCCESS_WINDOW_MS,
     recent_failure_window_ms: SOURCE_HEALTH_RECENT_FAILURE_WINDOW_MS,
 };
@@ -411,6 +413,7 @@ const STREAM_FAMILY_POLICY: ReputationPolicy<PlaybackStreamFamilySnapshot> = Rep
     load_snapshot: load_playback_stream_family_snapshot,
     activity: PlaybackStreamFamilySnapshot::activity,
     max_entries: STREAM_FAMILY_INDEX_MAX_ENTRIES,
+    max_cooldown_ms: STREAM_FAMILY_MAX_COOLDOWN_MS,
     recent_success_window_ms: STREAM_FAMILY_RECENT_SUCCESS_WINDOW_MS,
     recent_failure_window_ms: STREAM_FAMILY_RECENT_FAILURE_WINDOW_MS,
 };
@@ -568,8 +571,8 @@ fn prune_by_recency<S>(
     index: &mut Vec<String>,
 ) {
     let now_ms = now_unix_millis();
-    let mut survivors = (index.len() > policy.max_entries)
-        .then(|| Vec::<(String, u64, usize)>::with_capacity(index.len()));
+    let mut survivors =
+        (index.len() > policy.max_entries).then(|| Vec::<(u64, usize)>::with_capacity(index.len()));
     index.retain(|key| {
         let Some(activity) = (policy.load_snapshot)(store, key)
             .as_ref()
@@ -579,32 +582,29 @@ fn prune_by_recency<S>(
             return false;
         };
 
-        let keep = activity
-            .cooldown_until
-            .is_some_and(|cooldown_until| cooldown_until > now_ms)
-            || activity.last_success_at.is_some_and(|last_success_at| {
-                now_ms.saturating_sub(last_success_at) <= policy.recent_success_window_ms
-            })
-            || activity.last_failure_at.is_some_and(|last_failure_at| {
-                now_ms.saturating_sub(last_failure_at) <= policy.recent_failure_window_ms
-            });
-
-        if !keep {
+        // The same clock-skew bounds must govern both ranking and eviction.
+        let last_activity = [
+            activity
+                .cooldown_until
+                .filter(|&at| is_active_cooldown(Some(at), now_ms, policy.max_cooldown_ms)),
+            activity
+                .last_success_at
+                .filter(|&at| recent_activity(Some(at), now_ms, policy.recent_success_window_ms)),
+            activity
+                .last_failure_at
+                .filter(|&at| recent_activity(Some(at), now_ms, policy.recent_failure_window_ms)),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let Some(last_activity) = last_activity else {
             store.delete((policy.item_key)(key));
-        } else if let Some(survivors) = survivors.as_mut() {
-            let last_activity = [
-                activity.last_success_at,
-                activity.last_failure_at,
-                activity.cooldown_until,
-            ]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(0);
-            survivors.push((key.clone(), last_activity, survivors.len()));
+            return false;
+        };
+        if let Some(survivors) = survivors.as_mut() {
+            survivors.push((last_activity, survivors.len()));
         }
-
-        keep
+        true
     });
 
     // Index order is key-sorted, so truncation would evict arbitrarily — evict least recently active instead.

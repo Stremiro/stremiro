@@ -34,7 +34,12 @@ import { useDelayedUnmount } from '@/hooks/use-delayed-unmount';
 import { useSpoilerProtection } from '@/hooks/use-app-ui-preferences';
 import { useLocalDay } from '@/hooks/use-local-day';
 import type { Episode, MediaDetails, TitleWatchProgress } from '@/lib/api';
-import { episodeMatchesCoordinates, isEpisodeSpoiler } from '@/lib/episode-stream-target';
+import { rovingListTarget, whenRowMounted } from '@/lib/dom';
+import {
+  episodeMatchesCoordinates,
+  episodesInSeason,
+  isEpisodeSpoiler,
+} from '@/lib/episode-stream-target';
 import { episodeProgressKey, getWatchProgressPercent } from '@/lib/history-playback';
 import { formatAirDate } from '@/lib/schedule-dates';
 import { cn, formatSeasonLabel, getEpisodeTitle, pluralize } from '@/lib/utils';
@@ -48,6 +53,7 @@ interface PlayerEpisodesPanelProps {
   selectedSeason: number;
   onSeasonChange: (season: number) => void;
   episodes: Episode[];
+  episodeArtwork?: ReadonlyMap<Episode, string>;
   currentSeason?: number;
   currentEpisode?: number;
   backdrop?: string;
@@ -75,6 +81,7 @@ export function PlayerEpisodesPanel({
   selectedSeason,
   onSeasonChange,
   episodes,
+  episodeArtwork,
   currentSeason,
   currentEpisode,
   backdrop,
@@ -87,11 +94,11 @@ export function PlayerEpisodesPanel({
 }: PlayerEpisodesPanelProps) {
   // The compiler caches getVirtualItems() on the stable virtualizer instance, freezing rows on scroll.
   'use no memo';
-  const localDay = useLocalDay();
+  const { date: localDay } = useLocalDay();
   const spoilerProtection = useSpoilerProtection();
   const seasonEpisodes = useMemo(
-    () => episodes.filter((ep) => ep.season === selectedSeason),
-    [episodes, selectedSeason],
+    () => episodesInSeason(episodes, seasons, selectedSeason),
+    [episodes, seasons, selectedSeason],
   );
   const [episodeSearch, setEpisodeSearch] = useState('');
   // The field hides under the count threshold — a persisted query must not invisibly filter rows the user
@@ -120,6 +127,8 @@ export function PlayerEpisodesPanel({
     count: visibleEpisodes.length,
     getScrollElement: () => scrollViewportRef.current,
     estimateSize: () => EPISODE_ROW_ESTIMATE_PX + EPISODE_ROW_GAP_PX,
+    paddingStart: 8,
+    paddingEnd: 8,
     overscan: 6,
     enabled: shouldVirtualize && listAlive,
     rangeExtractor,
@@ -131,6 +140,14 @@ export function PlayerEpisodesPanel({
     scrollViewportRef.current?.scrollTo({ top: 0 });
     if (shouldVirtualize) episodeVirtualizer.scrollToOffset(0);
   }, [effectiveEpisodeSearch, selectedSeason, shouldVirtualize, episodeVirtualizer]);
+
+  const currentIndex = useMemo(
+    () =>
+      visibleEpisodes.findIndex((ep) =>
+        episodeMatchesCoordinates(ep, currentSeason, currentEpisode),
+      ),
+    [visibleEpisodes, currentSeason, currentEpisode],
+  );
 
   // Follow playback only on opening, so browsing another season never fights the user's selection.
   const wasOpenRef = useRef(false);
@@ -155,13 +172,10 @@ export function PlayerEpisodesPanel({
     if (didScrollToCurrentRef.current || visibleEpisodes.length === 0 || isSearchPending) return;
     didScrollToCurrentRef.current = true;
 
-    const index = visibleEpisodes.findIndex((ep) =>
-      episodeMatchesCoordinates(ep, currentSeason, currentEpisode),
-    );
-    if (index < 0) return;
+    if (currentIndex < 0) return;
 
     if (shouldVirtualize) {
-      episodeVirtualizer.scrollToIndex(index, { align: 'center' });
+      episodeVirtualizer.scrollToIndex(currentIndex, { align: 'center' });
       return;
     }
 
@@ -179,7 +193,7 @@ export function PlayerEpisodesPanel({
     shouldVirtualize,
     episodeVirtualizer,
     currentSeason,
-    currentEpisode,
+    currentIndex,
     seasons,
     selectedSeason,
     onSeasonChange,
@@ -198,188 +212,163 @@ export function PlayerEpisodesPanel({
   }, [episodeProgress, mediaId, seasonEpisodes]);
   const seasonProgressPercent =
     seasonEpisodes.length > 0 ? Math.round((seasonWatchedCount / seasonEpisodes.length) * 100) : 0;
-  const currentEpisodeVisible =
-    currentSeason !== undefined &&
-    currentEpisode !== undefined &&
-    visibleEpisodes.some((ep) => episodeMatchesCoordinates(ep, currentSeason, currentEpisode));
   const showJumpToCurrent =
     currentSeason !== undefined &&
     seasons.some((season) => season.number === currentSeason) &&
-    (selectedSeason !== currentSeason ||
-      (Boolean(effectiveEpisodeSearch) && !currentEpisodeVisible));
+    (selectedSeason !== currentSeason || (Boolean(effectiveEpisodeSearch) && currentIndex < 0));
 
-  const handleRowKeyDown = useCallback((event: KeyboardEvent<HTMLButtonElement>) => {
-    if (
-      event.key !== 'ArrowDown' &&
-      event.key !== 'ArrowUp' &&
-      event.key !== 'Home' &&
-      event.key !== 'End'
-    )
-      return;
-    const rows = Array.from(
-      scrollViewportRef.current?.querySelectorAll<HTMLElement>('[data-episode-row]') ?? [],
-    );
-    const index = rows.indexOf(event.currentTarget);
-    if (index < 0) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const next =
-      event.key === 'Home'
-        ? rows[0]
-        : event.key === 'End'
-          ? rows[rows.length - 1]
-          : rows[index + (event.key === 'ArrowDown' ? 1 : -1)];
-    next?.focus({ preventScroll: true });
-    next?.scrollIntoView({ block: 'nearest' });
-  }, []);
-
-  const renderEpisode = useCallback(
-    (ep: Episode) => {
-      const isCurrent = episodeMatchesCoordinates(ep, currentSeason, currentEpisode);
-      const airDate = formatAirDate(ep.releaseDate, localDay);
-      // The Continue target gets Resume, never the already-marked Now playing row.
-      const watchEntry = mediaId
-        ? episodeProgress?.[episodeProgressKey(mediaId, ep.season, ep.episode)]
-        : undefined;
-      const isWatched = watchEntry?.is_watched === true;
-      const isSpoiler = isEpisodeSpoiler(
-        ep,
-        spoilerProtection,
-        watchedEpisodeCeiling,
-        watchEntry,
-        isCurrent,
-      );
-      const progressPercent = watchEntry
-        ? getWatchProgressPercent(watchEntry.position, watchEntry.duration)
-        : 0;
-      const isResume =
-        !isCurrent && resumeTarget?.season === ep.season && resumeTarget?.episode === ep.episode;
-      const episodeTitle = getEpisodeTitle(isSpoiler ? undefined : ep.title, ep.episode);
-
-      return (
-        <button
-          type='button'
-          key={`${ep.season}-${ep.episode}`}
-          data-episode-row
-          onKeyDown={handleRowKeyDown}
-          data-current-episode={isCurrent ? '' : undefined}
-          aria-current={isCurrent ? 'true' : undefined}
-          className={cn(
-            'group/ep relative flex h-[90px] w-full cursor-pointer items-center gap-3.5 rounded-lg border px-2.5 text-left outline-hidden transition-[background-color,border-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-white/40 motion-reduce:transition-none',
-            isCurrent
-              ? 'border-white/[0.1] bg-white/[0.065] shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]'
-              : 'border-transparent hover:border-white/[0.07] hover:bg-white/[0.04] hover:shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] active:bg-white/[0.06] focus-visible:bg-white/[0.04]',
-          )}
-          onClick={() => onEpisodeSelect(ep)}
-        >
-          {isCurrent && (
-            <span
-              aria-hidden='true'
-              className='absolute left-0 top-2.5 bottom-2.5 w-[2.5px] rounded-r-full bg-(--accent-act)'
-            />
-          )}
-          <EpisodeThumb
-            episode={ep.episode}
-            src={ep.thumbnail}
-            fallbackSrc={backdrop}
-            fadeIn
-            isSpoiler={isSpoiler}
-            progressPercent={progressPercent}
-            className='aspect-video w-[128px] rounded-md ring-1 ring-white/[0.08] transition-[box-shadow] duration-150 group-hover/ep:ring-white/[0.16] motion-reduce:transition-none'
-            fallbackClassName='text-[13px] font-semibold tabular-nums text-zinc-700'
-            imageClassName={cn(
-              'transition-opacity duration-150 motion-reduce:transition-none',
-              isWatched && !isCurrent && 'opacity-55 group-hover/ep:opacity-85',
-            )}
-            stripClassName='bg-black/55'
-          >
-            {!isCurrent && (
-              <span
-                aria-hidden='true'
-                className='pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity duration-150 group-hover/ep:opacity-100 group-focus-visible/ep:opacity-100 motion-reduce:transition-none'
-              >
-                <span className='flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/20'>
-                  <Play className='ml-0.5 h-3 w-3 fill-current' />
-                </span>
-              </span>
-            )}
-          </EpisodeThumb>
-
-          <div className='min-w-0 flex-1'>
-            <p className='flex min-w-0 items-center gap-1.5 text-[11.5px] leading-4 tabular-nums text-zinc-500'>
-              <span
-                className={cn(
-                  'shrink-0 font-semibold',
-                  isCurrent ? 'text-(--accent-act)' : 'text-zinc-400',
-                )}
-              >
-                E{ep.episode}
-              </span>
-              {airDate && (
-                <>
-                  <span aria-hidden='true'>·</span>
-                  <span className='truncate'>{airDate}</span>
-                </>
-              )}
-              {(isCurrent || isResume || isWatched) && (
-                <span
-                  className={cn(
-                    'ml-auto flex shrink-0 items-center gap-1 font-medium',
-                    isCurrent || isResume ? 'text-(--accent-act)' : 'text-zinc-500',
-                  )}
-                >
-                  {isCurrent ? (
-                    <span
-                      aria-hidden='true'
-                      className='h-1.5 w-1.5 rounded-full bg-(--accent-act)'
-                    />
-                  ) : !isResume ? (
-                    <Check aria-hidden='true' className='h-3 w-3' strokeWidth={2.5} />
-                  ) : null}
-                  {isCurrent ? 'Playing' : isResume ? 'Resume' : 'Watched'}
-                </span>
-              )}
-            </p>
-            <h3
-              className={cn(
-                'mt-0.5 truncate text-[13.5px] font-semibold leading-5 tracking-[-0.01em] transition-colors duration-150 motion-reduce:transition-none',
-                isCurrent
-                  ? 'text-white'
-                  : isWatched
-                    ? 'text-zinc-300 group-hover/ep:text-white'
-                    : 'text-zinc-100 group-hover/ep:text-white',
-              )}
-            >
-              {episodeTitle}
-            </h3>
-            {(isSpoiler || ep.overview) && (
-              <p
-                className={cn(
-                  'mt-0.5 line-clamp-2 text-[11.5px] leading-[15.5px]',
-                  isSpoiler ? 'italic text-zinc-500' : 'text-zinc-400/90',
-                )}
-              >
-                {isSpoiler ? 'Description hidden to prevent spoilers.' : ep.overview}
-              </p>
-            )}
-          </div>
-        </button>
-      );
+  const handleRowKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLButtonElement>) => {
+      const from = event.currentTarget;
+      const index = Number(from.dataset.episodeRow);
+      const next = rovingListTarget(event, index, visibleEpisodes.length);
+      if (next === null || next === index) return;
+      const selector = `[data-episode-row="${next}"]`;
+      if (shouldVirtualize) {
+        episodeVirtualizer.scrollToIndex(next, { align: 'auto' });
+        whenRowMounted(
+          () => scrollViewportRef.current,
+          selector,
+          (row) => {
+            if (document.activeElement === from) row.focus({ preventScroll: true });
+          },
+        );
+      } else {
+        scrollViewportRef.current?.querySelector<HTMLElement>(selector)?.focus();
+      }
     },
-    [
-      backdrop,
-      currentEpisode,
-      currentSeason,
-      mediaId,
-      episodeProgress,
-      handleRowKeyDown,
-      localDay,
-      onEpisodeSelect,
-      resumeTarget,
+    [episodeVirtualizer, shouldVirtualize, visibleEpisodes.length],
+  );
+
+  const renderEpisode = (ep: Episode, index: number) => {
+    const isCurrent = episodeMatchesCoordinates(ep, currentSeason, currentEpisode);
+    const airDate = formatAirDate(ep.releaseDate, localDay);
+    // The Continue target gets Resume, never the already-marked Now playing row.
+    const watchEntry = mediaId
+      ? episodeProgress?.[episodeProgressKey(mediaId, ep.season, ep.episode)]
+      : undefined;
+    const isWatched = watchEntry?.is_watched === true;
+    const isSpoiler = isEpisodeSpoiler(
+      ep,
       spoilerProtection,
       watchedEpisodeCeiling,
-    ],
-  );
+      watchEntry,
+      isCurrent,
+    );
+    const progressPercent = watchEntry
+      ? getWatchProgressPercent(watchEntry.position, watchEntry.duration)
+      : 0;
+    const isResume =
+      !isCurrent && resumeTarget?.season === ep.season && resumeTarget?.episode === ep.episode;
+    const episodeTitle = getEpisodeTitle(isSpoiler ? undefined : ep.title, ep.episode);
+
+    return (
+      <button
+        type='button'
+        key={`${ep.season}-${ep.episode}-${index}`}
+        data-episode-row={index}
+        onKeyDown={handleRowKeyDown}
+        data-current-episode={isCurrent ? '' : undefined}
+        aria-current={isCurrent ? 'true' : undefined}
+        className={cn(
+          'group/ep relative flex h-[90px] w-full cursor-pointer items-center gap-3.5 rounded-lg border px-2.5 text-left outline-hidden transition-[background-color,border-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-white/40 motion-reduce:transition-none',
+          isCurrent
+            ? 'border-white/[0.1] bg-white/[0.065] shadow-[inset_0_1px_0_rgb(255_255_255/0.06)]'
+            : 'border-transparent hover:border-white/[0.07] hover:bg-white/[0.04] hover:shadow-[inset_0_1px_0_rgb(255_255_255/0.04)] active:bg-white/[0.06] focus-visible:bg-white/[0.04]',
+        )}
+        onClick={() => onEpisodeSelect(ep)}
+      >
+        {isCurrent && (
+          <span
+            aria-hidden='true'
+            className='absolute left-0 top-2.5 bottom-2.5 w-[2.5px] rounded-r-full bg-(--accent-act)'
+          />
+        )}
+        <EpisodeThumb
+          episode={ep.episode}
+          src={episodeArtwork?.get(ep) ?? ep.thumbnail}
+          fallbackSrc={backdrop}
+          fadeIn
+          isSpoiler={isSpoiler}
+          progressPercent={progressPercent}
+          className='aspect-video w-[128px] rounded-md ring-1 ring-white/[0.08] transition-[box-shadow] duration-150 group-hover/ep:ring-white/[0.16] motion-reduce:transition-none'
+          fallbackClassName='text-[13px] font-semibold tabular-nums text-zinc-700'
+          imageClassName={cn(
+            'transition-opacity duration-150 motion-reduce:transition-none',
+            isWatched && !isCurrent && 'opacity-55 group-hover/ep:opacity-85',
+          )}
+          stripClassName='bg-black/55'
+        >
+          {!isCurrent && (
+            <span
+              aria-hidden='true'
+              className='pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity duration-150 group-hover/ep:opacity-100 group-focus-visible/ep:opacity-100 motion-reduce:transition-none'
+            >
+              <span className='flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white ring-1 ring-white/20'>
+                <Play className='ml-0.5 h-3 w-3 fill-current' />
+              </span>
+            </span>
+          )}
+        </EpisodeThumb>
+
+        <div className='min-w-0 flex-1'>
+          <p className='flex min-w-0 items-center gap-1.5 text-[11.5px] leading-4 tabular-nums text-zinc-500'>
+            <span
+              className={cn(
+                'shrink-0 font-semibold',
+                isCurrent ? 'text-(--accent-act)' : 'text-zinc-400',
+              )}
+            >
+              E{ep.episode}
+            </span>
+            {airDate && (
+              <>
+                <span aria-hidden='true'>·</span>
+                <span className='truncate'>{airDate}</span>
+              </>
+            )}
+            {(isCurrent || isResume || isWatched) && (
+              <span
+                className={cn(
+                  'ml-auto flex shrink-0 items-center gap-1 font-medium',
+                  isCurrent || isResume ? 'text-(--accent-act)' : 'text-zinc-500',
+                )}
+              >
+                {isCurrent ? (
+                  <span aria-hidden='true' className='h-1.5 w-1.5 rounded-full bg-(--accent-act)' />
+                ) : !isResume ? (
+                  <Check aria-hidden='true' className='h-3 w-3' strokeWidth={2.5} />
+                ) : null}
+                {isCurrent ? 'Playing' : isResume ? 'Resume' : 'Watched'}
+              </span>
+            )}
+          </p>
+          <h3
+            className={cn(
+              'mt-0.5 truncate text-[13.5px] font-semibold leading-5 tracking-[-0.01em] transition-colors duration-150 motion-reduce:transition-none',
+              isCurrent
+                ? 'text-white'
+                : isWatched
+                  ? 'text-zinc-300 group-hover/ep:text-white'
+                  : 'text-zinc-100 group-hover/ep:text-white',
+            )}
+          >
+            {episodeTitle}
+          </h3>
+          {(isSpoiler || ep.overview) && (
+            <p
+              className={cn(
+                'mt-0.5 line-clamp-2 text-[11.5px] leading-[15.5px]',
+                isSpoiler ? 'italic text-zinc-500' : 'text-zinc-400/90',
+              )}
+            >
+              {isSpoiler ? 'Description hidden to prevent spoilers.' : ep.overview}
+            </p>
+          )}
+        </div>
+      </button>
+    );
+  };
 
   const headerMetaLabel = effectiveEpisodeSearch
     ? `${visibleEpisodes.length} of ${pluralize(seasonEpisodes.length, 'episode')}`
@@ -576,27 +565,25 @@ export function PlayerEpisodesPanel({
         ) : shouldVirtualize ? (
           <div
             className='relative w-full'
-            style={{ height: `${episodeVirtualizer.getTotalSize() + 16}px` }}
+            style={{ height: `${episodeVirtualizer.getTotalSize()}px` }}
           >
             {episodeVirtualizer.getVirtualItems().map((virtualRow) => {
               const ep = visibleEpisodes[virtualRow.index];
               if (!ep) return null;
               return (
                 <div
-                  key={`${ep.season}-${ep.episode}`}
-                  data-index={virtualRow.index}
-                  ref={episodeVirtualizer.measureElement}
+                  key={virtualRow.key}
                   onFocusCapture={() => setFocusedIndex(virtualRow.index)}
                   onBlurCapture={(event) => {
                     if (!event.currentTarget.contains(event.relatedTarget)) setFocusedIndex(-1);
                   }}
-                  className='absolute left-2 right-2 top-2'
+                  className='absolute left-2 right-2 top-0'
                   style={{
                     transform: `translateY(${virtualRow.start}px)`,
                     paddingBottom: `${EPISODE_ROW_GAP_PX}px`,
                   }}
                 >
-                  {renderEpisode(ep)}
+                  {renderEpisode(ep, virtualRow.index)}
                 </div>
               );
             })}

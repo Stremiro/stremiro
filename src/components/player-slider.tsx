@@ -61,9 +61,9 @@ export function PlayerSlider({
         marks.flatMap((mark) => [mark.start, mark.end]),
       )
     : undefined;
-  const aimFromPointer = (clientX: number) => {
+  const aimFromPointer = (clientX: number, bounds?: DOMRect) => {
     if (variant === 'pill') return;
-    const rect = rootRef.current?.getBoundingClientRect();
+    const rect = bounds ?? rootRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const next = clamp((clientX - rect.left) / rect.width, 0, 1);
     setAimPct(next);
@@ -108,7 +108,6 @@ export function PlayerSlider({
   // Pointer capture can swallow a leave that ends outside — recheck the rect on release.
   const settleAim = (event: React.PointerEvent) => {
     if (variant === 'pill') return;
-    cancelPendingAim();
     const rect = rootRef.current?.getBoundingClientRect();
     if (
       rect &&
@@ -117,7 +116,8 @@ export function PlayerSlider({
       event.clientY >= rect.top &&
       event.clientY <= rect.bottom
     ) {
-      aimFromPointer(event.clientX);
+      cancelPendingAim();
+      aimFromPointer(event.clientX, rect);
     } else {
       clearAim();
     }

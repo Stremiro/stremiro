@@ -71,8 +71,7 @@ pub(super) async fn fetch_addon_body(
     }
     let response = client.execute(request).await.map_err(send_error)?;
     let status = response.status();
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        let delay = retry_after_delay(response.headers(), ADDON_RATE_LIMIT_DEFAULT);
+    if let Some(delay) = retry_after_delay(&response, ADDON_RATE_LIMIT_DEFAULT) {
         ADDON_RATE_LIMITS.extend_deadline(&origin, delay);
         return Err(FetchFailure::Deferred(status_message(status)));
     }
@@ -93,11 +92,19 @@ pub(super) fn unix_now_secs() -> u64 {
 }
 
 pub(super) fn retry_after_delay(
-    headers: &reqwest::header::HeaderMap,
+    response: &reqwest::Response,
     minimum: Duration,
-) -> Duration {
-    Duration::from_secs(retry_after_seconds(headers).unwrap_or_default())
-        .clamp(minimum, MAX_COOLDOWN)
+) -> Option<Duration> {
+    let seconds = match response.status() {
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            retry_after_seconds(response.headers()).unwrap_or_default()
+        }
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            retry_after_seconds(response.headers()).filter(|&s| s > 0)?
+        }
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds).clamp(minimum, MAX_COOLDOWN))
 }
 
 pub(crate) fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {

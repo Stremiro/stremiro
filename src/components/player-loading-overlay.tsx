@@ -1,15 +1,12 @@
+import { ArrowLeft, Cloud } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { RemoteImage } from '@/components/remote-image';
+import { Button } from '@/components/ui/button';
 import { IndeterminateBar } from '@/components/ui/skeleton';
 import { useFailedSrc } from '@/hooks/use-failed-src';
 import { cn, isHttpUrl } from '@/lib/utils';
 
-const PLAYER_LOADING_STAGES = [
-  { id: 'starting', label: 'Starting player' },
-  { id: 'finding', label: 'Finding source' },
-  { id: 'connecting', label: 'Connecting' },
-  { id: 'buffering', label: 'Buffering' },
-] as const;
+const PLAYER_LOADING_STAGES = ['starting', 'finding', 'connecting', 'buffering'] as const;
 
 interface PlayerLoadingOverlayProps {
   headline: string;
@@ -52,16 +49,17 @@ export function PlayerLoadingOverlay({
     return () => window.clearTimeout(timer);
   }, [exiting, revealed]);
   if (!revealed) return null;
+  const status = PLAYER_LOADING_STAGES[stageIndex] === 'buffering' ? 'Buffering' : headline;
 
   return (
     <div className='pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4'>
       <div
         inert={exiting}
         className={cn(
-          'pointer-events-auto relative max-h-[calc(100dvh-2rem)] w-full max-w-sm overflow-y-auto overscroll-contain rounded-xl border border-white/10 bg-zinc-950/95 p-5 shadow-2xl shadow-black/50 backdrop-blur-md motion-reduce:animate-none',
+          'pointer-events-auto max-h-[calc(100dvh-2rem)] w-full max-w-[360px] overflow-y-auto overscroll-contain rounded-2xl border border-white/10 bg-[#121214]/98 p-5 shadow-[0_16px_48px_rgb(0_0_0/0.45)] motion-reduce:animate-none',
           exiting
             ? 'animate-out fade-out duration-150 ease-in fill-mode-forwards'
-            : 'animate-in fade-in duration-200 ease-out',
+            : 'animate-in fade-in duration-150 ease-out',
         )}
       >
         {(logoSrc || logoPending || title || context) && (
@@ -78,81 +76,72 @@ export function PlayerLoadingOverlay({
               <div aria-hidden='true' className='h-9' />
             ) : (
               title && (
-                <p className='line-clamp-2 text-[17px] font-semibold leading-6 tracking-tight text-white'>
+                <p className='line-clamp-2 text-lg font-semibold leading-6 tracking-tight text-white'>
                   {title}
                 </p>
               )
             )}
             {context && (
-              <p className='mt-1.5 truncate text-xs font-medium tabular-nums leading-5 text-zinc-400'>
+              <p className='mt-1 truncate text-xs font-medium tabular-nums leading-5 text-zinc-400'>
                 {context}
               </p>
             )}
           </div>
         )}
 
-        <p
+        <div
           role='status'
           aria-live={exiting ? 'off' : 'polite'}
           aria-atomic='true'
-          className='sr-only'
+          className='flex items-baseline justify-between gap-3 text-[13px] leading-5'
         >
-          {[PLAYER_LOADING_STAGES[stageIndex]!.label, headline, detail].filter(Boolean).join('. ')}
-        </p>
-        <div aria-hidden='true'>
-          <div className='flex items-center gap-2'>
-            <span
-              key={stageIndex}
-              className='min-w-0 truncate text-sm font-medium leading-5 text-white animate-in fade-in duration-150 motion-reduce:animate-none'
-            >
-              {PLAYER_LOADING_STAGES[stageIndex]!.label}
+          <span className='shrink-0 font-medium text-zinc-200'>{status}</span>
+          {detail && (
+            <span className='truncate text-xs text-zinc-400' title={detail}>
+              {detail}
             </span>
-            <span className='ml-auto shrink-0 text-xs tabular-nums leading-5 text-zinc-400'>
-              {stageIndex + 1} / {PLAYER_LOADING_STAGES.length}
-            </span>
-          </div>
-          <div className='mt-2.5 flex gap-1.5'>
-            {PLAYER_LOADING_STAGES.map((step, index) => (
-              <div
-                key={step.id}
-                className={cn(
-                  'relative h-0.5 flex-1 overflow-hidden rounded-full',
-                  index < stageIndex
-                    ? 'bg-(--accent-prog)/70'
-                    : index === stageIndex
-                      ? 'bg-[rgb(var(--accent-prog-rgb)/0.2)]'
-                      : 'bg-white/10',
-                )}
-              >
-                {index === stageIndex && (
-                  <IndeterminateBar className='absolute inset-y-0 left-0 rounded-full bg-(--accent-prog) motion-reduce:hidden' />
-                )}
-              </div>
-            ))}
-          </div>
+          )}
         </div>
-        <p
-          aria-hidden='true'
-          className='mt-3 line-clamp-3 wrap-anywhere text-[13px] leading-5 text-zinc-300'
-        >
-          {[headline, detail].filter(Boolean).join(' · ')}
-        </p>
-
-        <div className='mt-5 flex flex-wrap items-center gap-2'>
-          <button
+        <div aria-hidden='true' className='mt-2.5 flex gap-1'>
+          {PLAYER_LOADING_STAGES.map((step, index) => (
+            <div
+              key={step}
+              className={cn(
+                'relative h-[3px] flex-1 overflow-hidden rounded-full',
+                index < stageIndex
+                  ? 'bg-(--accent-prog)/80'
+                  : index === stageIndex
+                    ? 'bg-[rgb(var(--accent-prog-rgb)/0.2)] motion-reduce:bg-(--accent-prog)/60'
+                    : 'bg-white/10',
+              )}
+            >
+              {index === stageIndex && (
+                <IndeterminateBar className='absolute inset-y-0 left-0 rounded-full bg-(--accent-prog) motion-reduce:hidden' />
+              )}
+            </div>
+          ))}
+        </div>
+        <div className='mt-5 flex flex-wrap items-center justify-between gap-2'>
+          <Button
             type='button'
+            size='sm'
+            variant={null}
             onClick={onChooseStream}
-            className='min-h-9 rounded-md border border-white/10 bg-white/[0.06] px-3 text-[13px] font-medium text-white transition-colors hover:border-white/20 hover:bg-white/[0.1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50'
+            className='h-9 rounded-lg border border-white/10 bg-white/[0.06] text-[13px] text-zinc-100 hover:bg-white/10'
           >
+            <Cloud aria-hidden='true' strokeWidth={1.7} />
             Choose stream
-          </button>
-          <button
+          </Button>
+          <Button
             type='button'
+            size='sm'
+            variant={null}
             onClick={onBack}
-            className='min-h-9 rounded-md px-3 text-[13px] font-medium text-zinc-400 transition-colors hover:bg-white/[0.05] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50'
+            className='h-9 px-2 text-[13px] text-zinc-400 hover:text-white'
           >
+            <ArrowLeft aria-hidden='true' strokeWidth={1.7} />
             Go back
-          </button>
+          </Button>
         </div>
       </div>
     </div>

@@ -25,6 +25,7 @@ import {
   cn,
   GENRE_LINK_CLASS,
   isHttpUrl,
+  mediaIdentityKey,
   mediaTypeLabel,
   pad2,
   prefersReducedMotion,
@@ -304,7 +305,6 @@ export function Hero({ items }: HeroProps) {
   });
   // Same primary-action pipeline as MediaCard: resume, resolve+play a movie, or land on details for a series.
   const primaryPlayback = useMediaPrimaryPlayback({
-    from,
     historyEntry,
     item,
     surface: 'card',
@@ -362,7 +362,7 @@ export function Hero({ items }: HeroProps) {
     navigateToDetailsMorph(
       event,
       detailsPath,
-      { state: { from, previewItem: item } },
+      { state: { from: currentPathWithSearch(), previewItem: item } },
       sectionRef.current?.querySelector<HTMLElement>('[data-details-artwork]'),
       () => prefetchDetailsOnOpen(queryClient, { mediaId: item.id, mediaType: item.type }),
     );
@@ -460,7 +460,7 @@ export function Hero({ items }: HeroProps) {
                   className='relative mb-4 flex h-[128px] w-[440px] max-w-full items-end rounded-md transition-opacity duration-150 hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/50 focus-visible:ring-offset-4 focus-visible:ring-offset-black/40 motion-reduce:transition-none md:h-[160px]'
                 >
                   <HeroTitle
-                    key={`${item.type}:${item.id}`}
+                    key={mediaIdentityKey(item.type, item.id)}
                     title={item.title}
                     logo={heroLogo}
                     pending={!isHttpUrl(item.logo) && isHeroDetailsLoading}

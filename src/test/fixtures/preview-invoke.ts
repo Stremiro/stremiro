@@ -113,9 +113,10 @@ const EMPTY_STREAM_SELECTOR_DATA: StreamSelectorData = {
     playableCount: 0,
     p2pCount: 0,
     cachedCount: 0,
+    totalBatchCount: 0,
     batchCount: 0,
     episodeLikeCount: 0,
-    sourceHealth: { degraded: 0, offline: 0, pending: 0 },
+    sourceHealth: { returned: 0, degraded: 0, offline: 0, pending: 0 },
   },
 };
 
@@ -452,7 +453,7 @@ export async function handlePreviewInvoke<T>(
     case 'get_skip_times':
       return { segments: [] } as T;
     case 'get_title_credits':
-      return { people: [], facts: {}, streamingLinks: [] } as T;
+      return { people: [] } as T;
     case 'get_watch_history':
     case 'get_resume_rail':
     case 'query_similar_titles':
@@ -702,6 +703,7 @@ export async function handlePreviewInvoke<T>(
     case 'get_episode_navigation':
       return { previousIndex: null, nextIndex: null } as T;
     case 'get_unaired_episode_indices':
+    case 'get_episode_artwork':
       return [] as T;
     case 'get_media_details': {
       const id = readStringArg(args, 'id', '').trim();
@@ -757,7 +759,6 @@ export async function handlePreviewInvoke<T>(
     case 'cancel_stream_request':
       return undefined as T;
     case 'bulk_remove_from_watch_history':
-    case 'remove_all_from_watch_history':
       // The command returns the rows it deleted — preview holds no history.
       return [] as T;
     case 'get_data_stats':

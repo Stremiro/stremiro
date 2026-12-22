@@ -1,10 +1,10 @@
 use super::{
-    normalize_media_id, normalize_media_image_url, normalize_watch_progress_type, now_unix_millis,
+    normalize_media_image_url, normalize_watch_progress_type, now_unix_millis,
     streaming_helpers::{normalize_source_id, normalize_stream_key},
-    WatchProgress, MEDIA_ID_MAX_CHARS, MEDIA_TITLE_MAX_CHARS,
+    WatchProgress, MEDIA_TITLE_MAX_CHARS,
 };
 use crate::providers::addon_manifest::MAX_TYPE_CHARS;
-use crate::providers::{bound_optional, non_blank, trim_to_max};
+use crate::providers::{bound_optional, non_blank};
 use std::collections::HashMap;
 
 const WATCH_PROGRESS_POSITION_SAVE_DELTA_SECS: f64 = 4.0;
@@ -42,8 +42,7 @@ pub(crate) fn normalize_episode_coordinate(value: Option<u32>) -> Option<u32> {
     value.filter(|coordinate| *coordinate <= EPISODE_COORDINATE_MAX)
 }
 
-/// History-row identity is `(type, id, season, episode)` — the `movie:{id}` /
-/// `series:{id}:{s}:{e}` store key is this backend's serialization of it.
+/// Storage key for ordinary titles and episodes on their canonical coordinates.
 pub(crate) fn build_history_key(
     canonical_type: &str,
     id: &str,
@@ -63,12 +62,36 @@ pub(crate) fn build_history_key(
     }
 }
 
+/// Retain distinct donors without letting a raw coordinate claim another episode's key.
+pub(crate) fn history_storage_key(row: &WatchProgress) -> String {
+    match (
+        watch_progress_absolute_season(row),
+        watch_progress_absolute_episode(row),
+    ) {
+        canonical @ (Some(season), Some(episode))
+            if is_series_like_watch_progress(row) && (row.season, row.episode) != canonical =>
+        {
+            format!(
+                "episode-alias:{}:{}:{}:{season}:{episode}",
+                row.id,
+                row.season
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                row.episode
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            )
+        }
+        _ => build_history_key(&row.type_, &row.id, row.season, row.episode),
+    }
+}
+
 /// Stream URLs are credential-bearing and short-lived: no watch-progress payload may
 /// persist them. Resume re-resolves through opaque lookup/key/source identities instead.
 pub(crate) fn sanitize_watch_progress(mut progress: WatchProgress) -> Option<WatchProgress> {
     // The id is a store key: reject rather than truncate so hostile ids can't collide.
     // An empty id collapses every row onto one `movie:`/`series:0:0` key.
-    progress.id = normalize_media_id(&progress.id)?;
+    progress.id = super::normalize_owned_media_id(progress.id)?;
     progress.type_ = normalize_watch_progress_type(&progress.type_)?;
     progress.resume_start_time = None;
     progress.is_watched = false;
@@ -105,7 +128,7 @@ pub(crate) fn sanitize_watch_progress(mut progress: WatchProgress) -> Option<Wat
     }
 
     // Sole owner of the persisted `Untitled` fallback — live saves and imports both funnel through here.
-    progress.title = trim_to_max(&progress.title, MEDIA_TITLE_MAX_CHARS)
+    progress.title = bound_optional(Some(progress.title), MEDIA_TITLE_MAX_CHARS)
         .unwrap_or_else(|| "Untitled".to_string());
     progress.poster = progress.poster.and_then(|s| normalize_media_image_url(&s));
     progress.backdrop = progress
@@ -115,7 +138,7 @@ pub(crate) fn sanitize_watch_progress(mut progress: WatchProgress) -> Option<Wat
         bound_optional(progress.last_stream_format, STREAM_FORMAT_MAX_CHARS);
     progress.last_stream_lookup_id = progress
         .last_stream_lookup_id
-        .and_then(|id| normalize_media_id(&id));
+        .and_then(super::normalize_owned_media_id);
     // Only opaque hash identities (`h:`/`uh:`/`s:`) may persist — legacy `u:` keys
     // embed the normalized URL verbatim, signed credentials included.
     progress.last_stream_key = progress
@@ -357,26 +380,18 @@ fn merge_missing_source_metadata_from_donor(target: &mut WatchProgress, donor: &
     }
 }
 
-fn is_valid_media_id(input: &str) -> bool {
-    let trimmed = input.trim();
-    !trimmed.is_empty()
-        && !trimmed.eq_ignore_ascii_case("null")
-        && !trimmed.eq_ignore_ascii_case("undefined")
-        && (trimmed.len() <= MEDIA_ID_MAX_CHARS
-            || trimmed.chars().nth(MEDIA_ID_MAX_CHARS).is_none())
-}
-
 fn has_usable_resume_lookup_id(item: &WatchProgress) -> bool {
     item.last_stream_lookup_id
         .as_deref()
-        .is_some_and(is_valid_media_id)
+        .and_then(super::validated_media_id)
+        .is_some()
 }
 
 fn has_meaningful_resume_position(item: &WatchProgress) -> bool {
     item.position >= WATCH_PROGRESS_MIN_RESUME_POSITION_SECS
 }
 
-fn at_resume_ceiling(item: &WatchProgress) -> bool {
+fn is_watched_progress(item: &WatchProgress) -> bool {
     item.position.is_finite()
         && item.duration.is_finite()
         && item.duration > 0.0
@@ -386,7 +401,7 @@ fn at_resume_ceiling(item: &WatchProgress) -> bool {
 pub(crate) fn playable_resume_start_time(item: &WatchProgress) -> Option<f64> {
     if !item.position.is_finite()
         || item.position < WATCH_PROGRESS_MIN_RESUME_POSITION_SECS
-        || at_resume_ceiling(item)
+        || is_watched_progress(item)
     {
         return None;
     }
@@ -394,20 +409,17 @@ pub(crate) fn playable_resume_start_time(item: &WatchProgress) -> Option<f64> {
     Some(item.position)
 }
 
-fn is_watched_progress(item: &WatchProgress) -> bool {
-    at_resume_ceiling(item)
-}
-
 pub(super) fn continue_watching_candidates<'a>(
     items: impl Iterator<Item = &'a WatchProgress> + Clone,
 ) -> impl Iterator<Item = &'a WatchProgress> {
     let mut completed = HashMap::new();
-    // Skip building the completed-episode map when every row is already watched (common Up Next path).
-    if items
+    // Peek once so finished titles never scan for a playable position twice.
+    let mut playable = items
         .clone()
-        .any(|row| playable_resume_start_time(row).is_some())
-    {
-        for row in items.clone().filter(|row| is_watched_progress(row)) {
+        .filter(|row| playable_resume_start_time(row).is_some())
+        .peekable();
+    if playable.peek().is_some() {
+        for row in items.filter(|row| is_watched_progress(row)) {
             if let Some((season, episode)) =
                 watch_progress_absolute_season(row).zip(watch_progress_absolute_episode(row))
             {
@@ -418,15 +430,14 @@ pub(super) fn continue_watching_candidates<'a>(
             }
         }
     }
-    items.filter(move |row| {
-        playable_resume_start_time(row).is_some()
-            && !watch_progress_absolute_season(row)
-                .zip(watch_progress_absolute_episode(row))
-                .is_some_and(|(season, episode)| {
-                    completed
-                        .get(&(row.type_.as_str(), row.id.as_str(), season, episode))
-                        .is_some_and(|stamp| *stamp >= row.last_watched)
-                })
+    playable.filter(move |row| {
+        !watch_progress_absolute_season(row)
+            .zip(watch_progress_absolute_episode(row))
+            .is_some_and(|(season, episode)| {
+                completed
+                    .get(&(row.type_.as_str(), row.id.as_str(), season, episode))
+                    .is_some_and(|stamp| *stamp >= row.last_watched)
+            })
     })
 }
 

@@ -354,7 +354,11 @@ fn recovery_exclusions_cover_the_chain_and_request_aliases_but_keep_distinct_aut
     let mut known = vec![first, latest];
     exclusions.retain(&mut known);
     assert!(known.is_empty());
+    let probed = stream("s:probe", "probe.mkv", serde_json::json!({}));
+    exclusions.exclude_probed(vec![ProbeRequestIdentity::from_stream(&probed).unwrap()]);
     let mut aliases = vec![
+        stream("s:probe-alias", "probe.mkv#other", serde_json::json!({})),
+        stream("s:refreshed", "probe.mkv?token=new", serde_json::json!({})),
         stream(
             "s:older-alias",
             "old.mkv#second",
@@ -391,7 +395,12 @@ fn recovery_exclusions_cover_the_chain_and_request_aliases_but_keep_distinct_aut
             .iter()
             .map(|stream| stream.stream_key.as_str())
             .collect::<Vec<_>>(),
-        ["s:auth", "s:duplicate-header", "s:value-case"]
+        [
+            "s:refreshed",
+            "s:auth",
+            "s:duplicate-header",
+            "s:value-case"
+        ]
     );
     let mut legacy = vec![probeable_stream("s:legacy", Some("ABC123"))];
     StreamExclusions::new(&[], Some("h:abc123:0"), None).retain(&mut legacy);

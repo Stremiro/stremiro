@@ -110,8 +110,17 @@ function SecondsSelect({
   );
 }
 
-const isPrefixMatch = (choice: SupportedLanguage, needle: string) =>
-  choice.code === needle || choice.label.toLowerCase().startsWith(needle);
+function matchLanguages(choices: SupportedLanguage[], needle: string) {
+  if (!needle) return choices;
+  const first = [];
+  const rest = [];
+  for (const choice of choices) {
+    const label = choice.label.toLowerCase();
+    if (choice.code === needle || label.startsWith(needle)) first.push(choice);
+    else if (`${label} ${choice.code.toLowerCase()}`.includes(needle)) rest.push(choice);
+  }
+  return first.concat(rest);
+}
 
 function LanguageSelector({
   icon,
@@ -148,11 +157,7 @@ function LanguageSelector({
         ? 'Unavailable'
         : (selected?.label ?? value);
   const needle = query.trim().toLowerCase();
-  const matches = needle
-    ? choices
-        .filter((choice) => `${choice.label} ${choice.code}`.toLowerCase().includes(needle))
-        .toSorted((a, b) => Number(!isPrefixMatch(a, needle)) - Number(!isPrefixMatch(b, needle)))
-    : choices;
+  const matches = matchLanguages(choices, needle);
   const activeIndex = Math.min(active, matches.length - 1);
 
   const moveActive = (index: number) => {

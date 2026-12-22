@@ -300,7 +300,7 @@ fn up_next_rewatch_advances_from_furthest_canonical_episode_with_latest_metadata
     remapped.absolute_episode = Some(12);
 
     let sources = build_up_next_sources(
-        vec![latest, remapped],
+        vec![&latest, &remapped],
         &HashMap::new(),
         &HashMap::new(),
         600,
@@ -329,7 +329,7 @@ fn up_next_rewatch_advances_from_furthest_canonical_episode_with_latest_metadata
         ("cooling-source".to_string(), 0),
         ("healthy-source".to_string(), 3),
     ]);
-    let sources = build_up_next_sources(vec![latest, donor], &HashMap::new(), &priorities, 600);
+    let sources = build_up_next_sources(vec![&latest, &donor], &HashMap::new(), &priorities, 600);
     assert_eq!(sources[0].source_id.as_deref(), Some("healthy-source"));
     assert_eq!(sources[0].stream_family.as_deref(), Some("healthy-release"));
     assert_eq!(sources[0].last_watched, 500);
@@ -340,7 +340,7 @@ fn up_next_excludes_resumable_titles_and_keeps_specials_separate() {
     let finished = series_episode_progress(500, 1, 3, 1_200.0, 1_200.0);
     let resumable = series_episode_progress(300, 2, 5, 600.0, 1_200.0);
     assert!(build_up_next_sources(
-        vec![finished, resumable],
+        vec![&finished, &resumable],
         &HashMap::new(),
         &HashMap::new(),
         600
@@ -352,7 +352,7 @@ fn up_next_excludes_resumable_titles_and_keeps_specials_separate() {
         let other =
             series_episode_progress(300, if season == 0 { 5 } else { 0 }, 99, 1_200.0, 1_200.0);
         let sources =
-            build_up_next_sources(vec![latest, other], &HashMap::new(), &HashMap::new(), 600);
+            build_up_next_sources(vec![&latest, &other], &HashMap::new(), &HashMap::new(), 600);
         assert_eq!(sources.len(), 1);
         assert_eq!(
             (sources[0].season, sources[0].episode),
@@ -372,11 +372,13 @@ fn up_next_filters_before_recency_cap_and_rejects_stale_or_unfinished_sources() 
         })
         .collect();
     rows[1].position = 0.0;
+    rows[13].last_watched = rows[12].last_watched;
+    rows.swap(2, 14);
     let mut stale = series_episode_progress(1, 1, 1, 1_200.0, 1_200.0);
     stale.id = "tt-stale".to_string();
     rows.push(stale);
     let statuses = HashMap::from([("tt0".to_string(), "dropped".to_string())]);
-    let sources = build_up_next_sources(rows, &statuses, &HashMap::new(), now);
+    let sources = build_up_next_sources(rows.iter().collect(), &statuses, &HashMap::new(), now);
     assert_eq!(sources.len(), 12);
     assert_eq!(sources[0].id, "tt2");
     assert_eq!(sources[11].id, "tt13");
@@ -884,7 +886,6 @@ fn prepare_addon_streams_populates_stream_presentation() {
         let rows = serde_json::from_value(serde_json::json!([{
             "resolution": "4k",
             "deliveryKind": "http",
-            "isBatch": false,
             "isPlayable": true,
             "searchFields": ["Dolby Vision"],
         }]))
@@ -956,11 +957,11 @@ fn audio_presentation_distinguishes_truehd_without_changing_quality() {
 fn stream_selector_search_preserves_unicode_lowercase_and_row_order() {
     for query in ["ΟΣ", "ος", "İSTANBUL", "i\u{307}stanbul", "hdr"] {
         let rows = serde_json::from_value(serde_json::json!([
-            { "resolution": "1080p", "deliveryKind": "http", "isBatch": false,
+            { "resolution": "1080p", "deliveryKind": "http",
               "isPlayable": false, "searchFields": ["ΟΣ İSTANBUL HDR"] },
-            { "resolution": "1080p", "deliveryKind": "http", "isBatch": false,
+            { "resolution": "1080p", "deliveryKind": "http",
               "isPlayable": true, "searchFields": ["ASCII HDR"] },
-            { "resolution": "1080p", "deliveryKind": "http", "isBatch": false,
+            { "resolution": "1080p", "deliveryKind": "http",
               "isPlayable": true, "searchFields": [null, "ΟΣ İSTANBUL HDR"] }
         ]))
         .unwrap();
@@ -976,6 +977,30 @@ fn stream_selector_search_preserves_unicode_lowercase_and_row_order() {
             vec![2, 0]
         };
         assert_eq!(indices, expected, "{query}");
+    }
+}
+
+#[test]
+fn selector_sorts_keep_playable_rows_first_and_ranked_ties_in_order() {
+    use super::config_store::{StreamSelectorPreferences, StreamSelectorSort};
+    for sort in [StreamSelectorSort::Quality, StreamSelectorSort::Seeds] {
+        let rows = serde_json::from_value(serde_json::json!([
+            {"resolution":"4k", "deliveryKind":"p2p", "isPlayable":false, "seeders":100},
+            {"resolution":"720p", "deliveryKind":"http", "isPlayable":true, "seeders":1},
+            {"resolution":"1080p", "deliveryKind":"http", "isPlayable":true, "seeders":2},
+            {"resolution":"1080p", "deliveryKind":"http", "isPlayable":true, "seeders":2}
+        ]))
+        .unwrap();
+        let indices =
+            tauri::async_runtime::block_on(super::stream_commands::get_stream_selector_indices(
+                rows,
+                StreamSelectorPreferences {
+                    sort,
+                    ..Default::default()
+                },
+                String::new(),
+            ));
+        assert_eq!(indices, [2, 3, 1, 0]);
     }
 }
 
@@ -1506,11 +1531,16 @@ fn title_watch_progress_keeps_episode_rows_and_selects_stable_resume_rows_per_ki
     first.last_stream_lookup_id = None;
     let second = series_episode_progress(1_000, 1, 7, 600.0, 2_400.0);
     completed.last_stream_key = Some("completed".to_string());
+    let original_id = completed.id.as_ptr();
 
     let progress =
         build_title_watch_progress_with_priorities(vec![completed, movie, first, second], None);
 
     assert_eq!(progress.episode_progress.len(), 3);
+    assert_eq!(
+        progress.episode_progress["tt7654321:1:8"].id.as_ptr(),
+        original_id
+    );
     let completed = progress.latest_series_entry.as_ref().unwrap();
     assert_eq!(completed.episode, Some(8));
     assert!(completed.is_watched);
@@ -3163,6 +3193,17 @@ mod skip_times_orchestration {
     }
 
     #[tokio::test]
+    async fn skip_times_wrong_episode_is_never_cached() {
+        let wrong = r#"{"episode":2,"segments":{"intro":{"start_ms":0,"end_ms":30000}}}"#;
+        let (skipdb, skip, _arm, enrichment) =
+            servers(vec![(200, wrong, None), (200, SKIPDB_OK, None)], vec![]);
+        let fetch = || series_request(&enrichment, &skip, Some(1440.0));
+        assert!(fetch().await.is_err());
+        assert_eq!(fetch().await.unwrap().segments[0].start_time, 61.0);
+        assert_eq!(skipdb.finish(), [SKIPDB_EPISODE_PATH; 2]);
+    }
+
+    #[tokio::test]
     async fn skip_times_episode_hits_skipdb_once_then_serves_cache() {
         let (skipdb, skip, _arm, enrichment) = servers(vec![(200, SKIPDB_OK, None)], vec![]);
         // Concurrent same-episode callers coalesce the very first fetch.
@@ -3254,6 +3295,27 @@ mod skip_times_orchestration {
             );
             assert_eq!(arm.finish(), [AOT_IMDB_PATH]);
         }
+    }
+
+    #[tokio::test]
+    async fn skip_times_conflicting_family_rows_do_not_prove_alignment() {
+        let rows = r#"[
+            {"kitsu":8671,"imdb":"tt2560140","thetvdb-season":2},
+            {"kitsu":8671,"imdb":"tt2560140","thetvdb-season":3,"themoviedb-season":4}
+        ]"#;
+        let (skipdb, skip, arm, enrichment) = servers(vec![], vec![(200, rows, None)]);
+        let result = anime_request(
+            &enrichment,
+            &skip,
+            "kitsu:8671",
+            (Some("tt2560140"), None),
+            (Some(1), Some(1)),
+        )
+        .await
+        .unwrap();
+        assert!(is_miss(&result));
+        assert!(skipdb.finish().is_empty());
+        assert_eq!(arm.finish(), [AOT_IMDB_PATH]);
     }
 
     #[tokio::test]

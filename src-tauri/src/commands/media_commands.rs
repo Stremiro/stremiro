@@ -1,5 +1,5 @@
 use super::{
-    addon_registry::SourcedAddonSubtitle,
+    addon_registry::{MetaPreference, SourcedAddonSubtitle},
     episode_navigation::build_source_episode_coordinates,
     js_trim,
     media_normalization::{normalize_media_details, with_requested_media_id},
@@ -13,14 +13,15 @@ use super::{
     JS_WHITESPACE,
 };
 use crate::providers::{
-    addon_resource::{meta_for_shape, AddonResourceClient},
+    addon_resource::{
+        episode_artwork_plan, meta_for_shape, AddonResourceClient, EpisodeArtworkRequest,
+    },
     Episode, MediaDetails,
 };
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 use tauri::{command, AppHandle, Manager, State};
-use tauri_plugin_opener::OpenerExt;
 
 const EPISODE_SEARCH_MAX_EPISODES: usize = 2_000;
 const EPISODE_SEARCH_MAX_CHARS: usize = 4_096;
@@ -41,10 +42,20 @@ pub(crate) struct EpisodeSearchFields {
     overview: Option<String>,
 }
 
-fn episode_search_indices(query: &str, episodes: &[EpisodeSearchFields]) -> Vec<u32> {
-    let query = js_trim(query).to_lowercase();
+#[command(async)]
+pub fn search_episodes(
+    query: String,
+    episodes: Vec<EpisodeSearchFields>,
+) -> Result<Vec<u32>, String> {
+    if episodes.len() > EPISODE_SEARCH_MAX_EPISODES {
+        return Err("Too many episodes.".to_string());
+    }
+    if query.chars().nth(EPISODE_SEARCH_MAX_CHARS).is_some() {
+        return Err("Episode search query is too long.".to_string());
+    }
+    let query = js_trim(&query).to_lowercase();
     if query.is_empty() {
-        return (0..episodes.len() as u32).collect();
+        return Ok((0..episodes.len() as u32).collect());
     }
     let coordinates = EPISODE_SEARCH_COORDINATES
         .captures(&query)
@@ -81,38 +92,24 @@ fn episode_search_indices(query: &str, episodes: &[EpisodeSearchFields]) -> Vec<
         let _ = write!(digits, "{episode}");
         digits.contains(&query)
     };
-    episodes
-        .iter()
+    Ok(episodes
+        .into_iter()
         .enumerate()
-        .filter_map(|(index, episode)| {
+        .filter_map(|(index, mut episode)| {
             (coordinates.is_some_and(|(season, number)| {
                 episode.episode == number && season.is_none_or(|season| episode.season == season)
             }) || digits_match(episode.episode)
                 || episode
                     .title
-                    .as_ref()
-                    .is_some_and(|title| title.to_lowercase().contains(&query))
-                || episode
-                    .overview
-                    .as_ref()
-                    .is_some_and(|overview| overview.to_lowercase().contains(&query)))
+                    .iter_mut()
+                    .chain(&mut episode.overview)
+                    .any(|text| {
+                        super::lowercase_search_text(text);
+                        text.contains(&query)
+                    }))
             .then_some(index as u32)
         })
-        .collect()
-}
-
-#[command(async)]
-pub fn search_episodes(
-    query: String,
-    episodes: Vec<EpisodeSearchFields>,
-) -> Result<Vec<u32>, String> {
-    if episodes.len() > EPISODE_SEARCH_MAX_EPISODES {
-        return Err("Too many episodes.".to_string());
-    }
-    if query.chars().nth(EPISODE_SEARCH_MAX_CHARS).is_some() {
-        return Err("Episode search query is too long.".to_string());
-    }
-    Ok(episode_search_indices(&query, &episodes))
+        .collect())
 }
 
 fn enrich_episode_targets(
@@ -129,7 +126,7 @@ fn enrich_episode_targets(
         );
         None
     });
-    match snapshots {
+    match snapshots.filter(|rows| rows.len() == episodes.len()) {
         Some(snapshots) => {
             for (episode, snapshot) in episodes.iter_mut().zip(snapshots) {
                 episode.stream_lookup_id = Some(snapshot.source_lookup_id);
@@ -140,9 +137,10 @@ fn enrich_episode_targets(
         None => {
             for episode in episodes.iter_mut() {
                 let source = build_source_episode_coordinates(episode, fallback_lookup_id);
-                episode.stream_lookup_id = Some(source.lookup_id);
-                episode.stream_season = Some(source.season);
-                episode.stream_episode = Some(source.episode);
+                let (season, number) = (source.season, source.episode);
+                episode.stream_lookup_id = Some(source.lookup_id.to_owned());
+                episode.stream_season = Some(season);
+                episode.stream_episode = Some(number);
             }
         }
     }
@@ -154,11 +152,12 @@ pub(super) async fn fetch_media_details_shared_inner(
     client: &AddonResourceClient,
     media_type: &str,
     id: &str,
+    preference: MetaPreference,
 ) -> Result<Arc<MediaDetails>, String> {
     // Keep addon-facing types intact; the registry chooses series fallbacks per source.
     let media_type = normalize_stream_media_type(media_type, None)
         .ok_or_else(|| "Invalid media type for details lookup.".to_string())?;
-    super::addon_registry::fetch_meta_details(app, client, &media_type, id).await
+    super::addon_registry::fetch_meta_details(app, client, &media_type, id, preference).await
 }
 
 pub(crate) async fn fetch_media_details_inner(
@@ -168,7 +167,12 @@ pub(crate) async fn fetch_media_details_inner(
     id: &str,
     include_episodes: bool,
 ) -> Result<MediaDetails, String> {
-    let details = fetch_media_details_shared_inner(app, client, media_type, id).await?;
+    let preference = if include_episodes && matches!(media_type, "series" | "anime") {
+        MetaPreference::PreferEpisodes
+    } else {
+        MetaPreference::FirstValid
+    };
+    let details = fetch_media_details_shared_inner(app, client, media_type, id, preference).await?;
     Ok(with_requested_media_id(
         meta_for_shape(&details, include_episodes),
         id,
@@ -196,6 +200,7 @@ pub async fn get_media_details(
     media_type: String,
     id: String,
     include_episodes: Option<bool>,
+    defer_episode_artwork: Option<bool>,
 ) -> Result<MediaDetails, super::addon_registry::AddonResourceError> {
     let (media_type, id) = normalize_lookup_id_type(&media_type, &id, "details lookup")?;
     let include_episodes = include_episodes.unwrap_or(true);
@@ -206,10 +211,19 @@ pub async fn get_media_details(
         return Ok(details);
     }
 
-    let matched = client
-        .repair_episode_artwork(&mut details, normalize_media_details)
-        .await;
-    if let Some(enrichment) = app.try_state::<crate::providers::enrichment::EnrichmentClient>() {
+    let defer_episode_artwork = defer_episode_artwork.unwrap_or(false);
+    let matched = if details.is_anime || !defer_episode_artwork {
+        client
+            .repair_episode_artwork(&mut details, normalize_media_details)
+            .await
+    } else {
+        Vec::new()
+    };
+    if defer_episode_artwork {
+        details.episode_artwork = episode_artwork_plan(&details, &matched);
+    } else if let Some(enrichment) =
+        app.try_state::<crate::providers::enrichment::EnrichmentClient>()
+    {
         crate::providers::addon_resource::enrich_missing_episode_artwork(
             &enrichment,
             &mut details,
@@ -255,7 +269,24 @@ pub async fn get_media_details(
     Ok(details)
 }
 
-/// Title credits/facts: AniList for anime, TVmaze for other
+#[command]
+pub async fn get_episode_artwork(
+    client: State<'_, AddonResourceClient>,
+    enrichment: State<'_, crate::providers::enrichment::EnrichmentClient>,
+    requests: State<'_, super::stream_commands::StreamRequestRegistry>,
+    request: EpisodeArtworkRequest,
+    request_id: Option<String>,
+) -> Result<Vec<(usize, String)>, String> {
+    requests
+        .run_cancellable(
+            request_id,
+            || "Episode artwork request cancelled.".to_string(),
+            request.fetch(&client, &enrichment, normalize_media_details),
+        )
+        .await
+}
+
+/// Title credits: AniList for anime, TVmaze for other
 /// series; movies return empty without a request. Lazy single query - the
 /// details prefetch bundle does not include it.
 #[command]
@@ -272,29 +303,6 @@ pub async fn get_title_credits(
         imdb_id.as_deref(),
     )
     .await
-}
-
-/// Opens verified credits links without broadening the renderer's opener scope.
-#[command]
-pub async fn open_title_credits_link(
-    app: AppHandle,
-    enrichment: State<'_, crate::providers::enrichment::EnrichmentClient>,
-    media_type: String,
-    id: String,
-    imdb_id: Option<String>,
-    url: String,
-) -> Result<(), String> {
-    crate::providers::title_credits::validate_title_link(
-        &enrichment,
-        &media_type,
-        &id,
-        imdb_id.as_deref(),
-        &url,
-    )
-    .await?;
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|_| "Could not open this link in your browser.".to_string())
 }
 
 /// The two reads the details-route prefetch fires per hover/focus, in one IPC.
@@ -416,16 +424,25 @@ pub(crate) async fn resolve_episode_stream_mapping_inner(
         return Ok(Some(mapping));
     }
 
-    let details = fetch_media_details_shared_inner(&app, client, &media_type, &id).await?;
-    let details = if crate::providers::addon_resource::needs_cinemeta_artwork(&details) {
-        let mut repaired = (*details).clone();
-        client
-            .repair_episode_artwork(&mut repaired, normalize_media_details)
-            .await;
-        Arc::new(repaired)
-    } else {
-        details
-    };
+    let mut details = fetch_media_details_shared_inner(
+        &app,
+        client,
+        &media_type,
+        &id,
+        MetaPreference::PreferEpisodes,
+    )
+    .await?;
+    if details.is_anime {
+        if let Some(artwork) = client
+            .cinemeta_artwork_for(&details, normalize_media_details)
+            .await
+        {
+            crate::providers::addon_resource::merge_cinemeta_artwork(
+                Arc::make_mut(&mut details),
+                &artwork,
+            );
+        }
+    }
 
     if details.episodes.is_some() {
         let id_owned = id.clone();

@@ -6,8 +6,9 @@ use super::store_helpers::{
     LIBRARY_LAYOUT, WATCH_STATUS_LAYOUT,
 };
 use super::{
-    js_trim, normalize_media_id, run_blocking_store_op, with_store, DurableStore,
-    LIBRARY_INDEX_KEY, LIBRARY_STORE_FILE, WATCH_STATUS_STORE_FILE,
+    js_trim, normalize_media_id, run_blocking_op, run_blocking_store_op, run_store_op_at,
+    with_store, DurableStore, BLOCKING_OP_TIMEOUT, LIBRARY_INDEX_KEY, LIBRARY_STORE_FILE,
+    PERSISTENCE_TIMEOUT_MESSAGE, WATCH_STATUS_STORE_FILE,
 };
 use crate::providers::MediaItem;
 use serde::{Deserialize, Serialize};
@@ -247,11 +248,6 @@ pub(super) fn library_status_counts<'a>(
     counts
 }
 
-fn matching_title_key(title: &str, query: &str) -> Option<String> {
-    let title = title.to_lowercase();
-    title.contains(query).then_some(title)
-}
-
 #[command(async)]
 pub fn search_titles(titles: Vec<String>, query: String) -> Result<Vec<u32>, String> {
     if titles.len() > TITLE_SEARCH_MAX_TITLES {
@@ -268,18 +264,14 @@ pub fn search_titles(titles: Vec<String>, query: String) -> Result<Vec<u32>, Str
         .into_iter()
         .enumerate()
         .filter_map(|(index, mut title)| {
-            if title.is_ascii() {
-                title.make_ascii_lowercase();
-            } else {
-                title = title.to_lowercase();
-            }
+            super::lowercase_search_text(&mut title);
             title.contains(&query).then_some(index as u32)
         })
         .collect())
 }
 
 fn filter_profile_library(
-    items: Vec<MediaItem>,
+    items: impl IntoIterator<Item = (String, MediaItem)>,
     statuses: &HashMap<String, String>,
     filters: LibraryFilters,
 ) -> Result<ProfileLibrary, String> {
@@ -296,11 +288,13 @@ fn filter_profile_library(
         .take(super::MAX_SEARCH_QUERY_CHARS)
         .collect();
     let query = query.to_lowercase();
-    let mut all_ids: Vec<_> = items.iter().map(|item| item.id.clone()).collect();
-    all_ids.sort_unstable();
-    let status_counts = library_status_counts(items.iter().map(|item| item.id.as_str()), statuses);
+    let items = items.into_iter();
+    let mut all_ids = Vec::with_capacity(items.size_hint().0);
     let mut items: Vec<_> = items
-        .into_iter()
+        .map(|(id, item)| {
+            all_ids.push(id);
+            item
+        })
         .filter(|item| {
             let type_matches = match filters.type_ {
                 LibraryType::All => true,
@@ -312,25 +306,35 @@ fn filter_profile_library(
                     statuses.get(&item.id).map_or("none", String::as_str) == status
                 })
         })
-        .filter_map(|item| {
-            let title = matching_title_key(&item.title, &query)?;
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let title = item.title.to_lowercase();
+            if !query.is_empty() && !title.contains(&query) {
+                return None;
+            }
             let year = item.primary_year;
             let year_key = match filters.sort {
                 LibrarySort::YearDesc => year.map(|year| u32::MAX - year).unwrap_or(u32::MAX),
                 LibrarySort::YearAsc => year.unwrap_or(u32::MAX),
                 _ => 0,
             };
-            Some(((year_key, title), item))
+            Some(((year_key, title), index, item))
         })
         .collect();
-    items.sort_by(|(left_key, left), (right_key, right)| {
-        left_key.cmp(right_key).then_with(|| left.id.cmp(&right.id))
+    all_ids.sort_unstable();
+    let status_counts = library_status_counts(all_ids.iter().map(String::as_str), statuses);
+    // Keep exact ties in input order without a stable sort's scratch buffer of full media rows.
+    let descending = matches!(filters.sort, LibrarySort::TitleDesc);
+    items.sort_unstable_by(|(a, i, left), (b, j, right)| {
+        let order = (a, &left.id, i).cmp(&(b, &right.id, j));
+        if descending {
+            order.reverse()
+        } else {
+            order
+        }
     });
-    if matches!(filters.sort, LibrarySort::TitleDesc) {
-        items.reverse();
-    }
     Ok(ProfileLibrary {
-        items: items.into_iter().map(|(_, item)| item).collect(),
+        items: items.into_iter().map(|(_, _, item)| item).collect(),
         all_ids,
         status_counts,
     })
@@ -341,23 +345,29 @@ pub async fn get_profile_library(
     app: AppHandle,
     filters: Option<LibraryFilters>,
 ) -> Result<ProfileLibrary, String> {
-    run_blocking_store_op(move || {
+    let deadline = tokio::time::Instant::now() + BLOCKING_OP_TIMEOUT;
+    let (items, statuses) = run_store_op_at(deadline, move || {
         let store = super::open_store(&app, LIBRARY_STORE_FILE)?;
         let status_store = super::open_store(&app, WATCH_STATUS_STORE_FILE)?;
-        read_profile_library(&store, &status_store, filters.unwrap_or_default())
+        read_profile_library_snapshot(&store, &status_store)
+    })
+    .await?;
+    run_blocking_op(deadline, PERSISTENCE_TIMEOUT_MESSAGE, move || {
+        filter_profile_library(items, &statuses, filters.unwrap_or_default())
     })
     .await
 }
 
-fn read_profile_library(
+type ProfileLibrarySnapshot = (HashMap<String, MediaItem>, HashMap<String, String>);
+
+fn read_profile_library_snapshot(
     store: &DurableStore,
     status_store: &DurableStore,
-    filters: LibraryFilters,
-) -> Result<ProfileLibrary, String> {
-    // Both snapshots must succeed before any filtered result can be shown.
-    let items = read_library_snapshot(store)?.items.into_values().collect();
+) -> Result<ProfileLibrarySnapshot, String> {
+    // Capture both stores together; the caller filters and sorts after releasing the store gate.
+    let items = read_library_snapshot(store)?.items;
     let statuses = read_watch_status_snapshot(status_store)?.items;
-    filter_profile_library(items, &statuses, filters)
+    Ok((items, statuses))
 }
 
 /// Unstarted Plan to Watch titles, newest release first; started ones already
@@ -541,7 +551,7 @@ mod tests {
         assert!(search_titles(vec![], "x".repeat(4_097)).is_err());
     }
 
-    fn profile_items() -> Vec<MediaItem> {
+    fn profile_items() -> HashMap<String, MediaItem> {
         [
             ("z", "Zulu", "movie", Some(2024)),
             ("b", "beta", "series", Some(2000)),
@@ -554,7 +564,7 @@ mod tests {
             let mut item = test_media_item(id, type_);
             item.title = title.to_string();
             item.primary_year = year;
-            item
+            (id.to_string(), item)
         })
         .collect()
     }
@@ -630,7 +640,7 @@ mod tests {
             .map(|(id, title)| {
                 let mut item = test_media_item(id, "movie");
                 item.title = title.to_string();
-                item
+                (id.to_string(), item)
             })
             .collect();
         for sort in [
@@ -689,7 +699,7 @@ mod tests {
             .collect();
         let ids = |started: &[&str], statuses: &HashMap<String, String>| {
             let started = started.iter().map(|id| id.to_string()).collect();
-            watchlist_items(profile_items(), statuses, &started)
+            watchlist_items(profile_items().into_values(), statuses, &started)
                 .into_iter()
                 .map(|item| item.id)
                 .collect::<Vec<_>>()
@@ -727,14 +737,7 @@ mod tests {
         statuses
             .store
             .set(WATCH_STATUS_INDEX_KEY, json!({"corrupt": true}));
-        for status in ["watched", "none", "all"] {
-            assert!(read_profile_library(
-                &library.store,
-                &statuses.store,
-                serde_json::from_value(json!({"status": status})).unwrap(),
-            )
-            .is_err());
-        }
+        assert!(read_profile_library_snapshot(&library.store, &statuses.store).is_err());
         assert_eq!(library.store.save_count(), 0);
         assert_eq!(statuses.store.save_count(), 0);
     }

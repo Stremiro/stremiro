@@ -78,7 +78,7 @@ Both native source archives must accompany the matching installer. They
 include the selected dependency source cache, build scripts, patches,
 upstream wrapper source, and Windows runtime SHA-256 sums.
 
-Stremiro_0.9.8-beta_native-sources.tar.xz
+Stremiro_0.9.9-beta_native-sources.tar.xz
   SHA-256: F5E91BC458F035084E93F038243E1598C796C563F53BD208539CFD5C6E6401AE
-Stremiro_0.9.8-beta_native-dependencies.tar
+Stremiro_0.9.9-beta_native-dependencies.tar
   SHA-256: BC237C0A69FABDFC4D3D16CD1CE5C88CCCCCED1B1A93CE722F129C558224CBC5

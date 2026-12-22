@@ -4,6 +4,7 @@ use super::list_helpers::{
     UserListSummary, UserListWithItems, LISTS_ORDER_KEY, LIST_ITEM_KEY_PREFIX, MAX_LISTS,
     MAX_LIST_ITEMS,
 };
+use super::resume_store::ResumeTitleIdentity;
 use super::store_helpers::{merge_library_item, normalize_library_item, reorder_known_ids};
 use super::{normalize_media_id, run_typed_store_op, with_store, DurableStore, LISTS_STORE_FILE};
 use crate::providers::MediaItem;
@@ -151,8 +152,8 @@ fn append_list_titles(
             if let Some(known) = &mut known {
                 known.insert(item.id.clone());
             }
-            list.item_ids.push(item.id.clone());
             store.set(list_item_store_key(&list_id, &item.id), json!(item));
+            list.item_ids.push(item.id);
         }
         accepted_indices.push(index);
     }
@@ -325,6 +326,7 @@ fn restore_list_entries(
         return Err("Too many titles.".to_string().into());
     }
     let mut list = load_list(store, list_id)?;
+    let known: HashSet<&str> = list.item_ids.iter().map(String::as_str).collect();
     let mut prepared = Vec::with_capacity(entries.len());
     let mut seen = HashSet::with_capacity(entries.len());
     for entry in entries {
@@ -333,7 +335,7 @@ fn restore_list_entries(
         }
         let item =
             normalize_library_item(entry.item).ok_or_else(|| "Invalid media item.".to_string())?;
-        if seen.insert(item.id.clone()) {
+        if !known.contains(item.id.as_str()) && seen.insert(item.id.clone()) {
             prepared.push(RemovedListItem {
                 item,
                 index: entry.index,
@@ -341,11 +343,6 @@ fn restore_list_entries(
             });
         }
     }
-    if prepared.is_empty() {
-        return Ok(());
-    }
-    let known: HashSet<&str> = list.item_ids.iter().map(String::as_str).collect();
-    prepared.retain(|entry| !known.contains(entry.item.id.as_str()));
     if prepared.is_empty() {
         return Ok(());
     }
@@ -367,13 +364,17 @@ fn restore_list_entries(
 
 fn restored_list_order(mut order: Vec<String>, entries: &mut [RemovedListItem]) -> Vec<String> {
     entries.sort_by_key(|entry| entry.index);
+    order.reserve(entries.len());
+    let mut previous = None;
     for entry in entries {
-        let position = entry
-            .after
-            .as_ref()
-            .and_then(|after| order.iter().position(|id| id == after))
-            .map_or(entry.index.min(order.len()), |anchor| anchor + 1);
+        let anchor = match (entry.after.as_deref(), previous) {
+            (Some(after), Some((id, position))) if after == id => Some(position),
+            (Some(after), _) => order.iter().position(|id| id == after),
+            (None, _) => None,
+        };
+        let position = anchor.map_or(entry.index.min(order.len()), |anchor| anchor + 1);
         order.insert(position, entry.item.id.clone());
+        previous = Some((entry.item.id.as_str(), position));
     }
     order
 }
@@ -418,41 +419,46 @@ pub async fn get_list_summaries(
 ) -> Result<Vec<UserListSummary>, ListError> {
     let item_id = item_id.as_deref().and_then(normalize_media_id);
     super::with_store(app, LISTS_STORE_FILE, move |store| {
-        let lists = read_and_repair_lists_with(
-            &store,
-            |store, key| {
-                let item = store
-                    .get_typed::<ListItemIdentity>(key)?
-                    .normalized_item()?;
-                Some((item.id, ()))
-            },
-            |list, _| list,
-        )?;
-        Ok(lists
-            .into_iter()
-            .map(|list| UserListSummary {
-                item_count: list.item_ids.len(),
-                contains_item: item_id
-                    .as_ref()
-                    .is_some_and(|id| list.item_ids.contains(id)),
-                id: list.id,
-                name: list.name,
-                icon: list.icon,
-            })
-            .collect())
+        Ok(read_list_summaries(&store, item_id.as_deref())?)
     })
     .await
+}
+
+fn read_list_summaries(
+    store: &DurableStore,
+    item_id: Option<&str>,
+) -> Result<Vec<UserListSummary>, String> {
+    // The store gate serializes this scan with mutations. Only unchanged lists can skip item reads.
+    let summary = |list: UserList| UserListSummary {
+        item_count: list.item_ids.len(),
+        contains_item: item_id.is_some_and(|id| list.item_ids.iter().any(|item| item == id)),
+        id: list.id,
+        name: list.name,
+        icon: list.icon,
+    };
+    if store.list_index_validated() {
+        return Ok(load_lists_order(store)?
+            .into_iter()
+            .filter_map(|id| store.get_typed(list_meta_key(&id)))
+            .map(summary)
+            .collect());
+    }
+    read_and_repair_lists_with(store, read_list_identity, |_| (), |list, _| summary(list))
+}
+
+fn read_list_identity(store: &DurableStore, key: &str) -> Option<MediaItem> {
+    store.get_typed::<ListItemIdentity>(key)?.normalized_item()
+}
+
+fn read_list_item(store: &DurableStore, key: &str) -> Option<MediaItem> {
+    normalize_library_item(store.get_typed(key)?)
 }
 
 pub(super) fn read_lists(store: &DurableStore) -> Result<Vec<UserListWithItems>, String> {
     read_and_repair_lists_with(
         store,
-        |store, key| {
-            let item = store
-                .get_typed::<MediaItem>(key)
-                .and_then(normalize_library_item)?;
-            Some((item.id.clone(), item))
-        },
+        read_list_item,
+        std::convert::identity,
         |list, items| UserListWithItems {
             id: list.id,
             name: list.name,
@@ -463,15 +469,13 @@ pub(super) fn read_lists(store: &DurableStore) -> Result<Vec<UserListWithItems>,
     )
 }
 
-pub(super) fn read_list_item_identities(store: &DurableStore) -> Result<Vec<MediaItem>, String> {
+pub(super) fn read_list_item_identities(
+    store: &DurableStore,
+) -> Result<Vec<ResumeTitleIdentity>, String> {
     read_and_repair_lists_with(
         store,
-        |store, key| {
-            let item = store
-                .get_typed::<ListItemIdentity>(key)?
-                .normalized_item()?;
-            Some((item.id.clone(), item))
-        },
+        read_list_identity,
+        ResumeTitleIdentity::from,
         |_list, items| items,
     )
     .map(|lists| lists.into_iter().flatten().collect())
@@ -479,65 +483,58 @@ pub(super) fn read_list_item_identities(store: &DurableStore) -> Result<Vec<Medi
 
 fn read_and_repair_lists_with<T, R>(
     store: &DurableStore,
-    load_item: impl Fn(&DurableStore, &str) -> Option<(String, T)>,
+    load: impl Fn(&DurableStore, &str) -> Option<MediaItem>,
+    project: impl Fn(MediaItem) -> T,
     build: impl Fn(UserList, Vec<T>) -> R,
 ) -> Result<Vec<R>, String> {
     let order = load_lists_order(store)?;
     let mut result = Vec::with_capacity(order.len());
-    let mut surviving_ids: Vec<String> = Vec::with_capacity(order.len());
+    let mut surviving_ids = Vec::with_capacity(order.len());
     let mut modified = false;
 
     for list_id in &order {
         let Some(mut list) = store.get_typed::<UserList>(list_meta_key(list_id)) else {
             continue;
         };
-        surviving_ids.push(list_id.clone());
+        surviving_ids.push(list_id);
         let mut seen = HashSet::with_capacity(list.item_ids.len());
-        // Read every original row before repairing keys — swapped ids must not
-        // overwrite an unread row; collisions keep the first valid item (backup import's dedupe policy).
-        let rows: Vec<_> = list
+        let items = list
             .item_ids
             .iter()
-            .enumerate()
-            .filter_map(|(index, id)| {
-                let (cleaned_id, item) = load_item(store, &list_item_store_key(list_id, id))?;
-                seen.insert(cleaned_id.clone())
-                    .then_some((index, cleaned_id, item))
+            .map(|id| {
+                let item = load(store, &list_item_store_key(list_id, id))?;
+                (item.id == *id && seen.insert(id.as_str())).then(|| project(item))
             })
-            .collect();
-        let cleaned_item_ids: Vec<String> = rows.iter().map(|(_, id, _)| id.clone()).collect();
-        if cleaned_item_ids != list.item_ids {
-            // Identity-only reads need full snapshots only to repair damaged membership.
-            let repaired_items: Vec<MediaItem> = rows
+            .collect::<Option<Vec<_>>>();
+        drop(seen);
+        let repaired = items.is_none();
+        let items = items.unwrap_or_else(|| {
+            // Read all originals before rewriting swapped keys. First valid claimant wins.
+            let mut unique = HashSet::new();
+            let rows: Vec<_> = list
+                .item_ids
                 .iter()
-                .filter_map(|(index, _, _)| {
-                    store
-                        .get_typed(list_item_store_key(list_id, &list.item_ids[*index]))
-                        .and_then(normalize_library_item)
-                })
+                .filter_map(|id| read_list_item(store, &list_item_store_key(list_id, id)))
+                .filter(|item| unique.insert(item.id.clone()))
                 .collect();
-            // Delete all old keys before any insert: a later old-key delete
-            // could otherwise erase an earlier repaired row.
             for id in &list.item_ids {
                 store.delete(list_item_store_key(list_id, id));
             }
-            for item in &repaired_items {
-                store.set(list_item_store_key(list_id, &item.id), json!(item));
-            }
-        }
-
-        // The order entry owns the list identity all mutations address.
-        if cleaned_item_ids != list.item_ids || list.id != *list_id {
+            list.item_ids.clear();
+            rows.into_iter()
+                .map(|item| {
+                    store.set(list_item_store_key(list_id, &item.id), json!(item));
+                    list.item_ids.push(item.id.clone());
+                    project(item)
+                })
+                .collect()
+        });
+        if repaired || list.id != *list_id {
             modified = true;
-            list.id = list_id.clone();
-            list.item_ids = cleaned_item_ids;
+            list.id.clone_from(list_id);
             store.set(list_meta_key(list_id), json!(list));
         }
-
-        result.push(build(
-            list,
-            rows.into_iter().map(|(_, _, item)| item).collect(),
-        ));
+        result.push(build(list, items));
     }
 
     // Ghost order entries never surface in the result.
@@ -548,6 +545,7 @@ fn read_and_repair_lists_with<T, R>(
     if modified {
         store.save()?;
     }
+    store.mark_list_index_validated();
     Ok(result)
 }
 
@@ -616,6 +614,30 @@ mod tests {
             }),
         );
         store.save().unwrap();
+    }
+
+    #[test]
+    fn summaries_recheck_item_records_after_store_changes() {
+        let fixture = test_store();
+        let store = &fixture.store;
+        store.set(LISTS_ORDER_KEY, json!(["list_a"]));
+        for id in ["a", "b", "c"] {
+            store.set(
+                list_item_store_key("list_a", id),
+                json!(test_media_item(id, "movie")),
+            );
+        }
+        seed_list(store, vec!["a".into(), "b".into(), "c".into()]);
+        let summary = |id| read_list_summaries(store, Some(id)).unwrap().remove(0);
+        assert!(summary("a").contains_item);
+        assert!(store.list_index_validated());
+        assert!(!summary("missing").contains_item);
+        store.set(list_item_store_key("list_a", "a"), json!(null));
+        assert!(!summary("a").contains_item);
+        store.delete(list_item_store_key("list_a", "b"));
+        assert_eq!(summary("b").item_count, 1);
+        store.delete_matching(|key| key.starts_with(LIST_ITEM_KEY_PREFIX));
+        assert_eq!(summary("c").item_count, 0);
     }
 
     #[test]

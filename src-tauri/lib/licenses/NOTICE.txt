@@ -18,7 +18,7 @@ libmpv-wrapper.dll
   See LGPL-2.1.txt.
 
 Corresponding source for these DLLs is available alongside the installer:
-https://github.com/Stremiro/stremiro/releases/tag/v0.9.8-beta
+https://github.com/Stremiro/stremiro/releases/tag/v0.9.9-beta
 Download the native-sources.tar.xz and native-dependencies.tar assets.
 They include source revisions, build recipes, patches, and SHA-256 sums.
 See THIRD-PARTY.txt for additional component license and copyright notices.

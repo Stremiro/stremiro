@@ -60,7 +60,7 @@ pub(super) fn build_episode_mapping_snapshot(
         media_type: media_type.to_string(),
         canonical_season: episode.season,
         canonical_episode: episode.episode,
-        source_lookup_id: normalize_media_id(&source.lookup_id)
+        source_lookup_id: normalize_media_id(source.lookup_id)
             .unwrap_or_else(|| media_id.to_string()),
         source_season: source.season,
         source_episode: source.episode,
@@ -128,14 +128,20 @@ pub(super) struct EpisodeMappingDigestRecord {
 }
 
 /// Reads both the current record shape and legacy bare-u64 digests (seen_at 0 keeps them prune-able).
-fn read_episode_mapping_digest(value: serde_json::Value) -> Option<EpisodeMappingDigestRecord> {
-    if let Some(digest) = value.as_u64() {
-        return Some(EpisodeMappingDigestRecord {
-            digest,
-            ..Default::default()
-        });
-    }
-    serde_json::from_value::<EpisodeMappingDigestRecord>(value).ok()
+fn read_episode_mapping_digest(
+    store: &DurableStore,
+    key: &str,
+) -> Option<EpisodeMappingDigestRecord> {
+    store.with_value(key, |value| {
+        let value = value?;
+        if let Some(digest) = value.as_u64() {
+            return Some(EpisodeMappingDigestRecord {
+                digest,
+                ..Default::default()
+            });
+        }
+        EpisodeMappingDigestRecord::deserialize(value).ok()
+    })
 }
 
 fn parse_work_year(value: &str) -> Option<u16> {
@@ -247,15 +253,12 @@ pub(super) fn stored_episode_mapping_digest_matches(
     digest_key: &str,
     record: &EpisodeMappingDigestRecord,
 ) -> bool {
-    let matches = store
-        .get(digest_key)
-        .and_then(read_episode_mapping_digest)
-        .is_some_and(|stored| {
-            stored.digest == record.digest
-                && stored.premiere_year == record.premiere_year
-                && stored.end_year == record.end_year
-                && stored.season_years == record.season_years
-        });
+    let matches = read_episode_mapping_digest(store, digest_key).is_some_and(|stored| {
+        stored.digest == record.digest
+            && stored.premiere_year == record.premiere_year
+            && stored.end_year == record.end_year
+            && stored.season_years == record.season_years
+    });
     if matches {
         store.set(digest_key, json!(record));
     }
@@ -289,9 +292,9 @@ pub(super) fn collect_episode_mapping_writes(
             episode.episode,
         );
         let video_id = additional_episode_video_id(
-            episode,
+            episode.alternate_video_id.as_deref().unwrap_or(&episode.id),
             &SourceEpisodeCoordinates {
-                lookup_id: next_snapshot.source_lookup_id.clone(),
+                lookup_id: &next_snapshot.source_lookup_id,
                 season: next_snapshot.source_season,
                 episode: next_snapshot.source_episode,
             },
@@ -342,22 +345,25 @@ pub(super) fn prune_episode_mapping_index(
     store: &DurableStore,
     episode_mapping_index: &mut Vec<String>,
     own_scope_key: &str,
+    seen_at: u64,
 ) -> (bool, bool) {
     if episode_mapping_index.len() <= PLAYBACK_EPISODE_MAPPING_MAX_ENTRIES {
         return (false, false);
     }
 
-    let mut scope_seen_at: HashMap<String, u64> = HashMap::new();
+    // The new digest is committed only after pruning. Score unchanged episodes as seen now too.
+    let mut scope_seen_at = HashMap::from([(own_scope_key.to_owned(), seen_at)]);
     for scope in episode_mapping_index
         .iter()
         .filter_map(|key| episode_mapping_scope_key(key))
     {
         if !scope_seen_at.contains_key(scope) {
-            let seen_at = store
-                .get(playback_episode_mapping_digest_item_key(scope))
-                .and_then(read_episode_mapping_digest)
-                .map(|record| record.seen_at)
-                .unwrap_or(0);
+            let seen_at = read_episode_mapping_digest(
+                store,
+                &playback_episode_mapping_digest_item_key(scope),
+            )
+            .map(|record| record.seen_at)
+            .unwrap_or(0);
             scope_seen_at.insert(scope.to_string(), seen_at);
         }
     }
@@ -433,9 +439,7 @@ fn mapped_canonical_season_is_final(
         return false;
     };
     // Any partial eviction removes the digest, so surviving keys cannot prove the final season.
-    if store
-        .get(playback_episode_mapping_digest_item_key(&scope_key))
-        .and_then(read_episode_mapping_digest)
+    if read_episode_mapping_digest(store, &playback_episode_mapping_digest_item_key(&scope_key))
         .is_none()
     {
         return false;
@@ -496,11 +500,9 @@ impl PlaybackStateService {
         let Some(scope) = super::playback_title_scope_key(Some(media_type), Some(media_id)) else {
             return Vec::new();
         };
-        let record = self
-            .open_state_store(app)
-            .ok()
-            .and_then(|store| store.get(playback_episode_mapping_digest_item_key(&scope)))
-            .and_then(read_episode_mapping_digest);
+        let record = self.open_state_store(app).ok().and_then(|store| {
+            read_episode_mapping_digest(&store, &playback_episode_mapping_digest_item_key(&scope))
+        });
         record.map_or_else(Vec::new, |record| {
             accepted_work_years(
                 record.premiere_year,
@@ -613,7 +615,7 @@ impl PlaybackStateService {
         }
 
         let (pruned, digest_invalidated) =
-            prune_episode_mapping_index(&store, &mut episode_mapping_index, &scope_key);
+            prune_episode_mapping_index(&store, &mut episode_mapping_index, &scope_key, updated_at);
         changed |= pruned;
 
         if !digest_invalidated {

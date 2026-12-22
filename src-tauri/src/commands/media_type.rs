@@ -19,8 +19,7 @@ fn normalize_media_type(media_type: &str) -> Option<String> {
 /// History/title-scope canonicalization: `anime` folds to `series`.
 pub(crate) fn normalize_watch_progress_type(media_type: &str) -> Option<String> {
     normalize_media_type(media_type).map(|normalized| match normalized.as_str() {
-        "movie" => "movie".to_string(),
-        "series" | "anime" => "series".to_string(),
+        "anime" => "series".to_string(),
         _ => normalized,
     })
 }
@@ -32,23 +31,16 @@ pub(crate) fn normalize_stream_media_type(
     media_id: Option<&str>,
 ) -> Option<String> {
     normalize_media_type(media_type).map(|normalized| match normalized.as_str() {
-        "movie" => "movie".to_string(),
-        "anime" => "anime".to_string(),
-        "series" => series_stream_type(media_id).to_string(),
+        "series" if is_kitsu_id(media_id) => "anime".to_string(),
         _ => normalized,
     })
 }
 
-fn series_stream_type(media_id: Option<&str>) -> &'static str {
-    let is_kitsu = media_id
+fn is_kitsu_id(media_id: Option<&str>) -> bool {
+    media_id
         .map(str::trim)
         .and_then(|value| value.get(..6))
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("kitsu:"));
-    if is_kitsu {
-        "anime"
-    } else {
-        "series"
-    }
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("kitsu:"))
 }
 
 /// Addon episode endpoints index seasons under `series`: `anime` is a
@@ -64,6 +56,12 @@ pub(crate) fn addon_episode_lookup_type(media_type: &str) -> &str {
 /// History-row canonicalization: the stream namespace with an infallible fallback —
 /// invalid persisted types fold to `series`, still honoring kitsu-id promotion.
 pub(crate) fn normalize_history_row_media_type(media_type: &str, media_id: &str) -> String {
-    normalize_stream_media_type(media_type, Some(media_id))
-        .unwrap_or_else(|| series_stream_type(Some(media_id)).to_string())
+    normalize_stream_media_type(media_type, Some(media_id)).unwrap_or_else(|| {
+        if is_kitsu_id(Some(media_id)) {
+            "anime"
+        } else {
+            "series"
+        }
+        .to_string()
+    })
 }

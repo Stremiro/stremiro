@@ -11,8 +11,8 @@ Local changes:
 - Load both bundled DLLs from `lib`, with the executable directory as a fallback.
   Playback-intent warmup maps the core before the wrapper creates an instance.
 - Stop event forwarding after teardown instead of draining discarded events.
-- Consume owned property names and formats directly when building C strings.
-- Return the initialized window label without allocating it again.
+- Move owned property names into C strings and reuse static C strings for read formats.
+- Initialize the desktop player directly, without returning an unused window label.
 - Free failed initialization userdata as its actual `EventUserData` type.
 - Clone event ownership before spawning work, so queued events cannot borrow
   userdata freed by teardown.
@@ -24,6 +24,7 @@ Local changes:
   overlapping destruction and replacement initialization; share poison recovery.
 - Leave close requests to the app's save-and-teardown barrier; clean up on
   actual window destruction or application exit instead of racing a veto.
+  Share one exit timeout across the instance lookup and all remaining windows.
 - Reject null property responses before registering their free operation,
   and avoid cloning property names on each native read or option maps at init.
 - Resolve the embedding window handle before taking the instance mutex (the
